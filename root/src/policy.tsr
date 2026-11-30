@@ -1,0 +1,243 @@
+//! ポリシーファイル（TOML のサブセット、詳細設計書 8.2）の読込み。
+//! 未知のキーがあれば読込みエラーとして起動を中止する（綴り間違いで権限が外れたり付いたりすることを防ぐ）。
+
+pub const MAX_SERVERS: usize = 12
+pub const MAX_CAPS: usize = 16
+
+@derive(Clone, Copy)
+pub struct CapSpec {
+    pub to: &'static []u8
+    pub kind: &'static []u8
+    pub rights: u64
+    pub badge: u64
+}
+
+@derive(Clone, Copy)
+pub struct Server {
+    pub name: &'static []u8
+    pub image: &'static []u8
+    pub priority: u64
+    pub budget_us: u64
+    pub period_us: u64
+    pub memory_mib: u64
+    pub core: u64
+    pub passive: bool
+    pub restart_always: bool
+    pub initrd: bool
+    pub audit_ring: bool
+    pub test_privileges: bool
+    pub caps: [MAX_CAPS]CapSpec
+    pub ncaps: usize
+    /// 必須キーが揃っているかの印（ビット）
+    pub seen: u64
+}
+
+pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes(), rights: 0, badge: 0 } }
+
+pub fn empty_server() -> Server {
+    Server {
+        name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, core: 0,
+        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false,
+        caps: [empty_cap(); 16], ncaps: 0, seen: 0,
+    }
+}
+
+pub fn eq(a: &[]u8, b: &str) -> bool {
+    let bb = b.as_bytes()
+    if a.len() != bb.len() { return false }
+    let mut i = 0
+    while i < a.len() {
+        if a[i] != bb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// 読込み器（入力全体と現在位置）
+struct P {
+    s: &'static []u8
+    i: usize
+    line: u64
+}
+
+enum Val {
+    Str(&'static []u8)
+    Int(u64)
+    Bool(bool)
+    Arr
+}
+
+impl P {
+    fn peek(&self) -> u8 { if self.i < self.s.len() { self.s[self.i] } else { 0 } }
+    fn skip_ws(&mut self, newlines: bool) {
+        loop {
+            let c = self.peek()
+            if c == 32 || c == 9 || c == 13 { self.i += 1 }
+            else if c == 35 {
+                while self.i < self.s.len() && self.peek() != 10 { self.i += 1 }
+            } else if newlines && c == 10 { self.i += 1; self.line += 1 }
+            else { return }
+        }
+    }
+    fn ident(&mut self) -> &'static []u8 {
+        let st = self.i
+        loop {
+            let c = self.peek()
+            if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45 { self.i += 1 } else { break }
+        }
+        &self.s[st..self.i]
+    }
+    fn expect(&mut self, c: u8) -> Result[(), u64] {
+        self.skip_ws(false)
+        if self.peek() != c { return Err(self.line) }
+        self.i += 1
+        Ok(())
+    }
+    fn value(&mut self) -> Result[Val, u64] {
+        self.skip_ws(false)
+        let c = self.peek()
+        if c == 34 {
+            self.i += 1
+            let st = self.i
+            while self.i < self.s.len() && self.peek() != 34 && self.peek() != 10 { self.i += 1 }
+            if self.peek() != 34 { return Err(self.line) }
+            let v = &self.s[st..self.i]
+            self.i += 1
+            return Ok(Val.Str(v))
+        }
+        if c >= 48 && c <= 57 {
+            let mut v: u64 = 0
+            if c == 48 && self.i + 1 < self.s.len() && self.s[self.i + 1] == 120 {
+                self.i += 2
+                loop {
+                    let d = self.peek()
+                    let x = if d >= 48 && d <= 57 { d - 48 } else if d >= 97 && d <= 102 { d - 87 } else if d >= 65 && d <= 70 { d - 55 } else if d == 95 { self.i += 1; continue } else { break }
+                    v = v * 16 + x as u64
+                    self.i += 1
+                }
+            } else {
+                loop {
+                    let d = self.peek()
+                    if d >= 48 && d <= 57 { v = v * 10 + (d - 48) as u64; self.i += 1 } else if d == 95 { self.i += 1 } else { break }
+                }
+            }
+            return Ok(Val.Int(v))
+        }
+        let w = self.ident()
+        if eq(w, "true") { return Ok(Val.Bool(true)) }
+        if eq(w, "false") { return Ok(Val.Bool(false)) }
+        if c == 91 { return Ok(Val.Arr) }
+        Err(self.line)
+    }
+}
+
+fn rights_of(s: &[]u8) -> u64 {
+    let mut r: u64 = 0
+    let mut i = 0
+    while i < s.len() {
+        match s[i] {
+            82 => r |= kura_abi.R_READ
+            87 => r |= kura_abi.R_WRITE
+            71 => r |= kura_abi.R_GRANT
+            _ => {}
+        }
+        i += 1
+    }
+    r
+}
+
+fn cap_table(p: &mut P) -> Result[CapSpec, u64] {
+    let mut c = empty_cap()
+    p.expect(123)?
+    loop {
+        p.skip_ws(true)
+        if p.peek() == 125 { p.i += 1; break }
+        let k = p.ident()
+        p.expect(61)?
+        let v = p.value()?
+        if eq(k, "to") { match v { Val.Str(s) => c.to = s, _ => return Err(p.line) } }
+        else if eq(k, "kind") { match v { Val.Str(s) => c.kind = s, _ => return Err(p.line) } }
+        else if eq(k, "rights") { match v { Val.Str(s) => c.rights = rights_of(s), _ => return Err(p.line) } }
+        else if eq(k, "badge") { match v { Val.Int(x) => c.badge = x, _ => return Err(p.line) } }
+        else { return Err(p.line) }
+        p.skip_ws(true)
+        if p.peek() == 44 { p.i += 1 }
+    }
+    Ok(c)
+}
+
+/// ポリシーを読む。戻り値は読んだサーバの数。誤りは行番号を Err で返す
+pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
+    let mut p = P { s: src, i: 0, line: 1 }
+    let mut n: usize = 0
+    loop {
+        p.skip_ws(true)
+        if p.i >= src.len() { break }
+        if p.peek() == 91 {
+            // [[server]]
+            p.i += 1
+            p.expect(91)?
+            let h = p.ident()
+            if !eq(h, "server") { return Err(p.line) }
+            p.expect(93)?
+            p.expect(93)?
+            if n >= MAX_SERVERS { return Err(p.line) }
+            out[n] = empty_server()
+            n += 1
+            continue
+        }
+        if n == 0 { return Err(p.line) }
+        let k = p.ident()
+        p.expect(61)?
+        let v = p.value()?
+        let s = &mut out[n - 1]
+        match v {
+            Val.Str(x) => {
+                if eq(k, "name") { s.name = x; s.seen |= 1 }
+                else if eq(k, "image") { s.image = x; s.seen |= 2 }
+                else if eq(k, "restart") {
+                    if eq(x, "always") { s.restart_always = true } else if !eq(x, "never") { return Err(p.line) }
+                } else { return Err(p.line) }
+            }
+            Val.Int(x) => {
+                if eq(k, "priority") { if x > 254 { return Err(p.line) }; s.priority = x; s.seen |= 4 }
+                else if eq(k, "budget_us") { s.budget_us = x; s.seen |= 8 }
+                else if eq(k, "period_us") { s.period_us = x; s.seen |= 16 }
+                else if eq(k, "memory_mib") { s.memory_mib = x; s.seen |= 32 }
+                else if eq(k, "core") { s.core = x }
+                else { return Err(p.line) }
+            }
+            Val.Bool(x) => {
+                if eq(k, "passive") { s.passive = x }
+                else if eq(k, "initrd") { s.initrd = x }
+                else if eq(k, "audit_ring") { s.audit_ring = x }
+                else if eq(k, "test_privileges") { s.test_privileges = x }
+                else { return Err(p.line) }
+            }
+            Val.Arr => {
+                if !eq(k, "caps") { return Err(p.line) }
+                s.seen |= 64
+                p.i += 1
+                loop {
+                    p.skip_ws(true)
+                    if p.peek() == 93 { p.i += 1; break }
+                    let c = cap_table(&mut p)?
+                    if s.ncaps >= MAX_CAPS { return Err(p.line) }
+                    s.caps[s.ncaps] = c
+                    s.ncaps += 1
+                    p.skip_ws(true)
+                    if p.peek() == 44 { p.i += 1 }
+                }
+            }
+        }
+    }
+    // 必須キー：name・image・priority・budget_us・period_us・memory_mib・caps
+    let mut i = 0
+    while i < n {
+        if out[i].seen != 127 { return Err(0) }
+        i += 1
+    }
+    Ok(n)
+}
+
+use kura_abi

@@ -190,6 +190,7 @@ pub const SLOT_IO_SPACE: u64 = 6
 pub const FIRST_FREE_SLOT: u64 = 16
 
 @repr(C)
+@derive(Clone, Copy)
 pub struct UntypedDesc {
     pub paddr: u64
     pub size_bits: u8
@@ -246,6 +247,11 @@ pub const FS_CLOSE: u64 = 0x204
 pub const KEYS_SIGN: u64 = 0x300
 pub const KEYS_RANDOM: u64 = 0x301
 pub const AUDIT_EVENT: u64 = 0x400
+/// 監査サーバへの問い合わせ：種別 MR0 の件数と、ハッシュ鎖の先頭 8 バイト
+pub const AUDIT_QUERY: u64 = 0x401
+/// 試験用ドライバ（servers/drv）：応答と、意図的な異常終了
+pub const DRV_PING: u64 = 0x700
+pub const DRV_CRASH: u64 = 0x701
 pub const BLK_READ: u64 = 0x500
 pub const BLK_WRITE: u64 = 0x501
 pub const ROOT_EXIT: u64 = 0x600

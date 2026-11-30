@@ -17,8 +17,9 @@ BUILD = os.path.join(KURA, "build")
 KEY = os.path.join(KURA, "keys", "dev_ed25519.pem")
 IMAGE_VERSION = 1
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
-PROGRAMS = [("root.elf", "root")]
-EXTRA = []  # (initrd 内の名前, ファイル)
+PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
+            ("net.elf", "servers/net"), ("keys.elf", "servers/keys"), ("ktest.elf", "tests/ktest")]
+EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
 
 
 def sh(cmd, cwd=None):
@@ -80,7 +81,7 @@ def build(tamper=False):
     loader = os.path.join(build_pkg("boot"), "kura_boot.efi")
     files = []
     for name, d in PROGRAMS:
-        files.append((name, open(os.path.join(build_pkg(d), "kura_" + d.replace("servers/", "").replace("tests/", "")), "rb").read()))
+        files.append((name, open(os.path.join(build_pkg(d), "kura_" + os.path.basename(d)), "rb").read()))
     for name, p in EXTRA:
         files.append((name, open(os.path.join(KURA, p), "rb").read()))
     initrd = mkinitrd(files)
@@ -117,6 +118,14 @@ def qemu(timeout=120, extra=()):
         cmd[1:1] = ["-enable-kvm"]
     start = time.time()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    import threading
+    def watchdog():
+        if p.poll() is None:
+            print("\nkura: QEMU timed out after %ds" % timeout, flush=True)
+            p.kill()
+    timer = threading.Timer(timeout, watchdog)
+    timer.daemon = True
+    timer.start()
     out = bytearray()
     try:
         while True:
@@ -126,12 +135,9 @@ def qemu(timeout=120, extra=()):
             out += b
             sys.stdout.write(b.decode("utf-8", "replace").replace("\x1b", ""))
             sys.stdout.flush()
-            if time.time() - start > timeout:
-                p.kill()
-                print("\nkura: QEMU timed out after %ds" % timeout)
-                break
     finally:
         p.wait()
+        timer.cancel()
     # isa-debug-exit：書いた値 v に対して終了コード (v << 1) | 1
     return p.returncode, out.decode("utf-8", "replace")
 

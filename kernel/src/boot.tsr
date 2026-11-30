@@ -245,15 +245,20 @@ pub fn init(h: &Handoff) {
     // ---- initrd を読取専用の Frame として渡し、root の空間にもマップする ----
     bi.initrd_frames_start = cx.next
     let ipages = (h.initrd_len + 4095) / 4096
+    // まず Frame のケイパビリティを連続したスロットに作り、その後でマップする（途中で作る PageTable が範囲に混ざらないように）
     k = 0
     while k < ipages {
         let s = cx.take()
         cte(cx.slot(s)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_READ, 12, h.initrd_phys + k * 4096, 0)
         cdt.init_root(cx.slot(s))
-        cx.map(cx.slot(s), INITRD_VA + k * 4096, kura_abi.MAP_R)
         k += 1
     }
     bi.initrd_frames_end = cx.next
+    k = 0
+    while k < ipages {
+        cx.map(cx.slot(bi.initrd_frames_start + k), INITRD_VA + k * 4096, kura_abi.MAP_R)
+        k += 1
+    }
     bi.initrd_vaddr = INITRD_VA
     bi.initrd_len = h.initrd_len
 

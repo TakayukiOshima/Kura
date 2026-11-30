@@ -59,6 +59,11 @@ pub fn cte_pa(c: &Cte) -> u64 { phys.pa_of(c as *const Cte as u64) }
 @repr(C)
 pub struct Tcb {
     pub ctx: [24]u64
+    /// 埋め込みのスロット。CDT はリンクの下位 5 ビットに深さを持つため、CTE は 32 バイト境界に置く（オフセット 192〜319）
+    pub cspace_root: Cte
+    pub vspace_root: Cte
+    pub ipc_buffer: Cte
+    pub fault_handler: Cte
     pub state: u8
     pub priority: u8
     pub mcp: u8
@@ -66,10 +71,6 @@ pub struct Tcb {
     pub affinity: u16
     pub in_ready: u8
     pub ipc_flags: u8
-    pub cspace_root: Cte
-    pub vspace_root: Cte
-    pub ipc_buffer: Cte
-    pub fault_handler: Cte
     pub ipc_buffer_vaddr: u64
     pub sched_context: u64
     pub reply: u64
@@ -188,6 +189,21 @@ fn layouts_match_the_design() {
     assert(std.intrinsics.size_of[Reply]() == 32)
     assert(std.intrinsics.size_of[SchedContext]() <= 256)
     assert(std.intrinsics.size_of[Tcb]() <= TCB_FPU_OFFSET as usize)
+}
+
+@test
+fn embedded_ctes_are_32_byte_aligned() {
+    // SAFETY: 配置を調べるためだけに、0 番地を基準にしたアドレスを計算する（参照外しはしない）
+    let base: u64 = 0x10000
+    let t = unsafe { &*(base as *const Tcb) }
+    let offs: [4]u64 = [
+        &t.cspace_root as *const Cte as u64 - base,
+        &t.vspace_root as *const Cte as u64 - base,
+        &t.ipc_buffer as *const Cte as u64 - base,
+        &t.fault_handler as *const Cte as u64 - base,
+    ]
+    let mut i = 0
+    while i < 4 { assert(offs[i] % 32 == 0); i += 1 }
 }
 
 @test
