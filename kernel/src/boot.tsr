@@ -119,6 +119,7 @@ pub fn init(h: &Handoff) {
     sched.core(0).online = 1
     // 恒等写像（ブートローダの名残り）を外す。ユーザ空間の半分は VSpace ごとに作る
     phys.wr64(h.pml4_phys, 0)
+    // SAFETY: アドレスを取るだけ（BOOT_SLOTS はカーネルだけが使う起動用のスロット）
     let boot_slots = unsafe { &BOOT_SLOTS as *const [32]u64 as u64 }
     let mut cx = Ctx {
         kvirt: h.kernel_virt,
