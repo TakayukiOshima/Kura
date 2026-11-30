@@ -1,0 +1,9 @@
+[package]
+name = "kura_libos"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+std = "core"
+
+[dependencies]
+kura_abi = { path = "../abi" }

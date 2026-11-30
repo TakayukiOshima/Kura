@@ -26,6 +26,8 @@ pub struct Core {
     pub ipc_count: u64
     pub fault_count: u64
     pub idle_ticks: u64
+    /// FPU の内容を最後に持っていたスレッド
+    pub fpu_owner: u64
 }
 
 pub static mut CORES: [64]Core = [Core {
@@ -41,6 +43,7 @@ pub static mut CORES: [64]Core = [Core {
     ipc_count: 0,
     fault_count: 0,
     idle_ticks: 0,
+    fpu_owner: 0,
 }; 64]
 
 /// 起動したコアの数
@@ -56,13 +59,14 @@ pub fn core(i: u64) -> &'static mut Core {
 pub fn ns_to_ticks(ns: u64) -> u64 {
     // SAFETY: 起動時に一度だけ書かれる
     let hz = unsafe { TSC_HZ }
-    ((ns as u128) * (hz as u128) / 1_000_000_000u128) as u64
+    // u128 の除算（実行時ライブラリが要る）を避け、u64 の範囲で桁あふれしないように分けて計算する
+    (ns / 1_000_000_000) * hz + ((ns % 1_000_000_000) * hz) / 1_000_000_000
 }
 pub fn ticks_to_ns(t: u64) -> u64 {
     // SAFETY: 同上
     let hz = unsafe { TSC_HZ }
     if hz == 0 { return 0 }
-    ((t as u128) * 1_000_000_000u128 / (hz as u128)) as u64
+    (t / hz) * 1_000_000_000 + ((t % hz) * 1_000_000_000) / hz
 }
 
 // ---------------- 実行キュー ----------------
@@ -221,7 +225,8 @@ pub fn sc_charge(scp: u64, used: u64) {
             // 一部だけ使った補充は、使った分だけ開始時刻を進める
             s.refill_time[h] = start + take
         }
-        push_refill(s, start + s.period, take)
+        let per = s.period
+        push_refill(s, start + per, take)
         guard += 1
     }
 }

@@ -15,7 +15,8 @@ SECTIONS {
     .rela.dyn : { *(.rela.dyn) *(.rela.*) } :rodata
     .dynsym : { *(.dynsym) } :rodata
     .dynstr : { *(.dynstr) } :rodata
-    .hash : { *(.hash) *(.gnu.hash) } :rodata
+    .hash : { *(.hash) } :rodata
+    .gnu.hash : { *(.gnu.hash) } :rodata
     .dynamic : { *(.dynamic) } :rodata :dynamic
     . = ALIGN(4096);
     .data : ALIGN(4096) { *(.data .data.*) *(.got .got.*) } :data

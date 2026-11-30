@@ -467,6 +467,7 @@ kura_idle_wait:
 kura_user_ds:
     .word USER_SS
 
+    .section .data.rel.ro, "aw"
     .globl kura_isr_table
     .p2align 3
 kura_isr_table:
@@ -732,3 +733,37 @@ kura_isr_table:
 boot_stack:
     .skip 65536
 boot_stack_top:
+
+    .text
+/* Tsurugi から割込み入口・syscall 入口のアドレスを得るための補助 */
+    .globl kura_isr_addr
+kura_isr_addr:
+    leaq kura_isr_table(%rip), %rax
+    movq (%rax,%rdi,8), %rax
+    ret
+    .globl kura_syscall_addr
+kura_syscall_addr:
+    leaq kura_syscall_entry(%rip), %rax
+    ret
+/* GDT を読み込み、セグメントを設定し直す（RDI = GDTR の記述子） */
+    .globl kura_load_gdt
+kura_load_gdt:
+    lgdt (%rdi)
+    pushq $0x08
+    leaq 1f(%rip), %rax
+    pushq %rax
+    lretq
+1:  movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    xorw %ax, %ax
+    movw %ax, %fs
+    movw %ax, %gs
+    movw $0x28, %ax
+    ltr %ax
+    ret
+    .globl kura_load_idt
+kura_load_idt:
+    lidt (%rdi)
+    ret

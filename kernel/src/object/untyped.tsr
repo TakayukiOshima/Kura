@@ -1,0 +1,116 @@
+//! Untyped と retype（詳細設計書 6.1）。オブジェクトのメモリはすべて Untyped から切り出す（FR-06）。
+//! 切り出しは先頭から順に進むウォーターマーク方式で、部分的な解放はしない。切り出した範囲は親の範囲内に収まり、
+//! 既存の子と重ならない（検証項目 retype_bounds）。
+
+use kura_kernel.mm.phys
+use kura_kernel.mm.vspace
+use kura_kernel.object.types
+use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.cdt
+use kura_kernel.object.cspace
+use kura_abi
+
+/// Untyped の word1：ビット 63 がデバイス領域、47:0 がウォーターマーク（次に切り出す位置のオフセット）
+pub const DEVICE_BIT: u64 = 1 << 63
+
+pub fn watermark(c: &Cap) -> u64 { c.w1 & 0xFFFF_FFFF_FFFF }
+pub fn is_device(c: &Cap) -> bool { c.w1 & DEVICE_BIT != 0 }
+
+pub fn untyped_cap(pa: u64, size_bits: u64, device: bool) -> Cap {
+    Cap.new(kura_abi.OBJ_UNTYPED, kura_abi.R_ALL, size_bits, pa, if device { DEVICE_BIT } else { 0 })
+}
+
+/// 切り出し計画：開始位置（Untyped 内のオフセット）。範囲外なら Err（純粋な計算。形式検証の対象）
+pub fn plan(parent_size_bits: u64, wm: u64, obj_bits: u64, count: u64) -> Result[u64, u64] {
+    if obj_bits >= 48 || parent_size_bits >= 48 || count == 0 || count > 4096 { return Err(kura_abi.E_RANGE) }
+    let size: u64 = 1u64 << obj_bits
+    let start = (wm + size - 1) & !(size - 1)
+    let total = size * count
+    let limit: u64 = 1u64 << parent_size_bits
+    if start > limit || total > limit - start { return Err(kura_abi.E_NOT_ENOUGH_MEMORY) }
+    Ok(start)
+}
+
+/// 新しいオブジェクトの初期化と、そのケイパビリティ
+fn init_object(t: u64, pa: u64, size_bits: u64, obj_bits: u64, device: bool, next_id: u64) -> Cap {
+    if !device { phys.zero(pa, 1u64 << obj_bits) }
+    match t {
+        kura_abi.OBJ_UNTYPED => untyped_cap(pa, size_bits, device)
+        kura_abi.OBJ_CNODE => Cap.new(t, kura_abi.R_ALL, size_bits, pa, 0)
+        kura_abi.OBJ_TCB => {
+            let x = tcb(pa)
+            x.id = next_id
+            x.state = kura_abi.TS_INACTIVE
+            Cap.new(t, kura_abi.R_ALL, 0, pa, 0)
+        }
+        kura_abi.OBJ_VSPACE => {
+            vspace.init_vspace(pa)
+            let asid = vspace.asid_alloc(pa)
+            Cap.new(t, kura_abi.R_ALL, 0, pa, asid)
+        }
+        kura_abi.OBJ_FRAME => Cap.new(t, kura_abi.R_ALL, size_bits, pa, 0)
+        _ => Cap.new(t, kura_abi.R_ALL, 0, pa, 0)
+    }
+}
+
+pub static mut NEXT_TCB_ID: u64 = 1
+
+fn free_asids() -> u64 {
+    let mut n: u64 = 0
+    let mut i: u64 = 1
+    while i < 4096 {
+        if vspace.asid_lookup(i) == 0 { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// Retype：untyped_slot の Untyped から、型 t のオブジェクトを count 個作り、dst_cnode の dst_index から順に置く。
+/// 4.2 の順に検査し、すべて通るまで状態を変えない
+pub fn retype(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_index: u64, count: u64) -> u64 {
+    let u = &cte(untyped_slot).cap
+    let device = is_device(u)
+    // 引数の範囲
+    if t == kura_abi.OBJ_NULL || t > kura_abi.OBJ_FRAME { return kura_abi.E_INVALID_ARGUMENT }
+    if t == kura_abi.OBJ_UNTYPED && (size_bits < 4 || size_bits >= u.size_bits()) { return kura_abi.E_RANGE }
+    if t == kura_abi.OBJ_CNODE && (size_bits < 1 || size_bits > 24) { return kura_abi.E_RANGE }
+    if t == kura_abi.OBJ_FRAME && size_bits != 12 && size_bits != 21 { return kura_abi.E_INVALID_ARGUMENT }
+    // デバイス領域からは Frame しか作れない（通常メモリとして使わせない、基本設計書 5.1）
+    if device && t != kura_abi.OBJ_FRAME { return kura_abi.E_INVALID_ARGUMENT }
+    if count == 0 || count > 4096 { return kura_abi.E_RANGE }
+    if dst_cnode.typ() != kura_abi.OBJ_CNODE { return kura_abi.E_INVALID_CAPABILITY }
+    let slots: u64 = 1u64 << dst_cnode.size_bits()
+    if dst_index >= slots || count > slots - dst_index { return kura_abi.E_RANGE }
+    let obj_bits = kura_abi.object_size_bits(t, size_bits)
+    // 宛先スロットの空き
+    let mut i: u64 = 0
+    while i < count {
+        if !cte(cspace.slot_pa(dst_cnode, dst_index + i)).cap.is_null() { return kura_abi.E_DELETE_FIRST }
+        i += 1
+    }
+    // 残量
+    let start = match plan(u.size_bits(), watermark(u), obj_bits, count) {
+        Ok(s) => s
+        Err(e) => return e
+    }
+    if t == kura_abi.OBJ_VSPACE && free_asids() < count { return kura_abi.E_NOT_ENOUGH_MEMORY }
+    // ---- ここから状態を変える ----
+    let base = u.obj()
+    i = 0
+    while i < count {
+        let pa = base + start + i * (1u64 << obj_bits)
+        // SAFETY: ビッグカーネルロックの内側
+        let id = unsafe {
+            NEXT_TCB_ID += 1
+            NEXT_TCB_ID
+        }
+        let c = init_object(t, pa, size_bits, obj_bits, device, id)
+        let dst = cspace.slot_pa(dst_cnode, dst_index + i)
+        cte(dst).cap = c
+        cdt.insert_child(untyped_slot, dst)
+        i += 1
+    }
+    let nu = &mut cte(untyped_slot).cap
+    nu.w1 = (nu.w1 & DEVICE_BIT) | ((start + count * (1u64 << obj_bits)) & 0xFFFF_FFFF_FFFF)
+    kura_abi.OK
+}

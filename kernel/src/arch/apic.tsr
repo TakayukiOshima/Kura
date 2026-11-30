@@ -1,0 +1,77 @@
+//! Local APIC（xAPIC、物理 0xFEE00000 を物理メモリの写像経由で触る）。タイマはティックレスで、
+//! 次に必要な時刻にだけ1回ずつ設定する（詳細設計書 7.3）。TSC デッドラインモードがあれば使い、なければワンショットにする。
+
+use kura_kernel.arch.cpu
+use kura_kernel.mm.phys
+
+pub const TIMER_VECTOR: u64 = 0x20
+pub const SPURIOUS_VECTOR: u64 = 0xFF
+const BASE: u64 = 0xFEE0_0000
+
+static mut DEADLINE_MODE: bool = false
+/// ワンショット時：TSC 1 刻みあたりの APIC タイマの刻み（2^16 倍）
+static mut APIC_PER_TSC: u64 = 0
+
+fn rd(reg: u64) -> u32 {
+    // SAFETY: Local APIC のレジスタ（volatile で読む）
+    unsafe { std.intrinsics.volatile_load((phys.va(BASE + reg)) as *const u32) }
+}
+fn wr(reg: u64, v: u32) {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_store((phys.va(BASE + reg)) as *mut u32, v) }
+}
+
+pub fn id() -> u64 { (rd(0x20) >> 24) as u64 }
+
+pub fn eoi() { wr(0xB0, 0) }
+
+pub fn init() {
+    // 旧来の PIC（8259）は使わないので全部マスクする
+    cpu.outb(0x21, 0xFF)
+    cpu.outb(0xA1, 0xFF)
+    cpu.wrmsr(0x1B, cpu.rdmsr(0x1B) | (1 << 11))
+    wr(0xF0, (SPURIOUS_VECTOR as u32) | 0x100)
+    wr(0x80, 0)
+    let (_, _, c, _) = cpu.cpuid(1, 0)
+    if (c >> 24) & 1 == 1 {
+        // SAFETY: 起動時に一度だけ書く
+        unsafe { DEADLINE_MODE = true }
+        wr(0x320, (TIMER_VECTOR as u32) | (2 << 17))
+    } else {
+        // ワンショット：TSC と比べて APIC タイマの速さを測る
+        wr(0x3E0, 0xB)
+        wr(0x320, (TIMER_VECTOR as u32) | (1 << 16))
+        wr(0x380, 0xFFFF_FFFF)
+        let t0 = cpu.rdtsc()
+        while cpu.rdtsc() - t0 < 10_000_000 { cpu.pause() }
+        let used = 0xFFFF_FFFFu64 - rd(0x390) as u64
+        // SAFETY: 同上
+        unsafe { APIC_PER_TSC = (used << 16) / 10_000_000 }
+        wr(0x320, TIMER_VECTOR as u32)
+    }
+}
+
+pub fn deadline_mode() -> bool {
+    // SAFETY: 起動時に一度だけ書かれる
+    unsafe { DEADLINE_MODE }
+}
+
+/// TSC の時刻 at にタイマ割込みを1回起こす（0xFFFF... なら止める）
+pub fn set_deadline(at: u64) {
+    // SAFETY: 同上
+    if unsafe { DEADLINE_MODE } {
+        if at == 0xFFFF_FFFF_FFFF_FFFF { cpu.wrmsr(0x6E0, 0) } else { cpu.wrmsr(0x6E0, if at == 0 { 1 } else { at }) }
+        return
+    }
+    if at == 0xFFFF_FFFF_FFFF_FFFF {
+        wr(0x380, 0)
+        return
+    }
+    let now = cpu.rdtsc()
+    let d = if at > now { at - now } else { 1 }
+    // SAFETY: 同上
+    let mut n = ((d as u128) * (unsafe { APIC_PER_TSC } as u128) >> 16) as u64
+    if n == 0 { n = 1 }
+    if n > 0xFFFF_FFFF { n = 0xFFFF_FFFF }
+    wr(0x380, n as u32)
+}

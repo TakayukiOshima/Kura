@@ -1,0 +1,312 @@
+//! 起動処理（基本設計書 7.1 の 4〜5、詳細設計書 8.1）：カーネルの状態を初期化し、initrd の root.elf から root task を作り、
+//! 全 Untyped・デバイス資源のケイパビリティを渡す。root task のオブジェクトも Untyped から retype して作る（FR-06）。
+
+use kura_kernel.mm.phys
+use kura_kernel.mm.vspace
+use kura_kernel.object.types
+use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.cdt
+use kura_kernel.object.cspace
+use kura_kernel.object.cnode
+use kura_kernel.object.untyped
+use kura_kernel.sched.sched
+use kura_kernel.ipc.ipc
+use kura_kernel.audit
+use kura_kernel.console
+use kura_abi
+use kura_abi.{BootInfo, UntypedDesc}
+use kura_abi.boot
+use kura_abi.boot.Handoff
+use kura_abi.elf
+
+pub const ROOT_CNODE_BITS: u64 = 12
+pub const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
+pub const STACK_PAGES: u64 = 16
+pub const IPC_BUFFER_VA: u64 = 0x0000_7FFF_1000_0000
+pub const BOOTINFO_VA: u64 = 0x0000_7FFF_1000_1000
+pub const INITRD_VA: u64 = 0x0000_7FFE_0000_0000
+pub const SLOT_AUDIT_RING: u64 = 7
+pub const SLOT_ROOT_SC: u64 = 8
+
+/// カーネルが持つ起動用のスロット（8 スロットの CNode として使う）。0：起動用 Untyped、1：root の CNode（移動前）
+@align(256)
+static mut BOOT_SLOTS: [32]u64 = [0; 32]
+
+struct Ctx {
+    kvirt: u64
+    kphys: u64
+    root_cn: Cap
+    vs: Cap
+    next: u64
+    boot_ut: u64
+}
+
+impl Ctx {
+    fn kpa(&self, va: u64) -> u64 { va - self.kvirt + self.kphys }
+    fn slot(&self, i: u64) -> u64 { cspace.slot_pa(&self.root_cn, i) }
+    fn take(&mut self) -> u64 {
+        let s = self.next
+        self.next += 1
+        s
+    }
+    /// 起動用 Untyped から型 t のオブジェクトを1つ作り、root の CNode のスロット i に置く
+    fn make(&self, t: u64, bits: u64, i: u64) -> u64 {
+        let r = untyped.retype(self.boot_ut, t, bits, &self.root_cn, i, 1)
+        if r != kura_abi.OK {
+            console.puts("kura: boot retype failed: ")
+            console.puts(kura_abi.error_name(r))
+            console.puts("\n")
+            panic("cannot create root task objects")
+        }
+        cte(self.slot(i)).cap.obj()
+    }
+    /// Frame をマップする。途中の表がなければ PageTable を作って入れる
+    fn map(&mut self, frame_slot: u64, va: u64, perm: u64) {
+        let mut tries = 0
+        loop {
+            let r = vspace.map_frame(frame_slot, &self.vs, va, perm)
+            if r == kura_abi.OK { return }
+            if r != kura_abi.E_FAILED_LOOKUP || tries > 3 {
+                console.puts("kura: boot map failed: ")
+                console.puts(kura_abi.error_name(r))
+                console.puts("\n")
+                panic("cannot map root task")
+            }
+            let s = self.take()
+            self.make(kura_abi.OBJ_PAGE_TABLE, 0, s)
+            let r2 = vspace.map_table(self.slot(s), &self.vs, va)
+            if r2 != kura_abi.OK { panic("cannot map a page table for the root task") }
+            tries += 1
+        }
+    }
+}
+
+fn log2_floor(x: u64) -> u64 {
+    let mut n: u64 = 0
+    while n < 63 && (1u64 << (n + 1)) <= x { n += 1 }
+    n
+}
+
+/// 物理範囲 [base, end) を、境界のそろった 2 の累乗の大きさの Untyped に分けて root の CNode に置く
+fn give_untyped(cx: &mut Ctx, bi: &mut BootInfo, base: u64, end: u64, device: bool) {
+    let mut b = (base + 4095) & !4095
+    let e = end & !4095
+    while b < e {
+        let mut bits = log2_floor(e - b)
+        // 先頭の境界にそろう大きさまで小さくする
+        while bits > 12 && b & ((1u64 << bits) - 1) != 0 { bits -= 1 }
+        if bits > 47 { bits = 47 }
+        let n = cx.next - bi.untyped_start
+        if n as usize >= kura_abi.MAX_UNTYPED { return }
+        let s = cx.take()
+        cte(cx.slot(s)).cap = untyped.untyped_cap(b, bits, device)
+        cdt.init_root(cx.slot(s))
+        bi.untyped_desc[n as usize] = UntypedDesc { paddr: b, size_bits: bits as u8, is_device: if device { 1 } else { 0 }, numa_node: 0, pad: [0; 5] }
+        b += 1u64 << bits
+    }
+}
+
+/// 起動処理の本体。戻ったら root task が実行可能になっている
+pub fn init(h: &Handoff) {
+    // SAFETY: 単一コア・割込み禁止の起動処理の中で一度だけ書く
+    unsafe {
+        phys.PHYS_OFFSET = h.phys_offset
+        vspace.KERNEL_PML4 = h.pml4_phys
+        vspace.ON_HW = true
+        sched.TSC_HZ = h.tsc_hz
+        sched.CORE_COUNT = 1
+    }
+    sched.core(0).online = 1
+    // 恒等写像（ブートローダの名残り）を外す。ユーザ空間の半分は VSpace ごとに作る
+    phys.wr64(h.pml4_phys, 0)
+    let boot_slots = unsafe { &BOOT_SLOTS as *const [32]u64 as u64 }
+    let mut cx = Ctx {
+        kvirt: h.kernel_virt,
+        kphys: h.kernel_phys,
+        root_cn: Cap.null(),
+        vs: Cap.null(),
+        next: 0,
+        boot_ut: 0,
+    }
+    let bs = cx.kpa(boot_slots)
+    let boot_cn = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 3, bs, 0)
+
+    // ---- 起動用 Untyped：最大の空き領域の先頭 16 MiB（2 MiB 境界） ----
+    let mut best: usize = 0
+    let mut best_len: u64 = 0
+    let mut i: usize = 0
+    while i < h.mem_count as usize {
+        let r = h.mem[i]
+        if r.kind == boot.MEM_USABLE && r.len > best_len { best = i; best_len = r.len }
+        i += 1
+    }
+    let rb = h.mem[best].base
+    let ut_base = (if rb < 0x10_0000 { 0x10_0000 } else { rb } + 0x1F_FFFF) & !0x1F_FFFF
+    let ut_bits: u64 = 24
+    if ut_base + (1u64 << ut_bits) > rb + best_len { panic("not enough memory to boot (need 16 MiB)") }
+    cx.boot_ut = bs
+    cte(bs).cap = untyped.untyped_cap(ut_base, ut_bits, false)
+    cdt.init_root(bs)
+
+    // ---- root の CNode（4096 スロット）。ガードで 64 ビットの CPtr がそのままスロット番号になる ----
+    let r = untyped.retype(bs, kura_abi.OBJ_CNODE, ROOT_CNODE_BITS, &boot_cn, 1, 1)
+    if r != kura_abi.OK { panic("cannot create the root CNode") }
+    let cn_slot_boot = cspace.slot_pa(&boot_cn, 1)
+    cte(cn_slot_boot).cap.w1 = cspace.cnode_w1(64 - ROOT_CNODE_BITS, 0)
+    cx.root_cn = cte(cn_slot_boot).cap.dup()
+    cnode.move_cap(cn_slot_boot, cx.slot(kura_abi.SLOT_CNODE))
+
+    // ---- 固定スロット ----
+    let tcb_pa = cx.make(kura_abi.OBJ_TCB, 0, kura_abi.SLOT_TCB)
+    cx.make(kura_abi.OBJ_VSPACE, 0, kura_abi.SLOT_VSPACE)
+    cx.vs = cte(cx.slot(kura_abi.SLOT_VSPACE)).cap.dup()
+    cte(cx.slot(kura_abi.SLOT_IRQ_CONTROL)).cap = Cap.new(kura_abi.OBJ_IRQ_CONTROL, kura_abi.R_ALL, 0, 0, 0)
+    cdt.init_root(cx.slot(kura_abi.SLOT_IRQ_CONTROL))
+    let ipcbuf = cx.make(kura_abi.OBJ_FRAME, 12, kura_abi.SLOT_IPC_BUFFER)
+    let bip = cx.make(kura_abi.OBJ_FRAME, 12, kura_abi.SLOT_BOOTINFO)
+    let ring = cx.make(kura_abi.OBJ_FRAME, 12, SLOT_AUDIT_RING)
+    // SAFETY: 起動時に一度だけ書く
+    unsafe { audit.RING = ring }
+    let scp = cx.make(kura_abi.OBJ_SCHED_CONTEXT, 0, SLOT_ROOT_SC)
+    // SAFETY: bip は消去済みの 4 KiB の Frame で、BootInfo は 4096 バイト以下
+    let bi = unsafe { phys.at[BootInfo](bip) }
+    bi.version = kura_abi.BOOTINFO_VERSION
+    bi.core_count = 1
+    bi.root_cnode_bits = ROOT_CNODE_BITS as u8
+    bi.fixed_caps[0] = kura_abi.SLOT_TCB
+    bi.fixed_caps[1] = kura_abi.SLOT_CNODE
+    bi.fixed_caps[2] = kura_abi.SLOT_VSPACE
+    bi.fixed_caps[3] = kura_abi.SLOT_IRQ_CONTROL
+    bi.fixed_caps[4] = kura_abi.SLOT_IPC_BUFFER
+    bi.fixed_caps[5] = kura_abi.SLOT_BOOTINFO
+    bi.fixed_caps[7] = SLOT_AUDIT_RING
+    bi.fixed_caps[8] = SLOT_ROOT_SC
+    bi.tsc_hz = h.tsc_hz
+    bi.random_seed = h.random_seed
+    bi.ipc_buffer_vaddr = IPC_BUFFER_VA
+    bi.bootinfo_vaddr = BOOTINFO_VA
+
+    // SchedControl（コアごと）
+    cx.next = kura_abi.FIRST_FREE_SLOT
+    bi.sched_control_start = cx.next
+    let sc0 = cx.take()
+    cte(cx.slot(sc0)).cap = Cap.new(kura_abi.OBJ_SCHED_CONTROL, kura_abi.R_ALL, 0, 0, 0)
+    cdt.init_root(cx.slot(sc0))
+    bi.sched_control_end = cx.next
+    cx.next = 64
+
+    // ---- root.elf の読込み ----
+    // SAFETY: initrd はブートローダが署名を検証して読み込んだ物理メモリで、以後書き換えない
+    let img = unsafe { phys.bytes(h.initrd_phys, h.initrd_len) }
+    let (off, len) = match boot.initrd_find(img, "root.elf") {
+        Some(x) => x
+        None => panic("initrd has no root.elf")
+    }
+    let relf = &img[off..off + len]
+    let e = match elf.parse(relf) { Some(x) => x, None => panic("root.elf is not an x86-64 ELF") }
+    let mut k: u64 = 0
+    while k < e.phnum {
+        let ph = match elf.phdr(relf, &e, k) { Some(x) => x, None => panic("bad program header in root.elf") }
+        if ph.kind == elf.PT_LOAD {
+            let w = ph.flags & elf.PF_W != 0
+            let x = ph.flags & elf.PF_X != 0
+            if w && x { panic("root.elf has a writable and executable segment (W^X)") }
+            let perm = if x { kura_abi.MAP_RX } else if w { kura_abi.MAP_RW } else { kura_abi.MAP_R }
+            let mut va = ph.vaddr & !4095
+            while va < ph.vaddr + ph.memsz {
+                let s = cx.take()
+                let fp = cx.make(kura_abi.OBJ_FRAME, 12, s)
+                // ページに入るファイルの内容を写す
+                let mut b: u64 = 0
+                while b < 4096 {
+                    let v = va + b
+                    if v >= ph.vaddr && v < ph.vaddr + ph.filesz {
+                        phys.wr8(fp + b, relf[(ph.offset + v - ph.vaddr) as usize])
+                    }
+                    b += 1
+                }
+                cx.map(cx.slot(s), va, perm)
+                va += 4096
+            }
+        }
+        k += 1
+    }
+    // スタック・IPC バッファ・BootInfo
+    k = 0
+    while k < STACK_PAGES {
+        let s = cx.take()
+        cx.make(kura_abi.OBJ_FRAME, 12, s)
+        cx.map(cx.slot(s), STACK_TOP - (k + 1) * 4096, kura_abi.MAP_RW)
+        k += 1
+    }
+    cx.map(cx.slot(kura_abi.SLOT_IPC_BUFFER), IPC_BUFFER_VA, kura_abi.MAP_RW)
+    cx.map(cx.slot(kura_abi.SLOT_BOOTINFO), BOOTINFO_VA, kura_abi.MAP_R)
+
+    // ---- initrd を読取専用の Frame として渡し、root の空間にもマップする ----
+    bi.initrd_frames_start = cx.next
+    let ipages = (h.initrd_len + 4095) / 4096
+    k = 0
+    while k < ipages {
+        let s = cx.take()
+        cte(cx.slot(s)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_READ, 12, h.initrd_phys + k * 4096, 0)
+        cdt.init_root(cx.slot(s))
+        cx.map(cx.slot(s), INITRD_VA + k * 4096, kura_abi.MAP_R)
+        k += 1
+    }
+    bi.initrd_frames_end = cx.next
+    bi.initrd_vaddr = INITRD_VA
+    bi.initrd_len = h.initrd_len
+
+    // ---- 残りのメモリをすべて Untyped として渡す ----
+    let used_end = ut_base + untyped.watermark(&cte(bs).cap)
+    bi.untyped_start = cx.next
+    give_untyped(&mut cx, bi, (used_end + 0xFFFF) & !0xFFFF, ut_base + (1u64 << ut_bits), false)
+    i = 0
+    while i < h.mem_count as usize {
+        let r = h.mem[i]
+        if r.kind == boot.MEM_USABLE {
+            let mut b = if r.base < 0x10_0000 { 0x10_0000 } else { r.base }
+            let e2 = r.base + r.len
+            // 起動用 Untyped の範囲を除く
+            if b < ut_base + (1u64 << ut_bits) && e2 > ut_base {
+                if b < ut_base { give_untyped(&mut cx, bi, b, ut_base, false) }
+                b = ut_base + (1u64 << ut_bits)
+            }
+            if b < e2 { give_untyped(&mut cx, bi, b, e2, false) }
+        }
+        i += 1
+    }
+    // デバイス領域（PCI の MMIO 窓）：通常メモリとして使えないデバイス Untyped として渡す（基本設計書 5.1）
+    give_untyped(&mut cx, bi, 0xC000_0000, 0xFEC0_0000, true)
+    bi.untyped_end = cx.next
+    bi.empty_start = cx.next
+    bi.empty_end = 1u64 << ROOT_CNODE_BITS
+
+    // ---- root task のスレッド ----
+    let t = tcb(tcb_pa)
+    cnode.install(cx.slot(kura_abi.SLOT_CNODE), types.cte_pa(&t.cspace_root))
+    cnode.install(cx.slot(kura_abi.SLOT_VSPACE), types.cte_pa(&t.vspace_root))
+    cnode.install(cx.slot(kura_abi.SLOT_IPC_BUFFER), types.cte_pa(&t.ipc_buffer))
+    t.ipc_buffer_vaddr = IPC_BUFFER_VA
+    t.priority = 255
+    t.mcp = 255
+    t.ctx[ipc.RIP] = e.entry
+    // SysV ABI：関数の入口で rsp ≡ 8 (mod 16)
+    t.ctx[ipc.RSP] = STACK_TOP - 8
+    t.ctx[ipc.RDI] = BOOTINFO_VA
+    t.ctx[ipc.RFLAGS] = 0x202
+    t.ctx[ipc.KIND] = 1
+    let now = kura_kernel.arch.cpu.rdtsc()
+    // root task は CPU を占有できる（予算 = 周期 10 ms）
+    sched.sc_configure(scp, sched.ns_to_ticks(10_000_000), sched.ns_to_ticks(10_000_000), now)
+    types.sched_context(scp).tcb = tcb_pa
+    t.sched_context = scp
+    sched.make_ready(tcb_pa, now)
+    console.puts("kura: root task ready (")
+    console.dec(bi.untyped_end - bi.untyped_start)
+    console.puts(" untyped, ")
+    console.dec(ipages)
+    console.puts(" initrd pages, entry ")
+    console.hex(e.entry)
+    console.puts(")\n")
+}

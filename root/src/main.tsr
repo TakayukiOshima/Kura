@@ -1,0 +1,17 @@
+use kura_libos.io
+use kura_libos.sys
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! {
+    io.puts("root: panic: ")
+    io.puts(msg)
+    sys.halt(2)
+}
+
+@export
+extern "C" fn _start(bootinfo: u64) -> ! {
+    io.puts("root: hello from user space, bootinfo at ")
+    io.hex(bootinfo)
+    io.puts("\n")
+    sys.halt(0)
+}
