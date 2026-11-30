@@ -1,0 +1,443 @@
+//! IPC（詳細設計書 5章）：Endpoint の同期メッセージ、Reply による返信、Notification、タイムアウト、フォールトの通知。
+//! 送信と受信のどちらが先に来ても、後から来た側が相手を待ち行列から取り出して転送を完了させる。
+
+use kura_kernel.mm.phys
+use kura_kernel.object.types
+use kura_kernel.object.types.{Cap, Tcb, tcb, cte, reply, sched_context}
+use kura_kernel.object.cdt
+use kura_kernel.object.cspace
+use kura_kernel.sched.sched
+use kura_abi
+
+// context の添字（entry.S と同じ）
+pub const RAX: usize = 0
+pub const RDX: usize = 3
+pub const RSI: usize = 4
+pub const RDI: usize = 5
+pub const R8: usize = 7
+pub const R9: usize = 8
+pub const R10: usize = 9
+pub const R12: usize = 11
+pub const R13: usize = 12
+pub const RIP: usize = 15
+pub const RFLAGS: usize = 16
+pub const RSP: usize = 17
+pub const KIND: usize = 20
+
+pub fn set_result(tp: u64, err: u64) { tcb(tp).ctx[RAX] = err }
+
+// ---------------- 待ち行列（Endpoint・Notification 共通：先頭 head の下位2ビットが状態） ----------------
+
+fn q_head(obj: u64) -> u64 { phys.rd64(obj) & !3 }
+pub fn q_state(obj: u64) -> u64 { phys.rd64(obj) & 3 }
+fn q_tail(obj: u64) -> u64 { phys.rd64(obj + 8) }
+fn q_set(obj: u64, head: u64, tail: u64, state: u64) {
+    phys.wr64(obj, head | (if head == 0 { 0 } else { state }))
+    phys.wr64(obj + 8, tail)
+}
+
+fn q_append(obj: u64, tp: u64, state: u64) {
+    let t = tcb(tp)
+    let tail = q_tail(obj)
+    t.ep_next = 0
+    t.ep_prev = tail
+    t.blocked_on = obj
+    if tail == 0 {
+        q_set(obj, tp, tp, state)
+    } else {
+        tcb(tail).ep_next = tp
+        q_set(obj, q_head(obj), tp, state)
+    }
+}
+
+fn q_remove(obj: u64, tp: u64) {
+    let t = tcb(tp)
+    let st = q_state(obj)
+    let mut head = q_head(obj)
+    let mut tail = q_tail(obj)
+    if t.ep_prev != 0 { tcb(t.ep_prev).ep_next = t.ep_next } else { head = t.ep_next }
+    if t.ep_next != 0 { tcb(t.ep_next).ep_prev = t.ep_prev } else { tail = t.ep_prev }
+    q_set(obj, head, tail, st)
+    t.ep_next = 0
+    t.ep_prev = 0
+    t.blocked_on = 0
+}
+
+fn q_pop(obj: u64) -> u64 {
+    let h = q_head(obj)
+    if h != 0 { q_remove(obj, h) }
+    h
+}
+
+// ---------------- IPC バッファ ----------------
+
+/// スレッドの IPC バッファの物理アドレス（設定されていなければ 0）
+pub fn ipc_buffer_pa(t: &Tcb) -> u64 {
+    let c = &t.ipc_buffer.cap
+    if c.typ() != kura_abi.OBJ_FRAME { return 0 }
+    c.obj() + (t.ipc_buffer_vaddr & ((1u64 << c.size_bits()) - 1) & !0xFFF)
+}
+
+pub fn mr(t: &Tcb, i: u64) -> u64 {
+    match i {
+        0 => t.ctx[RDX]
+        1 => t.ctx[R8]
+        2 => t.ctx[R9]
+        3 => t.ctx[R10]
+        _ => {
+            let b = ipc_buffer_pa(t)
+            if b == 0 || i >= kura_abi.MSG_MAX_LEN { 0 } else { phys.rd64(b + 8 * i) }
+        }
+    }
+}
+
+pub fn set_mr(t: &mut Tcb, i: u64, v: u64) {
+    match i {
+        0 => t.ctx[RDX] = v
+        1 => t.ctx[R8] = v
+        2 => t.ctx[R9] = v
+        3 => t.ctx[R10] = v
+        _ => {
+            let b = ipc_buffer_pa(t)
+            if b != 0 && i < kura_abi.MSG_MAX_LEN { phys.wr64(b + 8 * i, v) }
+        }
+    }
+}
+
+// ---------------- 転送（5.2.1） ----------------
+
+/// 送信側 sp から受信側 rp へメッセージを移す。長さとケイパビリティ数がどの値でも IPC バッファの外を読み書きしない（ipc_copy_bounds）
+pub fn transfer(sp: u64, rp: u64, badge: u64) {
+    let s = tcb(sp)
+    let r = tcb(rp)
+    if s.has_fault != 0 {
+        // フォールトの通知：label と 4 ワードの情報（10.1）
+        r.ctx[RSI] = kura_abi.tag(s.fault[0], 4, 0)
+        r.ctx[RDX] = s.fault[1]
+        r.ctx[R8] = s.fault[2]
+        r.ctx[R9] = s.fault[3]
+        r.ctx[R10] = s.id
+        r.ctx[RDI] = badge
+        r.ctx[RAX] = kura_abi.OK
+        return
+    }
+    let tag = s.ctx[RSI]
+    let mut len = kura_abi.tag_length(tag)
+    if len > kura_abi.MSG_MAX_LEN { len = kura_abi.MSG_MAX_LEN }
+    let sb = ipc_buffer_pa(s)
+    let rb = ipc_buffer_pa(r)
+    if len > 4 && (sb == 0 || rb == 0) { len = 4 }
+    r.ctx[RDX] = s.ctx[RDX]
+    r.ctx[R8] = s.ctx[R8]
+    r.ctx[R9] = s.ctx[R9]
+    r.ctx[R10] = s.ctx[R10]
+    let mut i: u64 = 4
+    while i < len {
+        phys.wr64(rb + 8 * i, phys.rd64(sb + 8 * i))
+        i += 1
+    }
+    let mut sent_caps: u64 = 0
+    let ncaps = kura_abi.tag_extra_caps(tag)
+    if ncaps > 0 && s.ipc_flags & types.IPC_GRANT != 0 && sb != 0 && rb != 0 {
+        // 先頭の1つを受信側が指定したスロットへ写す（派生の子として CDT に入れる）
+        let cptr = phys.rd64(sb + kura_abi.IPCBUF_CAPS)
+        let rcn = phys.rd64(rb + kura_abi.IPCBUF_RECV_CNODE)
+        let ridx = phys.rd64(rb + kura_abi.IPCBUF_RECV_INDEX)
+        match (cspace.lookup(&s.cspace_root.cap, cptr), cspace.lookup(&r.cspace_root.cap, rcn)) {
+            (Ok(src), Ok(cn)) => {
+                match cspace.index(&cte(cn).cap, ridx) {
+                    Ok(dst) => {
+                        if cte(dst).cap.is_null() && cte(src).cap.typ() != kura_abi.OBJ_UNTYPED {
+                            let c = cte(src).cap.derive(kura_abi.R_ALL, None)
+                            cte(dst).cap = c
+                            if cdt.insert_child(src, dst) { sent_caps = 1 } else { cte(dst).cap = Cap.null() }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    r.ctx[RSI] = kura_abi.tag(kura_abi.tag_label(tag), len, sent_caps)
+    r.ctx[RDI] = badge
+    r.ctx[RAX] = kura_abi.OK
+}
+
+// ---------------- 返信の準備と SchedContext の貸出し ----------------
+
+/// Call の送信側 sp を、受信側 rp の Reply で返信待ちにする
+fn setup_reply(sp: u64, rp: u64, now: u64) {
+    let r = tcb(rp)
+    let s = tcb(sp)
+    if r.reply == 0 {
+        // Reply を用意せずに受信した相手への Call は、届けたうえで送信側に IllegalOperation を返す
+        s.ctx[RAX] = kura_abi.E_ILLEGAL_OPERATION
+        sched.make_ready(sp, now)
+        return
+    }
+    let rpl = reply(r.reply)
+    rpl.caller = sp
+    s.state = kura_abi.TS_BLOCKED_REPLY
+    s.blocked_on = r.reply
+    // パッシブサーバ（SchedContext なし）には、呼出し元の SchedContext を貸す（基本設計書 6.1）
+    if r.sched_context == 0 && s.sched_context != 0 {
+        let sc = s.sched_context
+        rpl.donated_sc = sc
+        r.sched_context = sc
+        sched_context(sc).tcb = rp
+        s.sched_context = 0
+        s.lent_sc = sc
+    }
+    if s.timeout_at != 0 { sched.timeout_insert(sp) }
+}
+
+/// 貸していた SchedContext を呼出し元に戻す
+fn return_sc(rplp: u64) {
+    let rpl = reply(rplp)
+    let sc = rpl.donated_sc
+    if sc == 0 { return }
+    let caller = rpl.caller
+    let holder = sched_context(sc).tcb
+    if holder != 0 && tcb(holder).sched_context == sc {
+        sched.dequeue(holder)
+        tcb(holder).sched_context = 0
+    }
+    if caller != 0 {
+        tcb(caller).sched_context = sc
+        tcb(caller).lent_sc = 0
+        sched_context(sc).tcb = caller
+    }
+    rpl.donated_sc = 0
+}
+
+// ---------------- 送信 ----------------
+
+/// Send / NBSend / Call（ep は Endpoint の物理アドレス、badge は使ったケイパビリティの badge）
+pub fn send(sp: u64, ep: u64, badge: u64, flags: u8, blocking: bool, now: u64) {
+    let s = tcb(sp)
+    s.ipc_flags = flags
+    if q_state(ep) == types.EP_RECV {
+        let rp = q_pop(ep)
+        if q_head(ep) == 0 { q_set(ep, 0, 0, types.EP_IDLE) }
+        sched.timeout_remove(rp)
+        transfer(sp, rp, badge)
+        let r = tcb(rp)
+        if flags & (types.IPC_CALL | types.IPC_FAULT) != 0 {
+            setup_reply(sp, rp, now)
+        } else {
+            s.ctx[RAX] = kura_abi.OK
+        }
+        r.reply = r.reply
+        sched.make_ready(rp, now)
+        sched.core(r.affinity as u64).ipc_count += 1
+        return
+    }
+    if !blocking {
+        s.ctx[RAX] = kura_abi.OK
+        return
+    }
+    s.ipc_badge = badge
+    s.state = kura_abi.TS_BLOCKED_SEND
+    q_append(ep, sp, types.EP_SEND)
+}
+
+// ---------------- 受信 ----------------
+
+/// 結び付いた Notification に未読があれば受け取る
+fn take_bound_notification(rp: u64) -> bool {
+    let r = tcb(rp)
+    if r.bound_notification == 0 { return false }
+    let n = types.notification(r.bound_notification)
+    if q_state(r.bound_notification) == types.NTFN_ACTIVE || (n.head & 3) == types.NTFN_ACTIVE {
+        r.ctx[RDI] = n.word
+        r.ctx[RSI] = kura_abi.tag(0, 0, 0)
+        r.ctx[RAX] = kura_abi.OK
+        n.word = 0
+        n.head = 0
+        n.tail = 0
+        return true
+    }
+    false
+}
+
+/// Recv / NBRecv（ep は Endpoint、rpl は Reply の物理アドレス（0 なら返信を受け付けない））
+pub fn recv(rp: u64, ep: u64, rpl: u64, blocking: bool, now: u64) {
+    let r = tcb(rp)
+    if take_bound_notification(rp) { return }
+    r.reply = rpl
+    if rpl != 0 { reply(rpl).bound_tcb = rp }
+    if q_state(ep) == types.EP_SEND {
+        let sp = q_pop(ep)
+        if q_head(ep) == 0 { q_set(ep, 0, 0, types.EP_IDLE) }
+        let s = tcb(sp)
+        transfer(sp, rp, s.ipc_badge)
+        if s.ipc_flags & (types.IPC_CALL | types.IPC_FAULT) != 0 {
+            setup_reply(sp, rp, now)
+        } else {
+            s.ctx[RAX] = kura_abi.OK
+            sched.make_ready(sp, now)
+        }
+        sched.core(r.affinity as u64).ipc_count += 1
+        return
+    }
+    if !blocking {
+        r.ctx[RAX] = kura_abi.E_TIMEOUT
+        return
+    }
+    r.state = kura_abi.TS_BLOCKED_RECV
+    q_append(ep, rp, types.EP_RECV)
+    if r.timeout_at != 0 { sched.timeout_insert(rp) }
+}
+
+/// Reply（5.2.2）：Reply の caller にメッセージを返し、貸していた SchedContext を戻す
+pub fn do_reply(sp: u64, rplp: u64, now: u64) -> u64 {
+    let rpl = reply(rplp)
+    let cp = rpl.caller
+    if cp == 0 { return kura_abi.E_ILLEGAL_OPERATION }
+    let c = tcb(cp)
+    if c.state != kura_abi.TS_BLOCKED_REPLY || c.blocked_on != rplp { return kura_abi.E_ILLEGAL_OPERATION }
+    sched.timeout_remove(cp)
+    c.has_fault = 0
+    tcb(sp).ipc_flags = 0
+    transfer(sp, cp, 0)
+    return_sc(rplp)
+    rpl.caller = 0
+    c.blocked_on = 0
+    sched.make_ready(cp, now)
+    kura_abi.OK
+}
+
+// ---------------- Notification ----------------
+
+/// signal：待っているスレッドを起こすか、未読のビットに OR する
+pub fn signal(np: u64, badge: u64, now: u64) {
+    let n = types.notification(np)
+    if q_state(np) == types.NTFN_WAITING {
+        let tp = q_pop(np)
+        if q_head(np) == 0 { q_set(np, 0, 0, types.NTFN_IDLE) }
+        sched.timeout_remove(tp)
+        let t = tcb(tp)
+        t.ctx[RDI] = badge | n.word
+        t.ctx[RSI] = 0
+        t.ctx[RAX] = kura_abi.OK
+        n.word = 0
+        sched.make_ready(tp, now)
+        return
+    }
+    // 結び付いたスレッドが Endpoint で受信待ちなら、その待ちを取り消して通知として受け取らせる
+    if n.bound_tcb != 0 {
+        let tp = n.bound_tcb
+        let t = tcb(tp)
+        if t.state == kura_abi.TS_BLOCKED_RECV {
+            cancel_ipc(tp)
+            t.ctx[RDI] = badge | n.word
+            t.ctx[RSI] = 0
+            t.ctx[RAX] = kura_abi.OK
+            n.word = 0
+            sched.make_ready(tp, now)
+            return
+        }
+    }
+    n.word |= badge
+    n.head = types.NTFN_ACTIVE
+    n.tail = 0
+}
+
+/// wait：未読があればすぐ受け取り、なければ待つ（blocking が false なら即復帰、poll）
+pub fn wait(tp: u64, np: u64, blocking: bool) {
+    let n = types.notification(np)
+    let t = tcb(tp)
+    if (n.head & 3) == types.NTFN_ACTIVE {
+        t.ctx[RDI] = n.word
+        t.ctx[RSI] = 0
+        t.ctx[RAX] = kura_abi.OK
+        n.word = 0
+        n.head = 0
+        n.tail = 0
+        return
+    }
+    if !blocking {
+        t.ctx[RDI] = 0
+        t.ctx[RAX] = kura_abi.E_TIMEOUT
+        return
+    }
+    t.state = kura_abi.TS_BLOCKED_NOTIF
+    q_append(np, tp, types.NTFN_WAITING)
+    if t.timeout_at != 0 { sched.timeout_insert(tp) }
+}
+
+// ---------------- 取消し ----------------
+
+/// 待ちを取り消す（タイムアウト・中断・オブジェクトの削除）。スレッドの状態は呼出し元が決める
+pub fn cancel_ipc(tp: u64) {
+    let t = tcb(tp)
+    sched.timeout_remove(tp)
+    match t.state {
+        kura_abi.TS_BLOCKED_SEND | kura_abi.TS_BLOCKED_RECV => {
+            let ep = t.blocked_on
+            if ep != 0 {
+                q_remove(ep, tp)
+                if q_head(ep) == 0 { q_set(ep, 0, 0, types.EP_IDLE) }
+            }
+        }
+        kura_abi.TS_BLOCKED_NOTIF => {
+            let np = t.blocked_on
+            if np != 0 {
+                q_remove(np, tp)
+                if q_head(np) == 0 { q_set(np, 0, 0, types.NTFN_IDLE) }
+            }
+        }
+        kura_abi.TS_BLOCKED_REPLY => {
+            let rp = t.blocked_on
+            if rp != 0 {
+                // 返信待ちの取消し：Reply を未使用に戻し、貸していた SchedContext を戻す。以後の Reply は IllegalOperation
+                return_sc(rp)
+                reply(rp).caller = 0
+            }
+            t.blocked_on = 0
+        }
+        _ => {}
+    }
+    t.has_fault = 0
+}
+
+/// 期限切れのスレッドを Timeout で起こす（検証項目 ipc_timeout）
+pub fn expire_timeouts(ci: u64, now: u64) {
+    loop {
+        let tp = sched.timeout_due(ci, now)
+        if tp == 0 { break }
+        cancel_ipc(tp)
+        tcb(tp).ctx[RAX] = kura_abi.E_TIMEOUT
+        sched.make_ready(tp, now)
+    }
+}
+
+/// Endpoint の削除：待っているスレッドをすべて取り出し、エラーで起こす
+pub fn cancel_all(obj: u64, now: u64) {
+    loop {
+        let tp = q_pop(obj)
+        if tp == 0 { break }
+        sched.timeout_remove(tp)
+        tcb(tp).ctx[RAX] = kura_abi.E_INVALID_CAPABILITY
+        sched.make_ready(tp, now)
+    }
+    q_set(obj, 0, 0, 0)
+}
+
+/// フォールトを fault_handler に Call として送る（10.1）。ハンドラがなければスレッドを止める
+pub fn send_fault(tp: u64, label: u64, a: u64, b: u64, c: u64, now: u64) {
+    let t = tcb(tp)
+    t.has_fault = 1
+    t.fault = [label, a, b, c]
+    let h = &t.fault_handler.cap
+    if h.typ() != kura_abi.OBJ_ENDPOINT || !h.has(kura_abi.R_WRITE) {
+        t.has_fault = 0
+        t.state = kura_abi.TS_INACTIVE
+        return
+    }
+    let ep = h.obj()
+    let badge = h.w1
+    t.timeout_at = 0
+    send(tp, ep, badge, types.IPC_FAULT | types.IPC_CALL, true, now)
+}

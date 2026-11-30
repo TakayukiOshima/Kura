@@ -1,0 +1,63 @@
+//! 物理メモリへのアクセス。カーネルは物理メモリ全体を PHYS_OFFSET から始まる領域に写しており（詳細設計書 6.4）、
+//! カーネルオブジェクトは物理アドレス（ケイパビリティの object 欄）で識別する。
+
+use std.intrinsics
+
+/// 物理メモリの写像の先頭（ブートローダが乱数で決める。ホスト上の単体テストでは試験用領域の先頭）
+pub static mut PHYS_OFFSET: u64 = 0
+
+pub fn offset() -> u64 {
+    // SAFETY: 起動時に一度だけ書かれ、以後は読むだけ
+    unsafe { PHYS_OFFSET }
+}
+
+pub fn va(pa: u64) -> u64 { offset() + pa }
+
+pub fn pa_of(va: u64) -> u64 { va - offset() }
+
+/// 物理アドレスにある T への参照
+///
+/// # Safety
+/// pa は種別 T のオブジェクトの先頭で、同時に別の可変参照を作らないこと
+pub unsafe fn at[T](pa: u64) -> &'static mut T { &mut *((offset() + pa) as *mut T) }
+
+pub fn rd64(pa: u64) -> u64 {
+    // SAFETY: 呼出し元が検査済みの物理アドレスだけを渡す（8 バイト境界）
+    unsafe { *((offset() + pa) as *const u64) }
+}
+pub fn wr64(pa: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { *((offset() + pa) as *mut u64) = v }
+}
+pub fn rd8(pa: u64) -> u8 {
+    // SAFETY: 同上
+    unsafe { *((offset() + pa) as *const u8) }
+}
+pub fn wr8(pa: u64, v: u8) {
+    // SAFETY: 同上
+    unsafe { *((offset() + pa) as *mut u8) = v }
+}
+
+/// 物理メモリを 0 で埋める（retype 時の消去、SR-10）
+pub fn zero(pa: u64, len: u64) {
+    let mut i: u64 = 0
+    while i + 8 <= len {
+        wr64(pa + i, 0)
+        i += 8
+    }
+    while i < len {
+        wr8(pa + i, 0)
+        i += 1
+    }
+}
+
+pub fn copy(dst: u64, src: u64, len: u64) {
+    // SAFETY: 呼出し元が範囲を検査済み。重なりのない領域どうし
+    unsafe { intrinsics.copy_nonoverlapping((offset() + src) as *const u8, (offset() + dst) as *mut u8, len as usize) }
+}
+
+/// 物理アドレスの範囲をバイト列として見る
+///
+/// # Safety
+/// pa..pa+len は有効な物理メモリで、使っている間に書き換えられないこと
+pub unsafe fn bytes(pa: u64, len: u64) -> &'static []u8 { intrinsics.slice_from_raw_parts((offset() + pa) as *const u8, len as usize) }

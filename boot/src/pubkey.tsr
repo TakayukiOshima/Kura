@@ -1,0 +1,1 @@
+pub const PUBKEY: [32]u8 = [0; 32]

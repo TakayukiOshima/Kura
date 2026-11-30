@@ -1,0 +1,6 @@
+[package]
+name = "kura_abi"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+std = "core"

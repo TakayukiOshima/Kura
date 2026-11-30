@@ -1,0 +1,223 @@
+//! アドレス空間（詳細設計書 6章）。VSpace（PML4）・PageTable（PDPT/PD/PT）・Frame の map と unmap、ASID の管理。
+//! W と X を同時に持つページテーブルエントリは作らない（SR-04、検証項目 map_wx）。
+
+use kura_kernel.mm.phys
+use kura_kernel.object.types.{Cap, cte}
+use kura_kernel.arch.cpu
+use kura_abi
+
+pub const PTE_P: u64 = 1
+pub const PTE_W: u64 = 2
+pub const PTE_U: u64 = 4
+pub const PTE_PS: u64 = 128
+pub const PTE_NX: u64 = 1 << 63
+pub const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
+
+/// ASID から VSpace（PML4 の物理アドレス）への対応表。0 番は「未割当」（6.2）
+pub static mut ASIDS: [4096]u64 = [0; 4096]
+/// カーネルの最上位ページテーブル（上半分を各 VSpace に写す）
+pub static mut KERNEL_PML4: u64 = 0
+/// 実機で動いているか（ホスト上の単体テストでは TLB 操作をしない）
+pub static mut ON_HW: bool = false
+/// 現在 CR3 に載っている VSpace
+pub static mut CURRENT_VSPACE: u64 = 0
+
+pub fn asid_alloc(vs: u64) -> u64 {
+    let mut i: usize = 1
+    while i < 4096 {
+        // SAFETY: ビッグカーネルロックの内側
+        unsafe {
+            if ASIDS[i] == 0 {
+                ASIDS[i] = vs
+                return i as u64
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn asid_free(asid: u64) {
+    if asid > 0 && asid < 4096 {
+        // SAFETY: 同上
+        unsafe { ASIDS[asid as usize] = 0 }
+    }
+}
+
+pub fn asid_lookup(asid: u64) -> u64 {
+    if asid == 0 || asid >= 4096 { return 0 }
+    // SAFETY: 同上
+    unsafe { ASIDS[asid as usize] }
+}
+
+/// VSpace を初期化する：ユーザ半分を空にし、カーネル半分（256〜511）をカーネルの表から写す
+pub fn init_vspace(pml4: u64) {
+    phys.zero(pml4, 4096)
+    // SAFETY: 起動時に一度だけ書かれる
+    let k = unsafe { KERNEL_PML4 }
+    if k != 0 {
+        let mut i: u64 = 256
+        while i < 512 {
+            phys.wr64(pml4 + i * 8, phys.rd64(k + i * 8))
+            i += 1
+        }
+    }
+}
+
+fn idx(va: u64, level: u64) -> u64 { (va >> (12 + 9 * (level - 1))) & 511 }
+
+/// level の表から次の段の表を得る（なければ 0）
+fn next(table: u64, va: u64, level: u64) -> u64 {
+    let e = phys.rd64(table + idx(va, level) * 8)
+    if e & PTE_P == 0 || e & PTE_PS != 0 { return 0 }
+    e & ADDR_MASK
+}
+
+/// va の TLB を無効化する（現在の VSpace のときだけ。他の VSpace は CR3 の切替えで消える）
+pub fn flush(pml4: u64, va: u64) {
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        if ON_HW && CURRENT_VSPACE == pml4 { cpu.invlpg(va) }
+    }
+}
+
+/// ページテーブルエントリの権限ビット：R → P+U+NX、RW → P+U+W+NX、RX → P+U（W なし）
+pub fn pte_flags(perm: u64) -> u64 {
+    match perm {
+        kura_abi.MAP_R => PTE_P | PTE_U | PTE_NX
+        kura_abi.MAP_RW => PTE_P | PTE_U | PTE_W | PTE_NX
+        _ => PTE_P | PTE_U
+    }
+}
+
+/// Frame の Map（6.3）。frame_slot は Frame のスロット、vs は VSpace のケイパビリティ
+pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm: u64) -> u64 {
+    let f = &cte(frame_slot).cap
+    let size: u64 = 1u64 << f.size_bits()
+    if vaddr & (size - 1) != 0 { return kura_abi.E_ALIGNMENT }
+    if vaddr < kura_abi.USER_MIN || vaddr > kura_abi.USER_MAX - (size - 1) { return kura_abi.E_RANGE }
+    if perm > kura_abi.MAP_RX { return kura_abi.E_INVALID_ARGUMENT }
+    if perm == kura_abi.MAP_RX && !f.has(kura_abi.R_EXECUTE) { return kura_abi.E_PERMISSION_DENIED }
+    if perm == kura_abi.MAP_RW && !f.has(kura_abi.R_WRITE) { return kura_abi.E_PERMISSION_DENIED }
+    if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+    if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 { return kura_abi.E_INVALID_CAPABILITY }
+    let pml4 = vs.obj()
+    let pdpt = next(pml4, vaddr, 4)
+    if pdpt == 0 { return kura_abi.E_FAILED_LOOKUP }
+    let pd = next(pdpt, vaddr, 3)
+    if pd == 0 { return kura_abi.E_FAILED_LOOKUP }
+    let (table, level) = if size == 0x20_0000 {
+        (pd, 2)
+    } else {
+        let pt = next(pd, vaddr, 2)
+        if pt == 0 { return kura_abi.E_FAILED_LOOKUP }
+        (pt, 1)
+    }
+    let ep = table + idx(vaddr, level) * 8
+    if phys.rd64(ep) & PTE_P != 0 { return kura_abi.E_DELETE_FIRST }
+    let mut e = f.obj() | pte_flags(perm)
+    if level == 2 { e |= PTE_PS }
+    // 検査をすべて通ってから状態を変える（4.2）
+    phys.wr64(ep, e)
+    let asid = vs.w1 & 0xFFF
+    cte(frame_slot).cap.w1 = (vaddr & !0xFFF) | asid
+    kura_abi.OK
+}
+
+/// Frame の Unmap。マップされていなければ何もしない
+pub fn unmap_frame(frame_slot: u64) -> u64 {
+    let f = &cte(frame_slot).cap
+    let asid = f.mapped_asid()
+    if asid == 0 { return kura_abi.OK }
+    let vaddr = f.mapped_vaddr()
+    let size: u64 = 1u64 << f.size_bits()
+    let pa = f.obj()
+    let pml4 = asid_lookup(asid)
+    if pml4 != 0 {
+        let pdpt = next(pml4, vaddr, 4)
+        let pd = if pdpt != 0 { next(pdpt, vaddr, 3) } else { 0 }
+        if pd != 0 {
+            if size == 0x20_0000 {
+                let ep = pd + idx(vaddr, 2) * 8
+                let e = phys.rd64(ep)
+                if e & PTE_PS != 0 && e & ADDR_MASK == pa { phys.wr64(ep, 0) }
+            } else {
+                let pt = next(pd, vaddr, 2)
+                if pt != 0 {
+                    let ep = pt + idx(vaddr, 1) * 8
+                    if phys.rd64(ep) & ADDR_MASK == pa { phys.wr64(ep, 0) }
+                }
+            }
+        }
+        flush(pml4, vaddr)
+    }
+    cte(frame_slot).cap.w1 = 0
+    kura_abi.OK
+}
+
+/// PageTable の Map：vaddr を覆う最初の欠けた段に、この表を入れる。cap の size_bits に段（3=PDPT、2=PD、1=PT）を記録する
+pub fn map_table(pt_slot: u64, vs: &Cap, vaddr: u64) -> u64 {
+    let p = &cte(pt_slot).cap
+    if vaddr > kura_abi.USER_MAX { return kura_abi.E_RANGE }
+    if p.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+    if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 { return kura_abi.E_INVALID_CAPABILITY }
+    let mut table = vs.obj()
+    let mut level: u64 = 4
+    while level > 1 {
+        let ep = table + idx(vaddr, level) * 8
+        let e = phys.rd64(ep)
+        if e & PTE_P == 0 {
+            let tpa = p.obj()
+            phys.wr64(ep, tpa | PTE_P | PTE_W | PTE_U)
+            let asid = vs.w1 & 0xFFF
+            let c = &mut cte(pt_slot).cap
+            c.w0 = (c.w0 & !(63u64 << 48)) | ((level - 1) << 48)
+            c.w1 = (vaddr & !0xFFF) | asid
+            return kura_abi.OK
+        }
+        if e & PTE_PS != 0 { return kura_abi.E_DELETE_FIRST }
+        table = e & ADDR_MASK
+        level -= 1
+    }
+    kura_abi.E_DELETE_FIRST
+}
+
+pub fn unmap_table(pt_slot: u64) -> u64 {
+    let p = &cte(pt_slot).cap
+    let asid = p.mapped_asid()
+    if asid == 0 { return kura_abi.OK }
+    let level = p.size_bits()
+    let vaddr = p.mapped_vaddr()
+    let pml4 = asid_lookup(asid)
+    if pml4 != 0 && level >= 1 && level <= 3 {
+        // 親の表（level + 1 の段）までたどってエントリを消す
+        let mut table = pml4
+        let mut l: u64 = 4
+        while l > level + 1 && table != 0 {
+            table = next(table, vaddr, l)
+            l -= 1
+        }
+        if table != 0 {
+            let ep = table + idx(vaddr, level + 1) * 8
+            if phys.rd64(ep) & ADDR_MASK == p.obj() { phys.wr64(ep, 0) }
+        }
+        flush(pml4, vaddr)
+    }
+    let c = &mut cte(pt_slot).cap
+    c.w1 = 0
+    kura_abi.OK
+}
+
+/// ユーザ空間の仮想アドレスを物理アドレスに変換する（root task の構築・テスト用）。マップされていなければ None
+pub fn translate(pml4: u64, va: u64) -> Option[u64] {
+    let pdpt = next(pml4, va, 4)
+    if pdpt == 0 { return None }
+    let pd = next(pdpt, va, 3)
+    if pd == 0 { return None }
+    let e2 = phys.rd64(pd + idx(va, 2) * 8)
+    if e2 & PTE_P == 0 { return None }
+    if e2 & PTE_PS != 0 { return Some((e2 & ADDR_MASK & !0x1F_FFFF) + (va & 0x1F_FFFF)) }
+    let e1 = phys.rd64((e2 & ADDR_MASK) + idx(va, 1) * 8)
+    if e1 & PTE_P == 0 { return None }
+    Some((e1 & ADDR_MASK) + (va & 0xFFF))
+}

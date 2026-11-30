@@ -1,0 +1,14 @@
+[package]
+name = "kura_boot"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+std = "core"
+
+[target]
+kind = "uefi"
+entry = "efi_main"
+
+[dependencies]
+kura_abi = { path = "../abi" }
+kura_crypto = { path = "../crypto" }

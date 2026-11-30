@@ -1,0 +1,67 @@
+//! シリアルコンソール（COM1）。デバッグ出力とパニック時の情報出力に使う（FR-11）
+
+use kura_kernel.arch.cpu
+
+pub fn init() {
+    cpu.outb(0x3F9, 0x00)
+    cpu.outb(0x3FB, 0x80)
+    cpu.outb(0x3F8, 0x01)
+    cpu.outb(0x3F9, 0x00)
+    cpu.outb(0x3FB, 0x03)
+    cpu.outb(0x3FA, 0xC7)
+    cpu.outb(0x3FC, 0x0B)
+}
+
+pub fn putc(c: u8) {
+    let mut n = 0
+    while (cpu.inb(0x3FD) & 0x20) == 0 && n < 100000 { n += 1 }
+    cpu.outb(0x3F8, c)
+}
+
+pub fn puts(s: &str) {
+    let b = s.as_bytes()
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 10 { putc(13) }
+        putc(b[i])
+        i += 1
+    }
+}
+
+pub fn hex(v: u64) {
+    puts("0x")
+    let mut i: i64 = 60
+    let mut started = false
+    while i >= 0 {
+        let d = ((v >> (i as u64)) & 15) as u8
+        if d != 0 || started || i == 0 {
+            started = true
+            putc(if d < 10 { 48 + d } else { 87 + d })
+        }
+        i -= 4
+    }
+}
+
+pub fn dec(v: u64) {
+    let mut buf: [20]u8 = [0; 20]
+    let mut n = 0
+    let mut x = v
+    if x == 0 { putc(48); return }
+    while x > 0 {
+        buf[n] = 48 + (x % 10) as u8
+        x /= 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        putc(buf[n])
+    }
+}
+
+/// "名前=値" の形で1つ出す
+pub fn kv(k: &str, v: u64) {
+    puts(k)
+    puts("=")
+    hex(v)
+    puts(" ")
+}

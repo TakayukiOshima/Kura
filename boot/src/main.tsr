@@ -1,0 +1,393 @@
+//! Kura のブートローダ（UEFI アプリ、Tsurugi で記述）。基本設計書 7.1 の 1〜4 を担う：
+//!   1. \kura\kernel.elf・\kura\initrd.img・\kura\boot.sig を読み込む
+//!   2. 署名（Ed25519）とハッシュ（SHA-256）を検証し、古い版を拒否する（SR-07、T-09）
+//!   3. カーネルを乱数で選んだ位置に置いて再配置し（KASLR、SR-04）、物理メモリの写像の位置も乱数で決める（詳細設計書 6.4）
+//!   4. W^X のページテーブルを作り、ブートサービスを終えてカーネルへ移る
+//! TPM の PCR への計測とモノトニックカウンタは、この試作版では MIN_IMAGE_VERSION との比較で代える（README 参照）。
+
+use kura_boot.efi
+use kura_boot.efi.{Efi, rd, wr, call2, call3, call5}
+use kura_boot.serial
+use kura_boot.pubkey
+use kura_abi.boot
+use kura_abi.boot.{Handoff, MemRegion, le64}
+use kura_abi.elf
+use kura_crypto.sha256
+use kura_crypto.ed25519
+use std.intrinsics
+
+/// これより古い版のイメージは起動しない（巻き戻し攻撃の防止）
+const MIN_IMAGE_VERSION: u64 = 1
+/// カーネルを置く領域の先頭（上位 2 GiB）。ここから 2 MiB 単位で乱数分ずらす
+const KERNEL_BASE: u64 = 0xFFFF_FFFF_8000_0000
+/// 物理メモリの写像を置く領域（1 TiB 単位で乱数分ずらす）
+const PHYS_MAP_BASE: u64 = 0xFFFF_8000_0000_0000
+
+const PTE_P: u64 = 1
+const PTE_W: u64 = 2
+const PTE_PS: u64 = 128
+const PTE_G: u64 = 256
+const PTE_PCD: u64 = 16
+const PTE_NX: u64 = 1 << 63
+
+fn halt() -> ! {
+    loop {
+        // SAFETY: 割込みを止めて停止するだけ
+        unsafe { asm("cli\n hlt", "") }
+    }
+}
+
+fn refuse(why: &str) -> ! {
+    serial.puts("KURA-BOOT: REFUSED: ")
+    serial.puts(why)
+    serial.puts("\n")
+    // QEMU の isa-debug-exit があれば終了コード 3 で終える（結合テスト用）。実機では存在しないポートへの書込みで無害
+    // SAFETY: I/O ポートへの1バイト書込み
+    unsafe { asm("outb %al, %dx", "{al},{dx}", 1u8, 0xf4u16) }
+    halt()
+}
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! {
+    serial.puts("KURA-BOOT: panic: ")
+    serial.puts(msg)
+    serial.puts(" at ")
+    serial.puts(loc)
+    serial.puts("\n")
+    halt()
+}
+
+fn cpuid_ecx(leaf: u64) -> u64 {
+    // SAFETY: cpuid は副作用のない命令
+    unsafe { asm("cpuid", "={rcx},{rax},{rcx},~{rbx},~{rdx}", leaf, 0u64) }
+}
+
+fn rdtsc() -> u64 {
+    // SAFETY: TSC の読み出し
+    unsafe { asm("rdtsc\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},~{rdx}") }
+}
+
+fn random() -> u64 {
+    if (cpuid_ecx(1) >> 30) & 1 == 1 {
+        // SAFETY: CPUID で RDRAND の対応を確認済み。キャリーが立つまで再試行する
+        unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") }
+    } else {
+        let t = rdtsc()
+        t ^ (t << 29) ^ (t >> 17)
+    }
+}
+
+fn rdmsr(msr: u64) -> u64 {
+    // SAFETY: 読むのは EFER のみ
+    unsafe { asm("rdmsr\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},{rcx},~{rdx}", msr) }
+}
+fn wrmsr(msr: u64, v: u64) {
+    // SAFETY: EFER の NXE を立てるためだけに使う
+    unsafe { asm("wrmsr", "{rcx},{rax},{rdx}", msr, v & 0xFFFF_FFFF, v >> 32) }
+}
+
+fn bytes(addr: u64, len: u64) -> &'static []u8 {
+    // SAFETY: addr..addr+len はブートローダが確保して読み込んだ領域
+    unsafe { intrinsics.slice_from_raw_parts(addr as *const u8, len as usize) }
+}
+
+/// UTF-16 のパス文字列を作る
+fn path16(s: &str, out: &mut [64]u16) {
+    let b = s.as_bytes()
+    let mut i = 0
+    while i < b.len() && i < 63 {
+        out[i] = b[i] as u16
+        i += 1
+    }
+    out[i] = 0
+}
+
+/// ファイルを読み込む：(物理アドレス, 長さ)
+fn read_file(e: &Efi, root: u64, name: &str) -> Option[(u64, u64)] {
+    let mut p: [64]u16 = [0; 64]
+    path16(name, &mut p)
+    let mut h: u64 = 0
+    let open = rd(root + efi.FILE_OPEN)
+    if call5(open, root, &mut h as *mut u64 as u64, &p as *const [64]u16 as u64, 1, 0) != 0 { return None }
+    call2(rd(h + efi.FILE_SET_POSITION), h, 0xFFFF_FFFF_FFFF_FFFF)
+    let mut size: u64 = 0
+    call2(rd(h + efi.FILE_GET_POSITION), h, &mut size as *mut u64 as u64)
+    call2(rd(h + efi.FILE_SET_POSITION), h, 0)
+    let pages = (size + 4095) / 4096 + 1
+    let addr = e.alloc_pages(pages)
+    if addr == 0 { return None }
+    let mut n = size
+    if call3(rd(h + efi.FILE_READ), h, &mut n as *mut u64 as u64, addr) != 0 || n != size { return None }
+    efi.call1(rd(h + efi.FILE_CLOSE), h)
+    Some((addr, size))
+}
+
+/// ページテーブル用のページを順に配る
+struct Pool {
+    next: u64
+    end: u64
+}
+
+impl Pool {
+    fn take(&mut self) -> u64 {
+        if self.next >= self.end { refuse("out of page-table memory") }
+        let p = self.next
+        self.next += 4096
+        p
+    }
+}
+
+/// level（4=PML4）の表から va の次の段の表を得る（なければ作る）
+fn next_table(pool: &mut Pool, table: u64, va: u64, level: u64) -> u64 {
+    let idx = (va >> (12 + 9 * (level - 1))) & 511
+    let e = rd(table + idx * 8)
+    if e & PTE_P != 0 { return e & 0x000F_FFFF_FFFF_F000 }
+    let t = pool.take()
+    // 中間の表は書込み・ユーザ可を立てず、末端で権限を決める（NX も末端で決める）
+    wr(table + idx * 8, t | PTE_P | PTE_W)
+    t
+}
+
+fn map_2m(pool: &mut Pool, pml4: u64, va: u64, pa: u64, flags: u64) {
+    let pdpt = next_table(pool, pml4, va, 4)
+    let pd = next_table(pool, pdpt, va, 3)
+    wr(pd + ((va >> 21) & 511) * 8, pa | flags | PTE_PS | PTE_P)
+}
+
+fn map_4k(pool: &mut Pool, pml4: u64, va: u64, pa: u64, flags: u64) {
+    let pdpt = next_table(pool, pml4, va, 4)
+    let pd = next_table(pool, pdpt, va, 3)
+    let pt = next_table(pool, pd, va, 2)
+    wr(pt + ((va >> 12) & 511) * 8, pa | flags | PTE_P)
+}
+
+/// 署名を検証する（SR-07）。カーネルと initrd のハッシュが署名済みの値と一致し、版が新しいこと
+fn verify(k: &[]u8, i: &[]u8, sig: &[]u8) -> u64 {
+    if sig.len() != boot.SIG_TOTAL_LEN || le64(sig, 0) != boot.SIG_MAGIC { refuse("boot.sig is malformed") }
+    let mut s: [64]u8 = [0; 64]
+    let mut n = 0
+    while n < 64 { s[n] = sig[boot.SIG_SIGNED_LEN + n]; n += 1 }
+    if !ed25519.verify(&pubkey.PUBKEY, &sig[0..boot.SIG_SIGNED_LEN], &s) { refuse("signature of boot.sig is invalid") }
+    let version = le64(sig, 8)
+    if version < MIN_IMAGE_VERSION { refuse("image version is older than the minimum (rollback)") }
+    let kh = sha256.hash(k)
+    let ih = sha256.hash(i)
+    n = 0
+    while n < 32 {
+        if kh[n] != sig[16 + n] { refuse("kernel image hash does not match the signature") }
+        if ih[n] != sig[48 + n] { refuse("initrd (root task and servers) hash does not match the signature") }
+        n += 1
+    }
+    version
+}
+
+fn efi_to_kind(t: u32) -> u64 {
+    match t {
+        1 | 3 | 4 | 7 => boot.MEM_USABLE
+        2 => boot.MEM_LOADER
+        9 | 10 => boot.MEM_ACPI
+        11 | 12 => boot.MEM_MMIO
+        _ => boot.MEM_RESERVED
+    }
+}
+
+@export
+extern "C" fn efi_main(image: u64, st: u64) -> u64 {
+    let e = Efi.new(image, st)
+    e.disable_watchdog()
+    serial.puts("KURA-BOOT: Kura boot loader (written in Tsurugi)\n")
+
+    // ---- 1. ファイルの読込み ----
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    efi.guid(gp, 0x5B1B31A1, 0x9562, 0x11d2, [0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B])
+    let li = e.handle_protocol(image, gp)
+    if li == 0 { refuse("no LOADED_IMAGE protocol") }
+    efi.guid(gp, 0x964e5b22, 0x6459, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b])
+    let sfs = e.handle_protocol(rd(li + 24), gp)
+    if sfs == 0 { refuse("no SIMPLE_FILE_SYSTEM on the boot device") }
+    let mut root: u64 = 0
+    if call2(rd(sfs + 8), sfs, &mut root as *mut u64 as u64) != 0 { refuse("cannot open the boot volume") }
+    let (kaddr, klen) = match read_file(&e, root, "\\kura\\kernel.elf") { Some(x) => x, None => refuse("\\kura\\kernel.elf not found") }
+    let (iaddr, ilen) = match read_file(&e, root, "\\kura\\initrd.img") { Some(x) => x, None => refuse("\\kura\\initrd.img not found") }
+    let (saddr, slen) = match read_file(&e, root, "\\kura\\boot.sig") { Some(x) => x, None => refuse("\\kura\\boot.sig not found (unsigned image)") }
+
+    // ---- 2. 署名の検証 ----
+    let kimg = bytes(kaddr, klen)
+    let version = verify(kimg, bytes(iaddr, ilen), bytes(saddr, slen))
+    serial.puts("KURA-BOOT: signature OK (Ed25519), image version ")
+    serial.dec(version)
+    serial.puts("\n")
+
+    // ---- 3. カーネルの配置と再配置（KASLR） ----
+    let el = match elf.parse(kimg) { Some(x) => x, None => refuse("kernel is not an x86-64 ELF") }
+    let mut vmin: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let mut vmax: u64 = 0
+    let mut i: u64 = 0
+    while i < el.phnum {
+        let ph = match elf.phdr(kimg, &el, i) { Some(x) => x, None => refuse("bad program header") }
+        if ph.kind == elf.PT_LOAD {
+            if ph.vaddr < vmin { vmin = ph.vaddr }
+            if ph.vaddr + ph.memsz > vmax { vmax = ph.vaddr + ph.memsz }
+        }
+        i += 1
+    }
+    vmin &= !4095
+    let span = (vmax - vmin + 4095) & !4095
+    let kphys = e.alloc_pages(span / 4096)
+    if kphys == 0 { refuse("cannot allocate memory for the kernel") }
+    let kvirt = KERNEL_BASE + (random() % 256) * 0x20_0000
+    let slide = kvirt - vmin
+    i = 0
+    while i < el.phnum {
+        let ph = match elf.phdr(kimg, &el, i) { Some(x) => x, None => refuse("bad program header") }
+        if ph.kind == elf.PT_LOAD {
+            let mut b: u64 = 0
+            while b < ph.filesz {
+                efi.wr8(kphys + ph.vaddr - vmin + b, kimg[(ph.offset + b) as usize])
+                b += 1
+            }
+        }
+        if ph.kind == elf.PT_DYNAMIC {
+            // R_X86_64_RELATIVE の再配置だけを処理する（リンク時に --pack-dyn-relocs=none）
+            let dynp = kphys + ph.vaddr - vmin
+            let mut rela: u64 = 0
+            let mut relasz: u64 = 0
+            let mut k: u64 = 0
+            loop {
+                let tag = rd(dynp + k * 16)
+                let val = rd(dynp + k * 16 + 8)
+                if tag == 0 { break }
+                if tag == 7 { rela = val }
+                if tag == 8 { relasz = val }
+                k += 1
+            }
+            let mut r: u64 = 0
+            while r < relasz {
+                let ent = kphys + rela - vmin + r
+                let off = rd(ent)
+                let info = rd(ent + 8)
+                let add = rd(ent + 16)
+                if info & 0xFFFF_FFFF == 8 {
+                    wr(kphys + off - vmin, slide + add)
+                } else if info & 0xFFFF_FFFF != 0 {
+                    refuse("unsupported relocation in the kernel")
+                }
+                r += 24
+            }
+        }
+        i += 1
+    }
+    let entry = slide + el.entry
+
+    // ---- 4. ページテーブル ----
+    let mapbuf = e.alloc_pages(8)
+    let (msize, _, dsize) = match e.memory_map(mapbuf, 8 * 4096) { Some(x) => x, None => refuse("GetMemoryMap failed") }
+    let mut top: u64 = 0x1_0000_0000
+    let mut d: u64 = 0
+    while d + dsize <= msize {
+        let end = rd(mapbuf + d + 8) + rd(mapbuf + d + 24) * 4096
+        if end > top && efi.rd32(mapbuf + d) != 11 { top = end }
+        d += dsize
+    }
+    top = (top + 0x3FFF_FFFF) & !0x3FFF_FFFF
+    let pool_pages = (top >> 30) * 2 + 64 + span / 0x20_0000 * 2
+    let pool_base = e.alloc_pages(pool_pages)
+    if pool_base == 0 { refuse("cannot allocate page tables") }
+    let mut pool = Pool { next: pool_base, end: pool_base + pool_pages * 4096 }
+    let pml4 = pool.take()
+    let phys_offset = PHYS_MAP_BASE + (random() % 32) * 0x100_0000_0000
+    // (a) ブートローダ自身のための恒等写像（カーネルが起動直後に外す）
+    let mut pa: u64 = 0
+    while pa < 0x1_0000_0000 {
+        map_2m(&mut pool, pml4, pa, pa, PTE_W)
+        pa += 0x20_0000
+    }
+    // (b) 物理メモリ全体の写像：読み書き可・実行不可（W^X）。3〜4 GiB は MMIO のためキャッシュしない
+    pa = 0
+    while pa < top {
+        let uc = if pa >= 0xC000_0000 && pa < 0x1_0000_0000 { PTE_PCD } else { 0 }
+        map_2m(&mut pool, pml4, phys_offset + pa, pa, PTE_W | PTE_NX | PTE_G | uc)
+        pa += 0x20_0000
+    }
+    // (c) カーネル：セグメントの権限どおり（R、RW+NX、RX）。書込み可かつ実行可のページは作らない
+    i = 0
+    while i < el.phnum {
+        let ph = match elf.phdr(kimg, &el, i) { Some(x) => x, None => refuse("bad program header") }
+        if ph.kind == elf.PT_LOAD {
+            let w = ph.flags & elf.PF_W != 0
+            let x = ph.flags & elf.PF_X != 0
+            if w && x { refuse("kernel has a writable and executable segment (W^X)") }
+            let mut fl = PTE_G
+            if w { fl |= PTE_W }
+            if !x { fl |= PTE_NX }
+            let mut v = ph.vaddr & !4095
+            while v < ph.vaddr + ph.memsz {
+                map_4k(&mut pool, pml4, v + slide, kphys + v - vmin, fl)
+                v += 4096
+            }
+        }
+        i += 1
+    }
+
+    // ---- 5. 引き渡し情報 ----
+    let hp = e.alloc_pages(1)
+    // SAFETY: hp は確保・消去済みの 1 ページで、Handoff は 4096 バイト以下
+    let h = unsafe { &mut *(hp as *mut Handoff) }
+    h.magic = boot.HANDOFF_MAGIC
+    h.version = boot.HANDOFF_VERSION
+    h.phys_offset = phys_offset
+    h.kernel_phys = kphys
+    h.kernel_virt = kvirt
+    h.kernel_size = span
+    h.initrd_phys = iaddr
+    h.initrd_len = ilen
+    h.pml4_phys = pml4
+    h.random_seed = random()
+    h.verified = 3
+    h.image_version = version
+    efi.guid(gp, 0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x34])
+    h.rsdp_phys = e.config_table(gp)
+    let t0 = rdtsc()
+    e.stall(20000)
+    h.tsc_hz = (rdtsc() - t0) * 50
+    serial.puts("KURA-BOOT: kernel at ")
+    serial.hex(kvirt)
+    serial.puts(", physical memory map at ")
+    serial.hex(phys_offset)
+    serial.puts(", TSC ")
+    serial.dec(h.tsc_hz / 1000000)
+    serial.puts(" MHz\n")
+
+    // ---- 6. ブートサービスの終了（以後 UEFI は呼ばない） ----
+    let mut tries = 0
+    loop {
+        let (ms, key, ds) = match e.memory_map(mapbuf, 8 * 4096) { Some(x) => x, None => refuse("GetMemoryMap failed") }
+        let mut n: u64 = 0
+        let mut off: u64 = 0
+        while off + ds <= ms {
+            let kind = efi_to_kind(efi.rd32(mapbuf + off))
+            let base = rd(mapbuf + off + 8)
+            let len = rd(mapbuf + off + 24) * 4096
+            off += ds
+            if n > 0 && h.mem[(n - 1) as usize].kind == kind && h.mem[(n - 1) as usize].base + h.mem[(n - 1) as usize].len == base {
+                h.mem[(n - 1) as usize].len += len
+            } else if n < boot.MAX_MEM_REGIONS as u64 {
+                h.mem[n as usize] = MemRegion { base: base, len: len, kind: kind }
+                n += 1
+            }
+        }
+        h.mem_count = n
+        if e.exit_boot_services(key) { break }
+        tries += 1
+        if tries > 3 { refuse("ExitBootServices failed") }
+    }
+
+    // ---- 7. カーネルへ ----
+    // SAFETY: NXE を有効にしてから新しいページテーブルに切り替える。この関数自身は恒等写像の範囲で動いている
+    unsafe {
+        wrmsr(0xC000_0080, rdmsr(0xC000_0080) | (1 << 11))
+        asm("movq $0, %cr3\n jmpq *$1", "r,r,{rdi},~{memory}", pml4, entry, phys_offset + hp)
+    }
+    halt()
+}

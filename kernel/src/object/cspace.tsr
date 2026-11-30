@@ -1,0 +1,58 @@
+//! CSpace のアドレス解決（基本設計書 3.3、検証項目 cptr_resolve）。
+//! スレッドのルート CNode から、64 ビットの CPtr を上位ビットから順に「ガード → スロット番号」で解決する。
+//! CNode は2段まで入れ子にできる。どの入力でも範囲外アクセスや panic を起こさない。
+
+use kura_kernel.object.types.{Cap, Cte, cte}
+use kura_abi
+
+/// CNode ケイパビリティの word1：63:58 ガード長、57:0 ガード値
+pub fn guard_len(c: &Cap) -> u64 { c.w1 >> 58 }
+pub fn guard_val(c: &Cap) -> u64 { c.w1 & 0x03FF_FFFF_FFFF_FFFF }
+pub fn cnode_w1(guard_len: u64, guard: u64) -> u64 { (guard_len << 58) | (guard & 0x03FF_FFFF_FFFF_FFFF) }
+
+/// CNode の i 番目のスロットの物理アドレス
+pub fn slot_pa(cnode: &Cap, i: u64) -> u64 { cnode.obj() + i * 32 }
+
+/// root（CNode ケイパビリティ）から cptr を解決し、スロットの物理アドレスを返す。失敗なら Err(FailedLookup)
+pub fn resolve(root: &Cap, cptr: u64) -> Result[u64, u64] {
+    let mut node = root.dup()
+    let mut bits: u64 = 64
+    let mut level = 0
+    while level < 2 {
+        if node.typ() != kura_abi.OBJ_CNODE { return Err(kura_abi.E_FAILED_LOOKUP) }
+        let radix = node.size_bits()
+        let gl = guard_len(&node)
+        if radix == 0 || radix > 24 || gl + radix > bits { return Err(kura_abi.E_FAILED_LOOKUP) }
+        // ガードの照合
+        if gl > 0 {
+            let g = (cptr >> (bits - gl)) & ((1u64 << gl) - 1)
+            if g != (guard_val(&node) & ((1u64 << gl) - 1)) { return Err(kura_abi.E_FAILED_LOOKUP) }
+        }
+        bits -= gl
+        let idx = (cptr >> (bits - radix)) & ((1u64 << radix) - 1)
+        bits -= radix
+        let s = slot_pa(&node, idx)
+        if bits == 0 { return Ok(s) }
+        let next = &cte(s).cap
+        if next.typ() != kura_abi.OBJ_CNODE { return Err(kura_abi.E_FAILED_LOOKUP) }
+        node = next.dup()
+        level += 1
+    }
+    Err(kura_abi.E_FAILED_LOOKUP)
+}
+
+/// 解決して、空でないケイパビリティのスロットを返す
+pub fn lookup(root: &Cap, cptr: u64) -> Result[u64, u64] {
+    let s = resolve(root, cptr)?
+    if cte(s).cap.is_null() { return Err(kura_abi.E_FAILED_LOOKUP) }
+    Ok(s)
+}
+
+/// CNode ケイパビリティと番号から宛先スロットを得る（範囲外は RangeError）
+pub fn index(cnode: &Cap, i: u64) -> Result[u64, u64] {
+    if cnode.typ() != kura_abi.OBJ_CNODE { return Err(kura_abi.E_INVALID_CAPABILITY) }
+    if i >= (1u64 << cnode.size_bits()) { return Err(kura_abi.E_RANGE) }
+    Ok(slot_pa(cnode, i))
+}
+
+pub fn get(pa: u64) -> &'static mut Cte { cte(pa) }
