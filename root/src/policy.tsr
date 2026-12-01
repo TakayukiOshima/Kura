@@ -28,6 +28,11 @@ pub struct Server {
     pub test_privileges: bool
     /// Linux 互換レイヤとして動かすときの Linux の実行ファイル（initrd 内の名前）
     pub linux_app: &'static []u8
+    /// 渡す PCI デバイス（"vendor:device"、16 進。0 ならなし）
+    pub pci_vendor: u64
+    pub pci_device: u64
+    /// DMA 用のメモリ（KiB、0 ならなし。最大 256）
+    pub dma_kib: u64
     pub caps: [MAX_CAPS]CapSpec
     pub ncaps: usize
     /// 必須キーが揃っているかの印（ビット）
@@ -39,7 +44,7 @@ pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes()
 pub fn empty_server() -> Server {
     Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, core: 0,
-        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(),
+        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(), pci_vendor: 0, pci_device: 0, dma_kib: 0,
         caps: [empty_cap(); 16], ncaps: 0, seen: 0,
     }
 }
@@ -168,6 +173,18 @@ fn cap_table(p: &mut P) -> Result[CapSpec, u64] {
     Ok(c)
 }
 
+fn hex4(s: &[]u8) -> Option[u64] {
+    let mut v: u64 = 0
+    let mut i = 0
+    while i < s.len() {
+        let c = s[i] as u64
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return None }
+        v = v * 16 + d
+        i += 1
+    }
+    Some(v)
+}
+
 /// ポリシーを読む。戻り値は読んだサーバの数。誤りは行番号を Err で返す
 pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
     let mut p = P { s: src, i: 0, line: 1 }
@@ -200,6 +217,14 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
                 else if eq(k, "restart") {
                     if eq(x, "always") { s.restart_always = true } else if !eq(x, "never") { return Err(p.line) }
                 } else if eq(k, "linux_app") { s.linux_app = x }
+                else if eq(k, "pci") {
+                    // "1af4:1000" の形だけを受け付ける
+                    if x.len() != 9 || x[4] != 58 { return Err(p.line) }
+                    match (hex4(&x[0..4]), hex4(&x[5..9])) {
+                        (Some(v), Some(d)) => { s.pci_vendor = v; s.pci_device = d }
+                        _ => return Err(p.line)
+                    }
+                }
                 else { return Err(p.line) }
             }
             Val.Int(x) => {
@@ -208,6 +233,7 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
                 else if eq(k, "period_us") { s.period_us = x; s.seen |= 16 }
                 else if eq(k, "memory_mib") { s.memory_mib = x; s.seen |= 32 }
                 else if eq(k, "core") { s.core = x }
+                else if eq(k, "dma_kib") { if x > 256 { return Err(p.line) }; s.dma_kib = x }
                 else { return Err(p.line) }
             }
             Val.Bool(x) => {

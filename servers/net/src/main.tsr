@@ -1,223 +1,620 @@
-//! ネットワークサーバ（基本設計書 7.3）。ソケットはケイパビリティ（badge）に結び付けて発行し、ポートの待受は
-//! ポリシーで許可された番号（Endpoint の badge の下位16ビット、9.1）だけ可能。
-//! この試作版は NIC ドライバを持たず、ループバックのストリーム（同じ計算機の中の接続）だけを扱う。
-//! データは IPC バッファで運ぶ（1 回に最大 928 バイト）。TCP/IP スタックと virtio-net は今後の版。
+//! ネットワークサーバ（基本設計書 7.3、FR-23）。Tsurugi で新しく書いた TCP/IP スタック：Ethernet・ARP・IPv4・ICMP・UDP・TCP・
+//! DHCP クライアント。NIC は virtio-net ドライバ（servers/vnet、別のアドレス空間）で、パケットはドライバの DMA 用メモリを
+//! 共有して受け渡す（IPC では番号と長さだけ）。
+//! ソケットはケイパビリティ（badge）に結び付けて発行し、ポートの待受はポリシーで許可された番号（badge の下位 16 ビット、9.1）だけ。
+//! 外への接続は NET_BADGE_CONNECT を持つ相手だけ。パケットフィルタは既定で全拒否：待受のない TCP ポートには RST を返し、
+//! 結び付けのない UDP は捨て、ICMP はエコーだけに答える。
+//! 宛先が 127.0.0.0/8 の接続は、従来どおり NIC を通らないループバックのストリームになる。
 
 use kura_libos.{io, sys, server, rt}
 use kura_abi
+use kura_net.pkt
+use kura_net.pkt.{L3, L4}
+use kura_net.ifc
+use kura_net.sock
+use kura_net.sock.s
+use kura_net.tcp
 
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
 
-const NSOCK: usize = 32
-const BUF: u64 = 4096
-const BACKLOG: usize = 8
-
-const FREE: u8 = 0
-const LISTEN: u8 = 1
-const STREAM: u8 = 2
-
-@derive(Clone, Copy)
-struct Sock {
-    kind: u8
-    /// 相手が閉じた（受信は残りを読み終えたら EOF）
-    peer_closed: bool
-    port: u64
-    owner: u64
-    peer: u64
-    head: u64
-    len: u64
-    backlog: [8]u64
-    nback: u64
-}
-
-/// 各ソケットの受信バッファ（環状）
-static mut RX: [131072]u8 = [0; 131072]
-
-fn empty() -> Sock { Sock { kind: FREE, peer_closed: false, port: 0, owner: 0, peer: 0, head: 0, len: 0, backlog: [0; 8], nback: 0 } }
-
-fn rx_put(i: u64, b: u8, at: u64) {
-    // SAFETY: i < 32、at < 4096（RX はこのスレッドだけが使う）
-    unsafe { RX[(i * BUF + at) as usize] = b }
-}
-fn rx_get(i: u64, at: u64) -> u8 {
-    // SAFETY: 同上
-    unsafe { RX[(i * BUF + at) as usize] }
-}
-
-fn alloc(socks: &mut [32]Sock) -> Option[u64] {
-    let mut i: usize = 0
-    while i < NSOCK {
-        if socks[i].kind == FREE { return Some(i as u64) }
-        i += 1
-    }
-    None
-}
-
-fn owned(socks: &[32]Sock, s: u64, badge: u64) -> bool {
-    s < NSOCK as u64 && socks[s as usize].kind != FREE && socks[s as usize].owner == badge
-}
+fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
 fn audit_denied(what: u64, v: u64) {
     sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, what, v, 0])
 }
 
-fn close(socks: &mut [32]Sock, s: u64) {
-    let k = socks[s as usize].kind
-    if k == STREAM {
-        let p = socks[s as usize].peer
-        if p < NSOCK as u64 && socks[p as usize].kind == STREAM && socks[p as usize].peer == s { socks[p as usize].peer_closed = true; socks[p as usize].peer = 0xFFFF }
-    }
-    if k == LISTEN {
-        // まだ受け付けていない接続も閉じる
-        let mut b: u64 = 0
-        while b < socks[s as usize].nback {
-            let c = socks[s as usize].backlog[b as usize]
-            close(socks, c)
-            b += 1
-        }
-    }
-    socks[s as usize] = empty()
+/// 受信したフレームの写し（デバイスが書き換えうる共有メモリから、検査の前に写す）
+static mut RXF: [1536]u8 = [0; 1536]
+fn rxf() -> &'static [1536]u8 {
+    // SAFETY: ネットワークサーバは単一スレッド（この module の static mut はすべて同じ）
+    unsafe { &RXF }
 }
 
-@export
-extern "C" fn _start(info: u64) -> ! {
-    io.puts("net: started (policy-checked sockets, loopback streams; no NIC driver in this prototype)\n")
-    let mut socks: [32]Sock = [empty(); 32]
-    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
-    loop {
-        let badge = r.badge()
-        let mut len: u64 = 2
-        let out: [4]u64 = match r.label() {
-            kura_abi.NET_LISTEN => {
-                let port = r.mr(0)
-                // 許可されたポート（badge の下位 16 ビット）以外は拒否し、監査に記録する（T-06）
-                if port == 0 || port > 65535 || (badge & 0xFFFF) != port {
-                    audit_denied(kura_abi.NET_LISTEN, port)
-                    [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
-                } else {
-                    let mut dup = false
-                    let mut i: usize = 0
-                    while i < NSOCK { if socks[i].kind == LISTEN && socks[i].port == port { dup = true }; i += 1 }
-                    if dup { [kura_abi.E_DELETE_FIRST, 0, 0, 0] } else {
-                        match alloc(&mut socks) {
-                            Some(s) => {
-                                socks[s as usize] = empty()
-                                socks[s as usize].kind = LISTEN
-                                socks[s as usize].port = port
-                                socks[s as usize].owner = badge
-                                [kura_abi.OK, s, 0, 0]
-                            }
-                            None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
-                        }
-                    }
+// ---------------- DHCP クライアント ----------------
+
+const DH_IDLE: u64 = 0
+const DH_DISCOVER: u64 = 1
+const DH_REQUEST: u64 = 2
+const DH_BOUND: u64 = 3
+static mut DH_STATE: u64 = DH_IDLE
+static mut DH_XID: u64 = 0
+static mut DH_TRIES: u64 = 0
+static mut DH_NEXT: u64 = 0
+static mut DH_OFFER: u64 = 0
+static mut DH_SERVER: u64 = 0
+
+fn dhcp_send(typ: u64) {
+    let o = ifc.out()
+    let b = L4 + 8
+    let mut k: usize = 0
+    while k < 300 { o[b + k] = 0; k += 1 }
+    pkt.put8(o, b, 1)
+    pkt.put8(o, b + 1, 1)
+    pkt.put8(o, b + 2, 6)
+    pkt.put32(o, b + 4, unsafe { DH_XID })
+    pkt.put16(o, b + 10, 0x8000)
+    pkt.put_mac(o, b + 28, ifc.mac())
+    pkt.put32(o, b + 236, 0x6382_5363)
+    let mut p = b + 240
+    pkt.put8(o, p, 53); pkt.put8(o, p + 1, 1); pkt.put8(o, p + 2, typ); p += 3
+    if typ == 3 {
+        pkt.put8(o, p, 50); pkt.put8(o, p + 1, 4); pkt.put32(o, p + 2, unsafe { DH_OFFER }); p += 6
+        pkt.put8(o, p, 54); pkt.put8(o, p + 1, 4); pkt.put32(o, p + 2, unsafe { DH_SERVER }); p += 6
+    }
+    pkt.put8(o, p, 55); pkt.put8(o, p + 1, 3); pkt.put8(o, p + 2, 1); pkt.put8(o, p + 3, 3); pkt.put8(o, p + 4, 6); p += 5
+    pkt.put8(o, p, 255)
+    let blen: u64 = 300
+    udp_out(68, ifc.BCAST, 67, blen as usize)
+}
+
+fn dhcp_start(now: u64) {
+    unsafe {
+        DH_STATE = DH_DISCOVER
+        DH_XID = (sys.rdtsc() >> 3) & 0xFFFF_FFFF
+        DH_TRIES = 0
+        DH_NEXT = now
+    }
+}
+
+fn configure(ip: u64, mask: u64, gw: u64, dns: u64, how: &str) {
+    unsafe {
+        ifc.IP = ip
+        ifc.MASK = mask
+        ifc.GW = gw
+        ifc.DNS = dns
+        ifc.UP = true
+        DH_STATE = DH_BOUND
+    }
+    ifc.print_config(how)
+    // 動作確認：ゲートウェイに ping を 1 回送る（応答は表示する）
+    ping(gw, true)
+}
+
+/// DHCP の再送と、応答がないときの固定のアドレス（QEMU のユーザネットワークの既定）
+fn dhcp_timer(now: u64) -> u64 {
+    let st = unsafe { DH_STATE }
+    if st != DH_DISCOVER && st != DH_REQUEST { return 0 }
+    if now < unsafe { DH_NEXT } { return unsafe { DH_NEXT } }
+    let tries = unsafe { DH_TRIES }
+    if tries >= 5 {
+        configure(0x0A00_020F, 0xFFFF_FF00, 0x0A00_0202, 0x0A00_0203, "no DHCP answer, static address")
+        return 0
+    }
+    unsafe {
+        DH_TRIES = tries + 1
+        DH_NEXT = now + 1_000_000_000
+    }
+    if st == DH_DISCOVER { dhcp_send(1) } else { dhcp_send(3) }
+    unsafe { DH_NEXT }
+}
+
+fn dhcp_input(f: &[1536]u8, b: usize, n: usize, now: u64) {
+    if n < 240 || f[b] != 2 || pkt.get32(f, b + 4) != unsafe { DH_XID } || pkt.get_mac(f, b + 28) != ifc.mac() { return }
+    if pkt.get32(f, b + 236) != 0x6382_5363 { return }
+    let yi = pkt.get32(f, b + 16)
+    let mut typ: u64 = 0
+    let mut mask: u64 = 0xFFFF_FF00
+    let mut gw: u64 = 0
+    let mut dns: u64 = 0
+    let mut sid: u64 = 0
+    let mut p = b + 240
+    while p + 1 < b + n {
+        let code = f[p] as u64
+        if code == 255 { break }
+        if code == 0 { p += 1; continue }
+        let l = f[p + 1] as usize
+        if p + 2 + l > b + n { break }
+        if code == 53 && l >= 1 { typ = f[p + 2] as u64 }
+        if code == 1 && l >= 4 { mask = pkt.get32(f, p + 2) }
+        if code == 3 && l >= 4 { gw = pkt.get32(f, p + 2) }
+        if code == 6 && l >= 4 { dns = pkt.get32(f, p + 2) }
+        if code == 54 && l >= 4 { sid = pkt.get32(f, p + 2) }
+        p += 2 + l
+    }
+    let st = unsafe { DH_STATE }
+    if st == DH_DISCOVER && typ == 2 {
+        unsafe {
+            DH_OFFER = yi
+            DH_SERVER = sid
+            DH_STATE = DH_REQUEST
+            DH_TRIES = 0
+            DH_NEXT = now
+        }
+        dhcp_timer(now);
+    } else if st == DH_REQUEST && typ == 5 {
+        configure(yi, mask, gw, dns, "DHCP")
+    } else if st == DH_REQUEST && typ == 6 {
+        dhcp_start(now)
+    }
+}
+
+// ---------------- ICMP ----------------
+
+const PING_ID: u64 = 0x4B55
+static mut PING_SEQ: u64 = 0
+static mut PING_T0: u64 = 0
+static mut PING_RTT: u64 = 0
+static mut PING_DST: u64 = 0
+static mut PING_PRINT: bool = false
+
+fn ping(dst: u64, print: bool) {
+    let o = ifc.out()
+    unsafe {
+        PING_SEQ += 1
+        PING_T0 = sys.time_ns()
+        PING_RTT = 0
+        PING_DST = dst
+        PING_PRINT = print
+    }
+    pkt.put8(o, L4, 8)
+    pkt.put8(o, L4 + 1, 0)
+    pkt.put16(o, L4 + 2, 0)
+    pkt.put16(o, L4 + 4, PING_ID)
+    pkt.put16(o, L4 + 6, unsafe { PING_SEQ })
+    let mut k: usize = 0
+    while k < 32 { o[L4 + 8 + k] = (k as u8) + 97; k += 1 }
+    let c = pkt.fold(pkt.sum(0, o, L4, 40))
+    pkt.put16(o, L4 + 2, c)
+    ifc.send_ip(dst, 1, 40)
+}
+
+fn icmp_input(f: &[1536]u8, l4: usize, n: usize, src: u64) {
+    if n < 8 || pkt.fold(pkt.sum(0, f, l4, n)) != 0 { return }
+    let typ = f[l4] as u64
+    if typ == 8 && n <= 1400 {
+        // エコー要求 → エコー応答（同じ識別子・番号・データ）
+        let o = ifc.out()
+        let mut k: usize = 0
+        while k < n { o[L4 + k] = f[l4 + k]; k += 1 }
+        pkt.put8(o, L4, 0)
+        pkt.put16(o, L4 + 2, 0)
+        let c = pkt.fold(pkt.sum(0, o, L4, n))
+        pkt.put16(o, L4 + 2, c)
+        ifc.send_ip(src, 1, n)
+    } else if typ == 0 && pkt.get16(f, l4 + 4) == PING_ID && pkt.get16(f, l4 + 6) == unsafe { PING_SEQ } && src == unsafe { PING_DST } {
+        let rtt = (sys.time_ns() - unsafe { PING_T0 }) / 1000
+        unsafe { PING_RTT = if rtt == 0 { 1 } else { rtt } }
+        if unsafe { PING_PRINT } {
+            io.puts("net: ping ")
+            pkt.print_ip(src)
+            io.puts(": reply in ")
+            io.dec(rtt)
+            io.puts(" us\n")
+            unsafe { PING_PRINT = false }
+        }
+    }
+}
+
+// ---------------- UDP ----------------
+
+/// OUT の L4 + 8 以降の n バイトに UDP のヘッダを付けて送る
+fn udp_out(sport: u64, dst: u64, dport: u64, n: usize) {
+    let o = ifc.out()
+    let len = (n + 8) as u64
+    pkt.put16(o, L4, sport)
+    pkt.put16(o, L4 + 2, dport)
+    pkt.put16(o, L4 + 4, len)
+    pkt.put16(o, L4 + 6, 0)
+    let mut c = pkt.fold(pkt.sum(pkt.pseudo(ifc.ip(), dst, 17, len), o, L4, n + 8))
+    if c == 0 { c = 0xFFFF }
+    pkt.put16(o, L4 + 6, c)
+    ifc.send_ip(dst, 17, n + 8)
+}
+
+/// UDP のデータグラムを、結び付いたソケットの受信リングに入れる（8 バイトの見出し：長さ・送信元・送信元ポート）
+fn udp_deliver(port: u64, src: u64, sport: u64, f: &[1536]u8, d: usize, n: usize) {
+    let mut i: u64 = 0
+    while i < sock.NSOCK as u64 {
+        if s(i).kind == sock.UDP && s(i).port == port {
+            if sock.rx_space(i) < (n + 8) as u64 { return }
+            sock.rx_push(i, ((n >> 8) & 0xFF) as u8)
+            sock.rx_push(i, (n & 0xFF) as u8)
+            let mut k: u64 = 0
+            while k < 4 { sock.rx_push(i, ((src >> (24 - 8 * k)) & 0xFF) as u8); k += 1 }
+            sock.rx_push(i, ((sport >> 8) & 0xFF) as u8)
+            sock.rx_push(i, (sport & 0xFF) as u8)
+            let mut j: usize = 0
+            while j < n { sock.rx_push(i, f[d + j]); j += 1 }
+            return
+        }
+        i += 1
+    }
+}
+
+fn udp_input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
+    if n < 8 { return }
+    let len = pkt.get16(f, l4 + 4) as usize
+    if len < 8 || len > n { return }
+    if pkt.get16(f, l4 + 6) != 0 && pkt.fold(pkt.sum(pkt.pseudo(src, dst, 17, len as u64), f, l4, len)) != 0 { return }
+    let sport = pkt.get16(f, l4)
+    let dport = pkt.get16(f, l4 + 2)
+    if dport == 68 && sport == 67 { dhcp_input(f, l4 + 8, len - 8, now); return }
+    udp_deliver(dport, src, sport, f, l4 + 8, len - 8)
+}
+
+// ---------------- 受信したフレーム ----------------
+
+fn frame_input(idx: u64, n: u64, now: u64) -> bool {
+    if idx >= kura_abi.NETDRV_NBUF || n < 14 || n > 1514 { return false }
+    let base = server.SHM_VA + kura_abi.NETDRV_RX_BUF_OFF + idx * kura_abi.NETDRV_BUF_SIZE + kura_abi.NETDRV_HDR
+    unsafe {
+        let mut k: u64 = 0
+        while k < n { RXF[k as usize] = *((base + k) as *const u8); k += 1 }
+        ifc.RX_FRAMES += 1
+    }
+    let f = rxf()
+    let n = n as usize
+    let typ = pkt.get16(f, 12)
+    if typ == 0x0806 { ifc.handle_arp(f, n); return true }
+    if typ != 0x0800 || n < L4 { return true }
+    // IPv4：版・ヘッダ長・全長・チェックサム。断片化したパケットは扱わない（捨てる）
+    let vihl = f[L3] as usize
+    let ihl = (vihl & 15) * 4
+    if vihl >> 4 != 4 || ihl < 20 || L3 + ihl > n { return true }
+    let total = pkt.get16(f, L3 + 2) as usize
+    if total < ihl || L3 + total > n { return true }
+    if pkt.fold(pkt.sum(0, f, L3, ihl)) != 0 { return true }
+    if pkt.get16(f, L3 + 6) & 0x3FFF != 0 { return true }
+    let proto = f[L3 + 9] as u64
+    let src = pkt.get32(f, L3 + 12)
+    let dst = pkt.get32(f, L3 + 16)
+    let l4 = L3 + ihl
+    let l4n = total - ihl
+    let me = ifc.ip()
+    if dst != me && dst != ifc.BCAST && !(me == 0 && proto == 17) { return true }
+    if proto == 1 && me != 0 { icmp_input(f, l4, l4n, src) }
+    if proto == 6 && me != 0 { tcp.input(f, l4, l4n, src, dst, now) }
+    if proto == 17 { udp_input(f, l4, l4n, src, dst, now) }
+    true
+}
+
+// ---------------- ループバック（NIC を通らない、同じ計算機の中の接続） ----------------
+
+fn loopback_connect(badge: u64, port: u64) -> [4]u64 {
+    let mut l: u64 = sock.NSOCK as u64
+    let mut i: u64 = 0
+    while i < sock.NSOCK as u64 { if s(i).kind == sock.LISTEN && s(i).port == port { l = i }; i += 1 }
+    if l == sock.NSOCK as u64 { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
+    if s(l).nback as usize >= sock.BACKLOG { return [kura_abi.E_TIMEOUT, 0, 0, 0] }
+    match sock.alloc() {
+        Some(c) => {
+            s(c).kind = sock.STREAM
+            s(c).owner = badge
+            match sock.alloc() {
+                Some(sv) => {
+                    s(sv).kind = sock.STREAM
+                    s(sv).owner = s(l).owner
+                    s(sv).port = port
+                    s(sv).peer = c
+                    s(c).peer = sv
+                    let nb = s(l).nback
+                    s(l).backlog[nb as usize] = sv
+                    s(l).nback = nb + 1
+                    [kura_abi.OK, c, 0, 0]
+                }
+                None => {
+                    sock.free(c)
+                    [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
                 }
             }
-            kura_abi.NET_CONNECT => {
-                let port = r.mr(0)
-                let mut l: u64 = 0xFFFF
-                let mut i: usize = 0
-                while i < NSOCK { if socks[i].kind == LISTEN && socks[i].port == port { l = i as u64 }; i += 1 }
-                if l == 0xFFFF { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else if socks[l as usize].nback as usize >= BACKLOG { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
-                    match alloc(&mut socks) {
-                        Some(c) => {
-                            socks[c as usize] = empty()
-                            socks[c as usize].kind = STREAM
-                            socks[c as usize].owner = badge
-                            match alloc(&mut socks) {
-                                Some(sv) => {
-                                    socks[sv as usize] = empty()
-                                    socks[sv as usize].kind = STREAM
-                                    socks[sv as usize].owner = socks[l as usize].owner
-                                    socks[sv as usize].port = port
-                                    socks[sv as usize].peer = c
-                                    socks[c as usize].peer = sv
-                                    let nb = socks[l as usize].nback
-                                    socks[l as usize].backlog[nb as usize] = sv
-                                    socks[l as usize].nback = nb + 1
-                                    [kura_abi.OK, c, 0, 0]
-                                }
-                                None => {
-                                    socks[c as usize] = empty()
-                                    [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
-                                }
-                            }
+        }
+        None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
+    }
+}
+
+fn close_sock(i: u64, now: u64) {
+    let k = s(i).kind
+    if k == sock.STREAM {
+        let p = s(i).peer
+        if p < sock.NSOCK as u64 && s(p).kind == sock.STREAM && s(p).peer == i { s(p).peer_closed = true; s(p).peer = 0xFFFF }
+        sock.free(i)
+    } else if k == sock.LISTEN {
+        // まだ受け付けていない接続も閉じる
+        let mut b: u64 = 0
+        while b < s(i).nback {
+            let c = s(i).backlog[b as usize]
+            if s(c).kind == sock.TCP { tcp.reset_conn(c) } else { close_sock(c, now) }
+            b += 1
+        }
+        let mut j: u64 = 0
+        while j < sock.NSOCK as u64 {
+            if s(j).kind == sock.TCP && s(j).st == sock.T_SYN_RCVD && s(j).peer == i { tcp.reset_conn(j) }
+            j += 1
+        }
+        sock.free(i)
+    } else if k == sock.TCP {
+        tcp.close(i, now)
+    } else {
+        sock.free(i)
+    }
+}
+
+// ---------------- 要求の処理 ----------------
+
+/// 1 つの要求を処理する。戻り値は（返信、返信の長さ）
+fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
+    let badge = r.badge()
+    let label = r.label()
+    // ---- ドライバ ----
+    if badge == kura_abi.NETDRV_BADGE {
+        if label == kura_abi.NETDRV_HELLO {
+            unsafe {
+                ifc.MAC = r.mr(0) & 0xFFFF_FFFF_FFFF
+                ifc.UP_DRIVER = true
+            }
+            ifc.reset_queue()
+            // MAC は受け取った順（先頭のバイトが下位）なので、上位が先頭の形に並べ替える
+            let m = r.mr(0)
+            let mut v: u64 = 0
+            let mut k: u64 = 0
+            while k < 6 { v = (v << 8) | ((m >> (8 * k)) & 0xFF); k += 1 }
+            unsafe { ifc.MAC = v }
+            if unsafe { DH_STATE } != DH_BOUND { dhcp_start(now) } else { ping(unsafe { ifc.GW }, false) }
+            return ([kura_abi.OK, 0, 0, 0], 1)
+        }
+        // ネットワークサーバが再起動した後は、ドライバに Hello からやり直してもらう
+        if !unsafe { ifc.UP_DRIVER } { return ([kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0], 1) }
+        if label == kura_abi.NETDRV_RX {
+            frame_input(r.mr(0), r.mr(1), now);
+            return ([kura_abi.OK, ifc.tx_pending(), 0, 0], 2)
+        }
+        if label == kura_abi.NETDRV_TX_PULL {
+            let (n, rest) = ifc.pull(r.mr(0))
+            return ([kura_abi.OK, n, rest, 0], 3)
+        }
+        return ([kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0], 1)
+    }
+    // ---- アプリ（ソケット） ----
+    let mut len: u64 = 2
+    let out: [4]u64 = match label {
+        kura_abi.NET_LISTEN => {
+            let port = r.mr(0)
+            // 許可されたポート（badge の下位 16 ビット）以外は拒否し、監査に記録する（T-06）
+            if port == 0 || port > 65535 || (badge & 0xFFFF) != port {
+                audit_denied(kura_abi.NET_LISTEN, port)
+                [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+            } else {
+                let mut dup = false
+                let mut i: u64 = 0
+                while i < sock.NSOCK as u64 { if s(i).kind == sock.LISTEN && s(i).port == port { dup = true }; i += 1 }
+                if dup { [kura_abi.E_DELETE_FIRST, 0, 0, 0] } else {
+                    match sock.alloc() {
+                        Some(x) => {
+                            s(x).kind = sock.LISTEN
+                            s(x).port = port
+                            s(x).owner = badge
+                            [kura_abi.OK, x, 0, 0]
                         }
                         None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
                     }
                 }
             }
-            kura_abi.NET_ACCEPT => {
-                let l = r.mr(0)
-                if !owned(&socks, l, badge) || socks[l as usize].kind != LISTEN { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if socks[l as usize].nback == 0 { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
-                    let s = socks[l as usize].backlog[0]
-                    let mut b: u64 = 1
-                    while b < socks[l as usize].nback { socks[l as usize].backlog[(b - 1) as usize] = socks[l as usize].backlog[b as usize]; b += 1 }
-                    socks[l as usize].nback -= 1
-                    [kura_abi.OK, s, 0, 0]
+        }
+        kura_abi.NET_CONNECT => {
+            let port = r.mr(0)
+            let ip = r.mr(1) & 0xFFFF_FFFF
+            if ip == 0 || ip >> 24 == 127 {
+                loopback_connect(badge, port)
+            } else if badge & kura_abi.NET_BADGE_CONNECT == 0 {
+                audit_denied(kura_abi.NET_CONNECT, ip)
+                [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+            } else if !ifc.up() || port == 0 || port > 65535 {
+                [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
+            } else {
+                match tcp.connect(badge, ip, port, now) {
+                    Some(c) => [kura_abi.OK, c, 0, 0]
+                    None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
                 }
             }
-            kura_abi.NET_SEND => {
-                let s = r.mr(0)
-                let want = r.mr(1)
-                if !owned(&socks, s, badge) || socks[s as usize].kind != STREAM { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if socks[s as usize].peer_closed { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] } else {
-                    let p = socks[s as usize].peer
-                    let space = BUF - socks[p as usize].len
-                    let mut n = if want < space { want } else { space }
-                    if n > sys.BYTES_MAX { n = sys.BYTES_MAX }
-                    if n == 0 && want > 0 { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
-                        let mut k: u64 = 0
-                        while k < n {
-                            let at = (socks[p as usize].head + socks[p as usize].len + k) % BUF
-                            rx_put(p, sys.get_byte(k), at)
-                            k += 1
-                        }
-                        socks[p as usize].len += n
-                        [kura_abi.OK, n, 0, 0]
-                    }
-                }
+        }
+        kura_abi.NET_ACCEPT => {
+            let l = r.mr(0)
+            if !sock.owned(l, badge) || s(l).kind != sock.LISTEN { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(l).nback == 0 { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
+                let x = s(l).backlog[0]
+                let mut b: u64 = 1
+                while b < s(l).nback { s(l).backlog[(b - 1) as usize] = s(l).backlog[b as usize]; b += 1 }
+                s(l).nback -= 1
+                [kura_abi.OK, x, s(x).rip, s(x).rport]
             }
-            kura_abi.NET_RECV => {
-                let s = r.mr(0)
-                let max = r.mr(1)
-                if !owned(&socks, s, badge) || socks[s as usize].kind != STREAM { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if socks[s as usize].len == 0 {
-                    if socks[s as usize].peer_closed { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_TIMEOUT, 0, 0, 0] }
-                } else {
-                    let mut n = socks[s as usize].len
-                    if n > max { n = max }
-                    if n > sys.BYTES_MAX { n = sys.BYTES_MAX }
-                    let mut buf: [928]u8 = [0; 928]
+        }
+        kura_abi.NET_SEND => {
+            let x = r.mr(0)
+            let want = r.mr(1)
+            if !sock.owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).kind == sock.TCP {
+                let (e, n) = tcp.send(x, want, now)
+                [e, n, 0, 0]
+            } else if s(x).kind != sock.STREAM { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).peer_closed { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] } else {
+                let p = s(x).peer
+                let n = min(min(want, sock.rx_space(p)), sys.BYTES_MAX)
+                if n == 0 && want > 0 { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
                     let mut k: u64 = 0
-                    while k < n {
-                        buf[k as usize] = rx_get(s, (socks[s as usize].head + k) % BUF)
-                        k += 1
-                    }
-                    socks[s as usize].head = (socks[s as usize].head + n) % BUF
-                    socks[s as usize].len -= n
-                    sys.put_bytes(&buf[0..n as usize])
-                    len = sys.words_for(n)
+                    while k < n { sock.rx_push(p, sys.get_byte(k)); k += 1 }
                     [kura_abi.OK, n, 0, 0]
                 }
             }
-            kura_abi.NET_POLL => {
-                let s = r.mr(0)
-                if !owned(&socks, s, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
-                    let k = socks[s as usize]
-                    let mut bits: u64 = 0
-                    if k.kind == LISTEN && k.nback > 0 { bits |= kura_abi.NET_POLL_IN }
-                    if k.kind == STREAM {
-                        if k.len > 0 || k.peer_closed { bits |= kura_abi.NET_POLL_IN }
-                        if k.peer_closed { bits |= kura_abi.NET_POLL_HUP } else if socks[k.peer as usize].len < BUF { bits |= kura_abi.NET_POLL_OUT }
+        }
+        kura_abi.NET_RECV => {
+            let x = r.mr(0)
+            let max = r.mr(1)
+            if !sock.owned(x, badge) || (s(x).kind != sock.STREAM && s(x).kind != sock.TCP) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).len == 0 {
+                if s(x).reset { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else if s(x).peer_closed { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_TIMEOUT, 0, 0, 0] }
+            } else {
+                let n = min(min(s(x).len, max), sys.BYTES_MAX)
+                let mut buf: [928]u8 = [0; 928]
+                let mut k: u64 = 0
+                while k < n { buf[k as usize] = sock.rx_peek(x, k); k += 1 }
+                sock.rx_drop(x, n)
+                if s(x).kind == sock.TCP { tcp.after_read(x) }
+                sys.put_bytes(&buf[0..n as usize])
+                len = sys.words_for(n)
+                [kura_abi.OK, n, 0, 0]
+            }
+        }
+        kura_abi.NET_POLL => {
+            let x = r.mr(0)
+            if !sock.owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                let k = *s(x)
+                let mut bits: u64 = 0
+                if k.kind == sock.LISTEN && k.nback > 0 { bits |= kura_abi.NET_POLL_IN }
+                if k.kind == sock.STREAM {
+                    if k.len > 0 || k.peer_closed { bits |= kura_abi.NET_POLL_IN }
+                    if k.peer_closed { bits |= kura_abi.NET_POLL_HUP } else if s(k.peer).len < sock.RXCAP { bits |= kura_abi.NET_POLL_OUT }
+                }
+                if k.kind == sock.TCP { bits = tcp.poll(x) }
+                if k.kind == sock.UDP {
+                    if k.len > 0 { bits |= kura_abi.NET_POLL_IN }
+                    bits |= kura_abi.NET_POLL_OUT
+                }
+                [kura_abi.OK, bits, 0, 0]
+            }
+        }
+        kura_abi.NET_SHUTDOWN => {
+            let x = r.mr(0)
+            if !sock.owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                if s(x).kind == sock.TCP { tcp.shutdown(x, now) } else if s(x).kind == sock.STREAM {
+                    let p = s(x).peer
+                    if p < sock.NSOCK as u64 && s(p).kind == sock.STREAM && s(p).peer == x { s(p).peer_closed = true }
+                }
+                [kura_abi.OK, 0, 0, 0]
+            }
+        }
+        kura_abi.NET_CLOSE => {
+            let x = r.mr(0)
+            if sock.owned(x, badge) { close_sock(x, now); [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+        }
+        kura_abi.NET_STATUS => {
+            len = 4
+            [kura_abi.OK, ifc.ip(), unsafe { ifc.GW }, unsafe { ifc.MASK }]
+        }
+        kura_abi.NET_UDP_BIND => {
+            let port = r.mr(0)
+            let allowed = if port == 0 { badge & kura_abi.NET_BADGE_CONNECT != 0 } else { badge & kura_abi.NET_BADGE_UDP != 0 && (badge & 0xFFFF) == port }
+            if !allowed || port > 65535 {
+                audit_denied(kura_abi.NET_UDP_BIND, port)
+                [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+            } else {
+                let mut p = port
+                if p == 0 {
+                    p = 50000 + (sys.rdtsc() % 10000)
+                }
+                let mut dup = false
+                let mut i: u64 = 0
+                while i < sock.NSOCK as u64 { if s(i).kind == sock.UDP && s(i).port == p { dup = true }; i += 1 }
+                if dup { [kura_abi.E_DELETE_FIRST, 0, 0, 0] } else {
+                    match sock.alloc() {
+                        Some(x) => {
+                            s(x).kind = sock.UDP
+                            s(x).port = p
+                            s(x).owner = badge
+                            [kura_abi.OK, x, p, 0]
+                        }
+                        None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
                     }
-                    [kura_abi.OK, bits, 0, 0]
                 }
             }
-            kura_abi.NET_CLOSE => {
-                let s = r.mr(0)
-                if owned(&socks, s, badge) { close(&mut socks, s); [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
-            }
-            _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
         }
-        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)
+        kura_abi.NET_SENDTO => {
+            let x = r.mr(0)
+            let n = min(min(r.mr(1), sys.BYTES_MAX), 1472)
+            let dst = r.mr(2) & 0xFFFF_FFFF
+            let dport = r.mr(3) & 0xFFFF
+            if !sock.owned(x, badge) || s(x).kind != sock.UDP { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if dst >> 24 == 127 {
+                // ループバック：同じ計算機の UDP ソケットへ直接届ける
+                let f = ifc.out()
+                let mut k: u64 = 0
+                while k < n { f[L4 + 8 + k as usize] = sys.get_byte(k); k += 1 }
+                udp_deliver(dport, 0x7F00_0001, s(x).port, ifc.out(), L4 + 8, n as usize)
+                [kura_abi.OK, n, 0, 0]
+            } else if badge & kura_abi.NET_BADGE_CONNECT == 0 {
+                audit_denied(kura_abi.NET_SENDTO, dst)
+                [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+            } else if !ifc.up() { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else {
+                let f = ifc.out()
+                let mut k: u64 = 0
+                while k < n { f[L4 + 8 + k as usize] = sys.get_byte(k); k += 1 }
+                udp_out(s(x).port, dst, dport, n as usize)
+                [kura_abi.OK, n, 0, 0]
+            }
+        }
+        kura_abi.NET_RECVFROM => {
+            let x = r.mr(0)
+            let max = min(r.mr(1), sys.BYTES_MAX)
+            if !sock.owned(x, badge) || s(x).kind != sock.UDP { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).len < 8 { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
+                let dl = ((sock.rx_peek(x, 0) as u64) << 8) | (sock.rx_peek(x, 1) as u64)
+                let mut src: u64 = 0
+                let mut k: u64 = 0
+                while k < 4 { src = (src << 8) | (sock.rx_peek(x, 2 + k) as u64); k += 1 }
+                let sport = ((sock.rx_peek(x, 6) as u64) << 8) | (sock.rx_peek(x, 7) as u64)
+                let n = min(dl, max)
+                let mut buf: [928]u8 = [0; 928]
+                k = 0
+                while k < n { buf[k as usize] = sock.rx_peek(x, 8 + k); k += 1 }
+                // 入りきらない分は捨てる（データグラムの意味）
+                sock.rx_drop(x, 8 + dl)
+                sys.put_bytes(&buf[0..n as usize])
+                len = sys.words_for(n)
+                [kura_abi.OK, n, src, sport]
+            }
+        }
+        kura_abi.NET_PING => {
+            let dst = r.mr(0) & 0xFFFF_FFFF
+            if badge & kura_abi.NET_BADGE_CONNECT == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else if !ifc.up() { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else {
+                ping(dst, false)
+                [kura_abi.OK, 0, 0, 0]
+            }
+        }
+        kura_abi.NET_PING_RESULT => [kura_abi.OK, unsafe { PING_RTT }, 0, 0]
+        _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
+    }
+    if label == kura_abi.NET_RECV || label == kura_abi.NET_RECVFROM {
+        // データの後ろに MR を置く形なので、長さはデータの分（words_for）
+        return (out, if out[0] == kura_abi.OK { len } else { 2 })
+    }
+    if label == kura_abi.NET_ACCEPT || label == kura_abi.NET_UDP_BIND { return (out, 4) }
+    (out, len)
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    io.puts("net: started (TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP; loopback streams)\n")
+    if server.info().shm_pages < kura_abi.NETDRV_DMA_PAGES { io.puts("net: no shared driver memory; NIC disabled\n") }
+    let mut r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, 100_000_000)
+    loop {
+        let now = sys.time_ns()
+        if r.err() == kura_abi.OK {
+            let (out, len) = handle(&r, now)
+            sys.reply(server.S_REPLY, 0, len, out);
+        }
+        // タイマ：TCP の再送、DHCP、ARP の待ち
+        let now2 = sys.time_ns()
+        let t1 = tcp.timers(now2)
+        let t2 = dhcp_timer(now2)
+        ifc.expire(now2)
+        let mut next = now2 + 100_000_000
+        if t1 != 0 && t1 < next { next = t1 }
+        if t2 != 0 && t2 < next { next = t2 }
+        let wait = if next > now2 + 1_000_000 { next - now2 } else { 1_000_000 }
+        r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, wait)
     }
 }

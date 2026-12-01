@@ -1,0 +1,60 @@
+//! パケットのバイト列の読み書き（ネットワークのバイト順）とインターネットのチェックサム
+
+use kura_libos.io
+
+/// 作業用のフレーム（送信用）。[0, 14) Ethernet、[14, 34) IPv4、34 以降が上位の層
+pub const L3: usize = 14
+pub const L4: usize = 34
+pub const FRAME_MAX: usize = 1536
+
+pub fn get16(b: &[1536]u8, o: usize) -> u64 { ((b[o] as u64) << 8) | (b[o + 1] as u64) }
+pub fn get32(b: &[1536]u8, o: usize) -> u64 { (get16(b, o) << 16) | get16(b, o + 2) }
+pub fn put8(b: &mut [1536]u8, o: usize, v: u64) { b[o] = (v & 0xFF) as u8 }
+pub fn put16(b: &mut [1536]u8, o: usize, v: u64) {
+    b[o] = ((v >> 8) & 0xFF) as u8
+    b[o + 1] = (v & 0xFF) as u8
+}
+pub fn put32(b: &mut [1536]u8, o: usize, v: u64) {
+    put16(b, o, v >> 16)
+    put16(b, o + 2, v & 0xFFFF)
+}
+pub fn get_mac(b: &[1536]u8, o: usize) -> u64 {
+    let mut m: u64 = 0
+    let mut k: usize = 0
+    while k < 6 { m = (m << 8) | (b[o + k] as u64); k += 1 }
+    m
+}
+/// MAC は先頭のバイトを上位に置いた 48 ビットの値で持つ
+pub fn put_mac(b: &mut [1536]u8, o: usize, m: u64) {
+    let mut k: usize = 0
+    while k < 6 { b[o + k] = ((m >> (8 * (5 - k as u64))) & 0xFF) as u8; k += 1 }
+}
+
+/// 1 の補数の和に [o, o + n) を足す（16 ビットずつ、奇数なら最後の 1 バイトを上位に）
+pub fn sum(acc: u64, b: &[1536]u8, o: usize, n: usize) -> u64 {
+    let mut s = acc
+    let mut i: usize = 0
+    while i + 1 < n { s += get16(b, o + i); i += 2 }
+    if i < n { s += (b[o + i] as u64) << 8 }
+    s
+}
+pub fn fold(acc: u64) -> u64 {
+    let mut s = acc
+    while s > 0xFFFF { s = (s & 0xFFFF) + (s >> 16) }
+    (!s) & 0xFFFF
+}
+/// TCP・UDP の疑似ヘッダの和
+pub fn pseudo(src: u64, dst: u64, proto: u64, len: u64) -> u64 {
+    (src >> 16) + (src & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + proto + len
+}
+
+/// IPv4 アドレス（上位バイトが先頭の 32 ビット値）を 10.0.2.15 の形で出す
+pub fn print_ip(ip: u64) {
+    io.dec((ip >> 24) & 0xFF)
+    io.putc(46)
+    io.dec((ip >> 16) & 0xFF)
+    io.putc(46)
+    io.dec((ip >> 8) & 0xFF)
+    io.putc(46)
+    io.dec(ip & 0xFF)
+}

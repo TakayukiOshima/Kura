@@ -2,6 +2,7 @@
 //! 全 Untyped・デバイス資源のケイパビリティを渡す。root task のオブジェクトも Untyped から retype して作る（FR-06）。
 
 use kura_kernel.mm.phys
+use kura_kernel.arch.cpu
 use kura_kernel.mm.vspace
 use kura_kernel.object.types
 use kura_kernel.object.types.{Cap, cte, tcb}
@@ -20,7 +21,7 @@ use kura_abi.boot
 use kura_abi.boot.Handoff
 use kura_abi.elf
 
-pub const ROOT_CNODE_BITS: u64 = 12
+pub const ROOT_CNODE_BITS: u64 = 13
 pub const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
 pub const STACK_PAGES: u64 = 16
 pub const IPC_BUFFER_VA: u64 = 0x0000_7FFF_1000_0000
@@ -186,7 +187,7 @@ pub fn init(h: &Handoff) {
     cte(bs).cap = untyped.untyped_cap(ut_base, ut_bits, false)
     cdt.init_root(bs)
 
-    // ---- root の CNode（4096 スロット）。ガードで 64 ビットの CPtr がそのままスロット番号になる ----
+    // ---- root の CNode（8192 スロット）。ガードで 64 ビットの CPtr がそのままスロット番号になる ----
     let r = untyped.retype(bs, kura_abi.OBJ_CNODE, ROOT_CNODE_BITS, &boot_cn, 1, 1)
     if r != kura_abi.OK { panic("cannot create the root CNode") }
     let cn_slot_boot = cspace.slot_pa(&boot_cn, 1)
@@ -217,6 +218,12 @@ pub fn init(h: &Handoff) {
         cn += 1
     }
     bi.root_cnode_bits = ROOT_CNODE_BITS as u8
+    // PCI の構成空間（MCFG の最初の項目：+44 ベースアドレス、+54 開始バス、+55 終了バス）
+    let mcfg = kura_kernel.arch.acpi.find(h.rsdp_phys, "MCFG")
+    if mcfg != 0 && kura_kernel.arch.acpi.rd32(mcfg + 4) >= 60 {
+        bi.pci_ecam = kura_kernel.arch.acpi.rd64(mcfg + 44)
+        bi.pci_bus_end = phys.rd8(mcfg + 55) as u64
+    }
     bi.fixed_caps[0] = kura_abi.SLOT_TCB
     bi.fixed_caps[1] = kura_abi.SLOT_CNODE
     bi.fixed_caps[2] = kura_abi.SLOT_VSPACE
@@ -330,8 +337,37 @@ pub fn init(h: &Handoff) {
         }
         i += 1
     }
-    // デバイス領域（PCI の MMIO 窓）：通常メモリとして使えないデバイス Untyped として渡す（基本設計書 5.1）
-    give_untyped(&mut cx, bi, 0xC000_0000, 0xFEC0_0000, true)
+    // デバイス領域：メモリマップにない物理アドレス（PCI の MMIO 窓と 64 ビットの窓）を、通常メモリとして使えない
+    // デバイス Untyped として渡す（基本設計書 5.1）。4 GiB 未満は I/O APIC・Local APIC・フラッシュ（0xFEC0_0000〜）を除く
+    let mut low_top: u64 = 0x10_0000
+    let mut top: u64 = 0x1_0000_0000
+    i = 0
+    while i < h.mem_count as usize {
+        let r = h.mem[i]
+        // RAM（使用可・ローダ・ACPI の表）の上端を求める。予約領域（ECAM など）はデバイス領域に含めてよい
+        if r.kind == boot.MEM_USABLE || r.kind == boot.MEM_LOADER || r.kind == boot.MEM_ACPI {
+            let e2 = r.base + r.len
+            if e2 <= 0x1_0000_0000 { if e2 > low_top { low_top = e2 } } else if e2 > top { top = e2 }
+        }
+        i += 1
+    }
+    low_top = (low_top + 0xF_FFFF) & !0xF_FFFF
+    let pbits = { let (a, _, _, _) = cpu.cpuid(0x8000_0008, 0); let b = a & 0xFF; if b < 36 { 36 } else if b > 46 { 46 } else { b } }
+    top = (top + 0x3FFF_FFFF) & !0x3FFF_FFFF
+    // SAFETY: 起動時（他のコアはまだ動いていない）
+    unsafe {
+        vspace.DEV_RANGES[0] = [low_top, 0xFEC0_0000]
+        vspace.DEV_RANGES[1] = [top, 1u64 << pbits]
+    }
+    give_untyped(&mut cx, bi, low_top, 0xFEC0_0000, true)
+    give_untyped(&mut cx, bi, top, 1u64 << pbits, true)
+    console.puts("kura: device memory ")
+    console.hex(low_top)
+    console.puts("-0xfec00000, ")
+    console.hex(top)
+    console.puts("-")
+    console.hex(1u64 << pbits)
+    console.puts("\n")
     bi.untyped_end = cx.next
     bi.empty_start = cx.next
     bi.empty_end = 1u64 << ROOT_CNODE_BITS

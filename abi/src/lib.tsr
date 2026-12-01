@@ -125,6 +125,8 @@ pub const L_SC_CONFIGURE: u64 = 0x30
 pub const L_SC_BIND: u64 = 0x31
 pub const L_FRAME_MAP: u64 = 0x40
 pub const L_FRAME_UNMAP: u64 = 0x41
+/// Frame の物理アドレスを返す（MR0）。IOMMU のない構成でドライバが DMA の宛先を決めるのに使う（基本設計書 5.1 からの逸脱、README 参照）
+pub const L_FRAME_GET_ADDRESS: u64 = 0x44
 pub const L_PT_MAP: u64 = 0x42
 pub const L_PT_UNMAP: u64 = 0x43
 pub const L_IRQ_GET: u64 = 0x50
@@ -241,20 +243,56 @@ pub struct BootInfo {
     /// NUMA ノードの数（SRAT がなければ 1）と、コアごとのノード
     pub numa_nodes: u64
     pub core_node: [64]u8
+    /// PCI の構成空間（ECAM、ACPI の MCFG）の物理アドレスと、最後のバス番号（なければ 0）
+    pub pci_ecam: u64
+    pub pci_bus_end: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------
+
+// ネットドライバ（virtio-net）とネットワークサーバ（FR-22・FR-23）。パケットはドライバの DMA 用メモリ（ネットワークサーバは
+// SHM_VA で共有）に置き、IPC では番号と長さだけを渡す（ゼロコピー）。ネットワークサーバはドライバを待たない：
+// 呼ぶのはいつもドライバで、ネットワークサーバは送るものができたらドライバの Notification を signal する。
+//   Hello   MR0 MAC アドレス（下位 48 ビット）→ OK（ネットワークサーバは状態を初期化する）
+//   Rx      MR0 受信バッファの番号、MR1 フレームの長さ → MR1 送信待ちのフレームの数
+//   TxPull  MR0 空いている送信バッファの番号 → MR1 書いたフレームの長さ（0 ならなし）、MR2 残りの送信待ちの数
+pub const NETDRV_HELLO: u64 = 0x180
+pub const NETDRV_RX: u64 = 0x181
+pub const NETDRV_TX_PULL: u64 = 0x182
+/// ネットワークサーバが受け付けるドライバの badge（ポート番号の範囲の外）
+pub const NETDRV_BADGE: u64 = 1 << 24
+/// DMA 用メモリの配置：受信と送信の virtqueue（各 2 ページ）、受信バッファ 32 個、送信バッファ 32 個（各 2 KiB）
+pub const NETDRV_NBUF: u64 = 32
+pub const NETDRV_BUF_SIZE: u64 = 2048
+pub const NETDRV_RX_BUF_OFF: u64 = 4 * 4096
+pub const NETDRV_TX_BUF_OFF: u64 = 4 * 4096 + 32 * 2048
+/// バッファの先頭の virtio-net のヘッダ（VIRTIO_F_VERSION_1 では 12 バイト）。フレームはその後ろ
+pub const NETDRV_HDR: u64 = 12
+pub const NETDRV_DMA_PAGES: u64 = 36
 pub const NET_LISTEN: u64 = 0x100
 pub const NET_ACCEPT: u64 = 0x101
 pub const NET_SEND: u64 = 0x102
 pub const NET_RECV: u64 = 0x103
 pub const NET_CLOSE: u64 = 0x104
 pub const NET_POLL: u64 = 0x105
-/// ループバック接続（試作版：NIC なしで待受ソケットへ接続する）
+/// 接続：宛先が 0 か 127.0.0.0/8 ならループバック（同じ計算機の待受ソケットへ）、それ以外は TCP（NET_BADGE_CONNECT が要る）
 pub const NET_CONNECT: u64 = 0x106
-// ソケットの要求の形（ループバックの通信路）：
-//   Listen   MR0 ポート → MR1 ソケット
-//   Connect  MR0 ポート → MR1 ソケット（待受がなければ FailedLookup）
+/// 送信側だけを閉じる（TCP では FIN を送る。読むことはできる）
+pub const NET_SHUTDOWN: u64 = 0x107
+/// インタフェースの状態 → MR1 IPv4 アドレス（0 なら未設定）、MR2 ゲートウェイ、MR3 ネットマスク
+pub const NET_STATUS: u64 = 0x108
+/// UDP：Bind MR0 ポート（NET_BADGE_UDP と待受ポートが要る。0 なら一時ポートで NET_BADGE_CONNECT が要る）→ MR1 ソケット
+///      SendTo MR0 ソケット、MR1 長さ、MR2 宛先 IPv4、MR3 宛先ポート、データは IPC バッファ → MR1 送った長さ
+///      RecvFrom MR0 ソケット、MR1 最大長 → MR1 長さ、MR2 送信元 IPv4、MR3 送信元ポート、データは IPC バッファ（なければ Timeout）
+pub const NET_UDP_BIND: u64 = 0x109
+pub const NET_SENDTO: u64 = 0x10A
+pub const NET_RECVFROM: u64 = 0x10B
+/// ICMP エコー（ping）：MR0 宛先 → OK（送った）。NET_PING_RESULT → MR1 応答までの時間（μs、0 ならまだ）
+pub const NET_PING: u64 = 0x10C
+pub const NET_PING_RESULT: u64 = 0x10D
+// ソケットの要求の形：
+//   Listen   MR0 ポート → MR1 ソケット（ループバックと TCP の両方の接続を受ける）
+//   Connect  MR0 ポート、MR1 宛先 IPv4 → MR1 ソケット（ループバックで待受がなければ FailedLookup。TCP は poll で確立を待つ）
 //   Accept   MR0 待受ソケット → MR1 接続ソケット（まだなければ Timeout）
 //   Send     MR0 ソケット、MR1 長さ、データは IPC バッファ（MR4 以降）→ MR1 送った長さ（空きがなければ Timeout、相手が閉じていれば IllegalOperation）
 //   Recv     MR0 ソケット、MR1 最大長 → MR1 長さ、データは IPC バッファ（まだなければ Timeout、相手が閉じて空なら 0）
@@ -262,6 +300,8 @@ pub const NET_CONNECT: u64 = 0x106
 pub const NET_POLL_IN: u64 = 1
 pub const NET_POLL_OUT: u64 = 2
 pub const NET_POLL_HUP: u64 = 4
+/// 接続が壊れた・拒まれた（RST、再送の打切り）
+pub const NET_POLL_ERR: u64 = 8
 pub const FS_OPEN: u64 = 0x200
 pub const FS_READ: u64 = 0x201
 pub const FS_WRITE: u64 = 0x202
@@ -300,6 +340,8 @@ pub const FS_BADGE_READ: u64 = 1 << 12
 pub const FS_BADGE_WRITE: u64 = 1 << 13
 /// ネットワークサーバの badge（9.1）
 pub const NET_BADGE_UDP: u64 = 1 << 16
+/// 外（ループバック以外）への接続を許す
+pub const NET_BADGE_CONNECT: u64 = 1 << 17
 
 @test
 fn tag_roundtrip() {

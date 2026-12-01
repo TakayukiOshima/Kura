@@ -37,6 +37,7 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => (w, 1, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_UNMAP) => (kura_abi.R_READ, 0, 0)
+        (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_GET_ADDRESS) => (kura_abi.R_READ, 0, 0)
         (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_MAP) => (w, 1, 1)
         (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_UNMAP) => (w, 0, 0)
         (kura_abi.OBJ_IRQ_CONTROL, kura_abi.L_IRQ_GET) => (w, 2, 1)
@@ -292,6 +293,11 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             vspace.map_frame(slot, &vs, a0, a1)
         }
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_UNMAP) => vspace.unmap_frame(slot)
+        (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_GET_ADDRESS) => {
+            ipc.set_mr(t, 0, c.obj())
+            t.ctx[ipc.RSI] = kura_abi.tag(0, 1, 0)
+            kura_abi.OK
+        }
         (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_MAP) => {
             let vs = cte(extra[0]).cap.dup()
             vspace.map_table(slot, &vs, a0)

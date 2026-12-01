@@ -1,0 +1,510 @@
+//! TCP（RFC 793 / 9293 の基本部分）：3 ウェイハンドシェイク、スライディングウィンドウ、再送（Go-Back-N、指数的な後退）、
+//! ゼロウィンドウの探査、FIN による終了と TIME_WAIT、RST。輻輳制御・順序の入れ替わったセグメントの保持・SACK・
+//! ウィンドウスケールはない（README の「設計書との違い」）。
+
+use kura_libos.sys
+use kura_net.pkt
+use kura_net.pkt.L4
+use kura_net.ifc
+use kura_net.sock
+use kura_net.sock.s
+
+pub const FIN: u64 = 1
+pub const SYN: u64 = 2
+pub const RST: u64 = 4
+pub const PSH: u64 = 8
+pub const ACK: u64 = 16
+
+const M32: u64 = 0xFFFF_FFFF
+const RTO_INIT: u64 = 300_000_000
+const RTO_MAX: u64 = 3_000_000_000
+const MAX_RETRIES: u64 = 8
+const TIME_WAIT_NS: u64 = 1_000_000_000
+const MSS_MAX: u64 = 1460
+
+fn add(a: u64, b: u64) -> u64 { (a + b) & M32 }
+/// a - b（2^32 を法とする）
+fn diff(a: u64, b: u64) -> u64 { a.wrapping_sub(b) & M32 }
+fn lt(a: u64, b: u64) -> bool { a != b && diff(b, a) < 0x8000_0000 }
+fn le(a: u64, b: u64) -> bool { a == b || lt(a, b) }
+fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+static mut EPHEMERAL: u64 = 49152
+pub static mut SEGS_IN: u64 = 0
+pub static mut SEGS_OUT: u64 = 0
+pub static mut RETRANSMITS: u64 = 0
+
+fn isn() -> u64 {
+    let t = sys.rdtsc()
+    (t ^ (t >> 13)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
+}
+
+fn wnd(i: u64) -> u64 { min(sock.rx_space(i), 65535) }
+
+/// セグメントを 1 つ送る。データは送信リングの先頭から off バイト目から n バイト
+fn seg(i: u64, seq: u64, flags: u64, off: u64, n: u64) {
+    let k = *s(i)
+    let o = ifc.out()
+    let hl: u64 = if flags & SYN != 0 { 24 } else { 20 }
+    pkt.put16(o, L4, k.port)
+    pkt.put16(o, L4 + 2, k.rport)
+    pkt.put32(o, L4 + 4, seq)
+    pkt.put32(o, L4 + 8, if flags & ACK != 0 { k.rcv_nxt } else { 0 })
+    pkt.put16(o, L4 + 12, ((hl / 4) << 12) | flags)
+    let w = wnd(i)
+    pkt.put16(o, L4 + 14, w)
+    pkt.put16(o, L4 + 16, 0)
+    pkt.put16(o, L4 + 18, 0)
+    if hl == 24 {
+        pkt.put8(o, L4 + 20, 2)
+        pkt.put8(o, L4 + 21, 4)
+        pkt.put16(o, L4 + 22, MSS_MAX)
+    }
+    let mut j: u64 = 0
+    while j < n {
+        o[L4 + (hl + j) as usize] = sock.tx_peek(i, off + j)
+        j += 1
+    }
+    let len = hl + n
+    let c = pkt.fold(pkt.sum(pkt.pseudo(ifc.ip(), k.rip, 6, len), o, L4, len as usize))
+    pkt.put16(o, L4 + 16, c)
+    s(i).adv_wnd = w
+    // SAFETY: 単一スレッド
+    unsafe { SEGS_OUT += 1 }
+    ifc.send_ip(k.rip, 6, len as usize)
+}
+
+/// 接続のない相手への RST（受けたセグメントへの応答）
+fn rst_reply(rip: u64, rport: u64, lport: u64, seq: u64, ack: u64, flags: u64, dlen: u64) {
+    let o = ifc.out()
+    pkt.put16(o, L4, lport)
+    pkt.put16(o, L4 + 2, rport)
+    if flags & ACK != 0 {
+        pkt.put32(o, L4 + 4, ack)
+        pkt.put32(o, L4 + 8, 0)
+        pkt.put16(o, L4 + 12, (5 << 12) | RST)
+    } else {
+        let mut l = dlen
+        if flags & SYN != 0 { l += 1 }
+        if flags & FIN != 0 { l += 1 }
+        pkt.put32(o, L4 + 4, 0)
+        pkt.put32(o, L4 + 8, add(seq, l))
+        pkt.put16(o, L4 + 12, (5 << 12) | RST | ACK)
+    }
+    pkt.put16(o, L4 + 14, 0)
+    pkt.put16(o, L4 + 16, 0)
+    pkt.put16(o, L4 + 18, 0)
+    let c = pkt.fold(pkt.sum(pkt.pseudo(ifc.ip(), rip, 6, 20), o, L4, 20))
+    pkt.put16(o, L4 + 16, c)
+    ifc.send_ip(rip, 6, 20)
+}
+
+fn ack_now(i: u64) { seg(i, s(i).snd_nxt, ACK, 0, 0) }
+
+fn arm(i: u64, now: u64) {
+    let k = s(i)
+    if k.rto_at == 0 { k.rto_at = now + k.rto }
+}
+
+/// 接続を壊す（RST を受けた・再送をあきらめた）。アプリが閉じた後なら片付ける
+fn abort(i: u64) {
+    let k = s(i)
+    k.reset = true
+    k.peer_closed = true
+    k.st = sock.T_CLOSED
+    k.rto_at = 0
+    if k.owner == sock.ORPHAN { sock.free(i) }
+}
+
+/// 送れるだけ送る：ウィンドウの中の未送信のデータ、送り終えたら FIN
+pub fn output(i: u64, now: u64) {
+    let st = s(i).st
+    if st != sock.T_ESTABLISHED && st != sock.T_CLOSE_WAIT && st != sock.T_FIN_WAIT_1 && st != sock.T_CLOSING && st != sock.T_LAST_ACK { return }
+    loop {
+        let k = *s(i)
+        if k.fin_sent { break }
+        let sent = diff(k.snd_nxt, k.tx_seq)
+        if sent >= k.tx_len { break }
+        let flight = diff(k.snd_nxt, k.snd_una)
+        let room = if k.snd_wnd > flight { k.snd_wnd - flight } else { 0 }
+        let n = min(min(k.tx_len - sent, room), k.mss)
+        if n == 0 {
+            // ゼロウィンドウ：探査のためにタイマを動かす
+            arm(i, now)
+            break
+        }
+        seg(i, k.snd_nxt, ACK | PSH, sent, n)
+        s(i).snd_nxt = add(k.snd_nxt, n)
+        arm(i, now)
+    }
+    let k = *s(i)
+    if k.fin_pending && !k.fin_sent && diff(k.snd_nxt, k.tx_seq) == k.tx_len {
+        seg(i, k.snd_nxt, FIN | ACK, 0, 0)
+        let m = s(i)
+        m.snd_nxt = add(k.snd_nxt, 1)
+        m.fin_sent = true
+        if m.st == sock.T_ESTABLISHED { m.st = sock.T_FIN_WAIT_1 }
+        if m.st == sock.T_CLOSE_WAIT { m.st = sock.T_LAST_ACK }
+        arm(i, now)
+    }
+}
+
+/// 受信した TCP のセグメント（f の l4 から n バイト、送信元 src、宛先 dst）
+pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
+    if n < 20 { return }
+    if pkt.fold(pkt.sum(pkt.pseudo(src, dst, 6, n as u64), f, l4, n)) != 0 { return }
+    // SAFETY: 単一スレッド
+    unsafe { SEGS_IN += 1 }
+    let sport = pkt.get16(f, l4)
+    let dport = pkt.get16(f, l4 + 2)
+    let mut seq = pkt.get32(f, l4 + 4)
+    let ack = pkt.get32(f, l4 + 8)
+    let off = ((f[l4 + 12] >> 4) as usize) * 4
+    let flags = (f[l4 + 13] as u64) & 0x3F
+    let win = pkt.get16(f, l4 + 14)
+    if off < 20 || off > n { return }
+    let mut doff = l4 + off
+    let mut dlen = (n - off) as u64
+    // MSS オプション
+    let mut mss: u64 = 536
+    if flags & SYN != 0 {
+        let mut p = l4 + 20
+        while p < l4 + off {
+            let kind = f[p]
+            if kind == 0 { break }
+            if kind == 1 { p += 1; continue }
+            if p + 1 >= l4 + off { break }
+            let ol = f[p + 1] as usize
+            if ol < 2 { break }
+            if kind == 2 && ol == 4 && p + 4 <= l4 + off { mss = pkt.get16(f, p + 2) }
+            p += ol
+        }
+        if mss > MSS_MAX { mss = MSS_MAX }
+        if mss < 64 { mss = 64 }
+    }
+    // 接続を探す
+    let mut ci: u64 = sock.NSOCK as u64
+    let mut i: u64 = 0
+    while i < sock.NSOCK as u64 {
+        let k = s(i)
+        if k.kind == sock.TCP && k.st != sock.T_CLOSED && k.port == dport && k.rport == sport && k.rip == src { ci = i }
+        i += 1
+    }
+    if ci == sock.NSOCK as u64 {
+        // 待受ソケットへの SYN なら新しい接続を作る（パケットフィルタ：待受のないポートは RST で拒む）
+        let mut l: u64 = sock.NSOCK as u64
+        i = 0
+        while i < sock.NSOCK as u64 { if s(i).kind == sock.LISTEN && s(i).port == dport { l = i }; i += 1 }
+        if l != sock.NSOCK as u64 && flags & SYN != 0 && flags & (ACK | RST) == 0 {
+            let mut waiting = s(l).nback
+            i = 0
+            while i < sock.NSOCK as u64 { if s(i).kind == sock.TCP && s(i).st == sock.T_SYN_RCVD && s(i).peer == l { waiting += 1 }; i += 1 }
+            if waiting >= sock.BACKLOG as u64 { return }
+            match sock.alloc() {
+                Some(c) => {
+                    let iss = isn()
+                    let k = s(c)
+                    k.kind = sock.TCP
+                    k.owner = s(l).owner
+                    k.port = dport
+                    k.peer = l
+                    k.rip = src
+                    k.rport = sport
+                    k.st = sock.T_SYN_RCVD
+                    k.rcv_nxt = add(seq, 1)
+                    k.snd_una = iss
+                    k.snd_nxt = add(iss, 1)
+                    k.tx_seq = add(iss, 1)
+                    k.snd_wnd = win
+                    k.mss = mss
+                    k.rto = RTO_INIT
+                    seg(c, iss, SYN | ACK, 0, 0)
+                    s(c).rto_at = now + RTO_INIT
+                }
+                None => {}
+            }
+            return
+        }
+        if flags & RST == 0 { rst_reply(src, sport, dport, seq, ack, flags, dlen) }
+        return
+    }
+    let i = ci
+    let st = s(i).st
+    if st == sock.T_SYN_SENT {
+        if flags & ACK != 0 && ack != s(i).snd_nxt {
+            if flags & RST == 0 { rst_reply(src, sport, dport, seq, ack, flags, dlen) }
+            return
+        }
+        if flags & RST != 0 {
+            if flags & ACK != 0 { abort(i) }
+            return
+        }
+        if flags & SYN != 0 && flags & ACK != 0 {
+            let k = s(i)
+            k.rcv_nxt = add(seq, 1)
+            k.snd_una = ack
+            k.snd_wnd = win
+            k.mss = mss
+            k.st = sock.T_ESTABLISHED
+            k.rto_at = 0
+            k.retries = 0
+            k.rto = RTO_INIT
+            ack_now(i)
+            output(i, now)
+        }
+        return
+    }
+    if flags & RST != 0 {
+        // 受信ウィンドウの中の RST だけを受け入れる（偽の RST で切られないように）
+        let k = *s(i)
+        if seq == k.rcv_nxt || (lt(k.rcv_nxt, seq) && diff(seq, k.rcv_nxt) < wnd(i)) { abort(i) }
+        return
+    }
+    if flags & SYN != 0 {
+        // 重複した SYN（SYN-ACK が届かなかった）には SYN-ACK を送り直す。それ以外は確認応答だけ
+        if st == sock.T_SYN_RCVD && seq == diff(s(i).rcv_nxt, 1) { seg(i, s(i).snd_una, SYN | ACK, 0, 0) } else { ack_now(i) }
+        return
+    }
+    if flags & ACK == 0 { return }
+    if st == sock.T_SYN_RCVD {
+        if ack != s(i).snd_nxt {
+            rst_reply(src, sport, dport, seq, ack, flags, dlen)
+            return
+        }
+        let l = s(i).peer
+        let k = s(i)
+        k.st = sock.T_ESTABLISHED
+        k.snd_una = ack
+        k.snd_wnd = win
+        k.rto_at = 0
+        k.retries = 0
+        // 受け付け待ちに入れる（待受が閉じていたら接続を壊す）
+        if l < sock.NSOCK as u64 && s(l).kind == sock.LISTEN && (s(l).nback as usize) < sock.BACKLOG {
+            let nb = s(l).nback
+            s(l).backlog[nb as usize] = i
+            s(l).nback = nb + 1
+        } else {
+            seg(i, s(i).snd_nxt, RST | ACK, 0, 0)
+            sock.free(i)
+            return
+        }
+    }
+    // 確認応答
+    let k0 = *s(i)
+    if lt(k0.snd_una, ack) && le(ack, k0.snd_nxt) {
+        let data_end = add(k0.tx_seq, k0.tx_len)
+        let upto = if lt(data_end, ack) { data_end } else { ack }
+        if lt(k0.tx_seq, upto) { sock.tx_drop(i, diff(upto, k0.tx_seq)) }
+        let k = s(i)
+        k.snd_una = ack
+        k.retries = 0
+        k.rto = RTO_INIT
+        k.rto_at = if ack == k.snd_nxt { 0 } else { now + k.rto }
+        if k.fin_sent && ack == k.snd_nxt {
+            if k.st == sock.T_FIN_WAIT_1 { k.st = sock.T_FIN_WAIT_2 }
+            else if k.st == sock.T_CLOSING { k.st = sock.T_TIME_WAIT; k.tw_until = now + TIME_WAIT_NS }
+            else if k.st == sock.T_LAST_ACK {
+                k.st = sock.T_CLOSED
+                if k.owner == sock.ORPHAN { sock.free(i) }
+                return
+            }
+        }
+    } else if lt(k0.snd_nxt, ack) {
+        // まだ送っていない番号への確認応答
+        ack_now(i)
+        return
+    }
+    if le(s(i).snd_una, ack) { s(i).snd_wnd = win }
+    // データと FIN
+    let mut fin = flags & FIN != 0
+    if dlen > 0 || fin {
+        let k = *s(i)
+        let can_recv = k.st == sock.T_ESTABLISHED || k.st == sock.T_FIN_WAIT_1 || k.st == sock.T_FIN_WAIT_2
+        if !can_recv { ack_now(i); return }
+        if seq != k.rcv_nxt {
+            // 再送で一部が重なっていれば、前を切り捨てて受け取る。そうでなければ（順序の乱れ・重複）確認応答だけを返す
+            let skip = diff(k.rcv_nxt, seq)
+            if lt(seq, k.rcv_nxt) && skip < dlen {
+                doff += skip as usize
+                dlen -= skip
+                seq = k.rcv_nxt
+            } else {
+                ack_now(i)
+                return
+            }
+        }
+        let orphan = k.owner == sock.ORPHAN
+        let take = if orphan { dlen } else { min(dlen, sock.rx_space(i)) }
+        if !orphan {
+            let mut j: u64 = 0
+            while j < take { sock.rx_push(i, f[doff + j as usize]); j += 1 }
+        }
+        s(i).rcv_nxt = add(seq, take)
+        if take < dlen { fin = false }
+        if fin {
+            let m = s(i)
+            m.rcv_nxt = add(m.rcv_nxt, 1)
+            m.peer_closed = true
+            if m.st == sock.T_ESTABLISHED { m.st = sock.T_CLOSE_WAIT }
+            else if m.st == sock.T_FIN_WAIT_1 {
+                if m.fin_sent && m.snd_una == m.snd_nxt { m.st = sock.T_TIME_WAIT; m.tw_until = now + TIME_WAIT_NS } else { m.st = sock.T_CLOSING }
+            } else if m.st == sock.T_FIN_WAIT_2 { m.st = sock.T_TIME_WAIT; m.tw_until = now + TIME_WAIT_NS }
+        }
+        ack_now(i)
+    }
+    output(i, now)
+}
+
+/// 再送と TIME_WAIT のタイマ。戻り値は次に呼ぶべき時刻（なければ 0）
+pub fn timers(now: u64) -> u64 {
+    let mut next: u64 = 0
+    let mut i: u64 = 0
+    while i < sock.NSOCK as u64 {
+        if s(i).kind == sock.TCP {
+            if s(i).st == sock.T_TIME_WAIT && now >= s(i).tw_until {
+                if s(i).owner == sock.ORPHAN { sock.free(i) } else { s(i).st = sock.T_CLOSED }
+            } else if s(i).rto_at != 0 && now >= s(i).rto_at {
+                let k = s(i)
+                k.retries += 1
+                // SAFETY: 単一スレッド
+                unsafe { RETRANSMITS += 1 }
+                if k.retries > MAX_RETRIES {
+                    abort(i)
+                } else {
+                    k.rto = min(k.rto * 2, RTO_MAX)
+                    k.rto_at = now + k.rto
+                    let st = k.st
+                    if st == sock.T_SYN_SENT { seg(i, k.snd_una, SYN, 0, 0) }
+                    else if st == sock.T_SYN_RCVD { seg(i, k.snd_una, SYN | ACK, 0, 0) }
+                    else {
+                        // Go-Back-N：確認応答されていないところから送り直す
+                        let m = s(i)
+                        m.snd_nxt = m.snd_una
+                        m.fin_sent = false
+                        let flight_room = m.snd_wnd
+                        if flight_room == 0 && m.tx_len > 0 {
+                            // ゼロウィンドウの探査：1 バイトだけ送る
+                            seg(i, m.snd_nxt, ACK, 0, 1)
+                            s(i).snd_nxt = add(s(i).snd_nxt, 1)
+                        } else {
+                            output(i, now)
+                        }
+                    }
+                }
+            }
+            if s(i).kind == sock.TCP {
+                let k = *s(i)
+                if k.rto_at != 0 && (next == 0 || k.rto_at < next) { next = k.rto_at }
+                if k.st == sock.T_TIME_WAIT && (next == 0 || k.tw_until < next) { next = k.tw_until }
+            }
+        }
+        i += 1
+    }
+    next
+}
+
+// ---------------- アプリからの操作 ----------------
+
+/// 外への接続を始める（SYN を送る）。結果は poll で分かる（OUT で確立、ERR で失敗）
+pub fn connect(owner: u64, rip: u64, rport: u64, now: u64) -> Option[u64] {
+    match sock.alloc() {
+        Some(c) => {
+            // 使っていない一時ポート
+            let mut port: u64 = 0
+            let mut tries = 0
+            while port == 0 && tries < 16384 {
+                // SAFETY: 単一スレッド
+                let p = unsafe { EPHEMERAL }
+                unsafe { EPHEMERAL = if p >= 65535 { 49152 } else { p + 1 } }
+                let mut used = false
+                let mut j: u64 = 0
+                while j < sock.NSOCK as u64 { if s(j).kind != sock.FREE && s(j).port == p { used = true }; j += 1 }
+                if !used { port = p }
+                tries += 1
+            }
+            let iss = isn()
+            let k = s(c)
+            k.kind = sock.TCP
+            k.owner = owner
+            k.port = port
+            k.rip = rip
+            k.rport = rport
+            k.st = sock.T_SYN_SENT
+            k.snd_una = iss
+            k.snd_nxt = add(iss, 1)
+            k.tx_seq = add(iss, 1)
+            k.rto = RTO_INIT
+            seg(c, iss, SYN, 0, 0)
+            s(c).rto_at = now + RTO_INIT
+            Some(c)
+        }
+        None => None
+    }
+}
+
+/// 送信：IPC バッファの want バイトを送信リングに入れる。戻り値は（エラー、入れた数）
+pub fn send(i: u64, want: u64, now: u64) -> (u64, u64) {
+    let k = *s(i)
+    if k.reset { return (kura_abi.E_FAILED_LOOKUP, 0) }
+    if k.st == sock.T_SYN_SENT || k.st == sock.T_SYN_RCVD { return (kura_abi.E_TIMEOUT, 0) }
+    if k.fin_pending || (k.st != sock.T_ESTABLISHED && k.st != sock.T_CLOSE_WAIT) { return (kura_abi.E_ILLEGAL_OPERATION, 0) }
+    let mut n = min(want, sock.tx_space(i))
+    if n > sys.BYTES_MAX { n = sys.BYTES_MAX }
+    if n == 0 && want > 0 { return (kura_abi.E_TIMEOUT, 0) }
+    let mut j: u64 = 0
+    while j < n { sock.tx_push(i, sys.get_byte(j)); j += 1 }
+    output(i, now)
+    (kura_abi.OK, n)
+}
+
+/// 受信した分を読んだ後：ウィンドウが閉じかけていたなら、開いたことを知らせる
+pub fn after_read(i: u64) {
+    let k = *s(i)
+    if k.st == sock.T_ESTABLISHED || k.st == sock.T_FIN_WAIT_1 || k.st == sock.T_FIN_WAIT_2 {
+        if k.adv_wnd < k.mss * 2 && wnd(i) >= k.mss * 2 { ack_now(i) }
+    }
+}
+
+/// 送信側を閉じる（FIN を送る）。読むことはまだできる
+pub fn shutdown(i: u64, now: u64) {
+    let st = s(i).st
+    if st == sock.T_ESTABLISHED || st == sock.T_CLOSE_WAIT {
+        s(i).fin_pending = true
+        output(i, now)
+    }
+}
+
+/// アプリが閉じた：送り終えたら FIN を送り、後始末はネットワークサーバが続ける
+pub fn close(i: u64, now: u64) {
+    let st = s(i).st
+    if s(i).reset || st == sock.T_CLOSED || st == sock.T_SYN_SENT || st == sock.T_TIME_WAIT {
+        sock.free(i)
+        return
+    }
+    s(i).owner = sock.ORPHAN
+    // 読まれなかったデータは捨てる
+    s(i).len = 0
+    if st == sock.T_ESTABLISHED || st == sock.T_CLOSE_WAIT {
+        s(i).fin_pending = true
+        output(i, now)
+    }
+}
+
+/// 待受ソケットを閉じる：まだ受け付けていない接続は RST で切る
+pub fn reset_conn(i: u64) {
+    if s(i).kind == sock.TCP && s(i).st != sock.T_CLOSED { seg(i, s(i).snd_nxt, RST | ACK, 0, 0) }
+    sock.free(i)
+}
+
+/// poll のビット（abi の NET_POLL_*）
+pub fn poll(i: u64) -> u64 {
+    let k = *s(i)
+    let mut b: u64 = 0
+    if k.len > 0 || k.peer_closed { b |= kura_abi.NET_POLL_IN }
+    if !k.reset && !k.fin_pending && (k.st == sock.T_ESTABLISHED || k.st == sock.T_CLOSE_WAIT) && sock.tx_space(i) > 0 { b |= kura_abi.NET_POLL_OUT }
+    if k.reset { b |= kura_abi.NET_POLL_HUP | kura_abi.NET_POLL_ERR }
+    if k.peer_closed && (k.fin_sent || k.st == sock.T_CLOSED) { b |= kura_abi.NET_POLL_HUP }
+    b
+}
+
+use kura_abi

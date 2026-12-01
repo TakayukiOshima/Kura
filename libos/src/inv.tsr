@@ -53,6 +53,11 @@ pub fn sc_bind(sc: u64, tcb: u64) -> u64 { sys.call_caps(sc, kura_abi.L_SC_BIND,
 pub fn frame_map(frame: u64, vspace: u64, va: u64, perm: u64) -> u64 {
     sys.call_caps(frame, kura_abi.L_FRAME_MAP, 2, [va, perm, 0, 0], &[vspace]).err()
 }
+/// Frame の物理アドレス（DMA の宛先、IOMMU のない構成）
+pub fn frame_address(frame: u64) -> u64 {
+    let r = sys.call(frame, kura_abi.L_FRAME_GET_ADDRESS, 0, [0, 0, 0, 0])
+    if r.err() == kura_abi.OK { r.mr(0) } else { 0 }
+}
 pub fn frame_unmap(frame: u64) -> u64 { sys.call(frame, kura_abi.L_FRAME_UNMAP, 0, [0, 0, 0, 0]).err() }
 pub fn pt_map(pt: u64, vspace: u64, va: u64) -> u64 { sys.call_caps(pt, kura_abi.L_PT_MAP, 1, [va, 0, 0, 0], &[vspace]).err() }
 pub fn irq_get(irq_control: u64, vector: u64, cnode: u64, slot: u64) -> u64 {

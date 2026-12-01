@@ -37,16 +37,36 @@ restart = "always"
 initrd = true
 caps = []
 
+# ネットワークサーバ（TCP/IP スタック）：ドライバの Notification（送るものができたら知らせる）と、ドライバの DMA 用メモリの共有だけを持つ
 [[server]]
 name = "net"
 core = 1
 image = "net.elf"
 priority = 180
+budget_us = 3000
+period_us = 10000
+memory_mib = 4
+restart = "always"
+caps = [
+  { to = "vnet", kind = "notification", badge = 2 },
+  { to = "vnet", kind = "shared" },
+]
+
+# virtio-net ドライバ（FR-22）：PCI のデバイス 1af4:1041 の BAR・MSI-X のベクタ・DMA 用メモリ 144 KiB と、ネットワークサーバへの送信権だけ
+[[server]]
+name = "vnet"
+core = 1
+image = "vnet.elf"
+priority = 200
 budget_us = 2000
 period_us = 10000
 memory_mib = 2
 restart = "always"
-caps = []
+pci = "1af4:1041"
+dma_kib = 144
+caps = [
+  { to = "net", kind = "endpoint", rights = "W", badge = 0x1000000 },
+]
 
 [[server]]
 name = "keys"
@@ -77,6 +97,24 @@ caps = [
   { to = "keys",  kind = "endpoint", rights = "W", badge = 2 },
 ]
 
+# HTTP サーバ（Linux の静的な実行ファイル httpd-linux）：80 番の待受権と /srv/www の読取権だけ。
+# ホストから QEMU のポート転送（tools/kura.py）を通して TCP/IP スタック経由で要求を受ける
+[[server]]
+name = "httpd"
+image = "linux.elf"
+priority = 100
+budget_us = 8000
+period_us = 10000
+memory_mib = 64
+core = 2
+initrd = true
+linux_app = "httpd-linux"
+caps = [
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x1001 },
+  { to = "net",   kind = "endpoint", rights = "W", badge = 80 },
+  { to = "keys",  kind = "endpoint", rights = "W", badge = 2 },
+]
+
 # 結合テスト（Web アプリの位置づけ：nginx と同じく、443 番の待受権・/srv/www の読取権・監査への送信権だけを持つ）
 [[server]]
 name = "ktest"
@@ -95,4 +133,9 @@ caps = [
   { to = "root",  kind = "endpoint", rights = "W" },
   { to = "audit", kind = "endpoint", rights = "W", badge = 99 },
   { to = "linux", kind = "endpoint", rights = "W" },
+  { to = "httpd", kind = "endpoint", rights = "W" },
+  # 外への接続（TCP・UDP・ping）を許した 2 つ目の送信権（badge の NET_BADGE_CONNECT）
+  { to = "net",   kind = "endpoint", rights = "W", badge = 0x20000 },
+  # ネットドライバを異常終了させる（T-05 の試験用、badge 4）
+  { to = "vnet",  kind = "notification", badge = 4 },
 ]

@@ -51,7 +51,26 @@ pub struct ServerInfo {
     pub mem_node: u64
     /// Linux 互換レイヤ：動かす Linux の実行ファイル（initrd 内の名前、NUL 終端）
     pub linux_app: [48]u8
+    /// PCI デバイス（policy の pci）：見つかったか、MSI-X に使うベクタ、BAR をマップした仮想アドレスと大きさ、構成空間の先頭 256 バイトの写し
+    pub dev_found: u64
+    pub dev_vector: u64
+    pub dev_bar_va: [6]u64
+    pub dev_bar_size: [6]u64
+    pub dev_cfg: [256]u8
+    /// DMA 用のメモリ（policy の dma_kib）：DMA_VA から dma_pages ページ。各ページの物理アドレス
+    pub dma_pages: u64
+    pub dma_pa: [64]u64
+    /// 他のサーバの DMA 用メモリの共有（policy の kind = "shared"）：SHM_VA から shm_pages ページ
+    pub shm_pages: u64
 }
+/// PCI デバイスの BAR をマップする位置（BAR i は DEV_VA + i × 1 MiB）
+pub const DEV_VA: u64 = 0x0000_7FFC_0000_0000
+/// デバイスの割込み（IRQHandler）と、このサーバの Notification（policy の kind = "notification" で他のサーバが signal できる）
+pub const DMA_VA: u64 = 0x0000_7FFB_0000_0000
+pub const SHM_VA: u64 = 0x0000_7FFA_0000_0000
+pub const S_IRQ: u64 = 10
+pub const S_NTFN: u64 = 11
+
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 
 pub fn info() -> &'static ServerInfo {

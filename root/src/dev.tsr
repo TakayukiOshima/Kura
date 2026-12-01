@@ -1,0 +1,327 @@
+//! デバイスの割当て（基本設計書 7.3、FR-22・SR-03）。
+//! PCI の構成空間（ECAM）は root task だけが触る。ドライバに渡すのは、担当デバイスの BAR（キャッシュ無効でマップ）・
+//! MSI-X の割込みベクタ・構成空間の先頭 256 バイトの写しだけで、BAR の付け替えや他のデバイスの構成はできない。
+//! デバイス領域の Untyped は、必要な物理アドレスに届くまで半分ずつに割って Frame を切り出す。
+
+use kura_libos.io
+use kura_libos.sys
+use kura_libos.inv
+use kura_libos.server
+use kura_abi
+use kura_abi.BootInfo
+
+const ROOT_CN: u64 = kura_abi.SLOT_CNODE
+const ROOT_VS: u64 = kura_abi.SLOT_VSPACE
+/// デバイス関係のケイパビリティに使う root のスロット（サーバ用の範囲の後ろ）
+pub const SLOT_START: u64 = 7300
+pub const SLOT_END: u64 = 8192
+/// ECAM（バス 0 と 1）を root の空間にマップする位置
+const ECAM_VA: u64 = 0x0000_5100_0000_0000
+
+static mut NEXT: u64 = SLOT_START
+
+pub fn take() -> u64 {
+    // SAFETY: root task は単一スレッド
+    unsafe {
+        let s = NEXT
+        if s >= SLOT_END { panic("device slot range exhausted") }
+        NEXT = s + 1
+        s
+    }
+}
+
+fn bi() -> &'static BootInfo {
+    // SAFETY: カーネルが BOOTINFO_VA に読取専用でマップしている
+    unsafe { &*(server.INFO_VA as *const BootInfo) }
+}
+
+fn ok(e: u64, what: &str) {
+    if e != kura_abi.OK {
+        io.puts("root: device: ")
+        io.puts(what)
+        io.puts(" failed: ")
+        io.puts(kura_abi.error_name(e))
+        io.puts("\n")
+        sys.halt(3)
+    }
+}
+
+/// 通常メモリの Untyped からオブジェクトを作る（root の空間の表に使う）
+fn alloc_normal(typ: u64, bits: u64, slot: u64) -> u64 {
+    let b = bi()
+    let mut u = b.untyped_start
+    while u < b.untyped_end {
+        if b.untyped_desc[(u - b.untyped_start) as usize].is_device == 0 {
+            let e = inv.retype(u, typ, bits, ROOT_CN, slot, 1)
+            if e == kura_abi.OK { return e }
+        }
+        u += 1
+    }
+    kura_abi.E_NOT_ENOUGH_MEMORY
+}
+
+/// root の空間に Frame をマップする（途中の表がなければ作る）
+fn root_map(frame: u64, va: u64) {
+    let mut tries = 0
+    loop {
+        let e = inv.frame_map(frame, ROOT_VS, va, kura_abi.MAP_RW)
+        if e == kura_abi.OK { return }
+        if e != kura_abi.E_FAILED_LOOKUP || tries > 3 { ok(e, "root map") }
+        let pt = take()
+        ok(alloc_normal(kura_abi.OBJ_PAGE_TABLE, 0, pt), "page table")
+        ok(inv.pt_map(pt, ROOT_VS, va), "page table map")
+        tries += 1
+    }
+}
+
+// ---------------- デバイス領域の切り出し ----------------
+
+const MAXP: usize = 400
+static mut P_SLOT: [400]u64 = [0; 400]
+static mut P_BASE: [400]u64 = [0; 400]
+static mut P_BITS: [400]u64 = [0; 400]
+static mut P_N: usize = 0
+
+fn add_piece(slot: u64, base: u64, bits: u64) {
+    // SAFETY: root task は単一スレッド
+    unsafe {
+        if P_N >= MAXP { panic("too many device untyped pieces") }
+        P_SLOT[P_N] = slot
+        P_BASE[P_N] = base
+        P_BITS[P_N] = bits
+        P_N += 1
+    }
+}
+
+fn init_pieces() {
+    let b = bi()
+    let mut u = b.untyped_start
+    while u < b.untyped_end {
+        let d = b.untyped_desc[(u - b.untyped_start) as usize]
+        if d.is_device != 0 { add_piece(u, d.paddr, d.size_bits as u64) }
+        u += 1
+    }
+}
+
+/// 物理アドレス pa（2^fbits にそろっている）の Frame を切り出す。デバイス領域になければ 0
+fn carve(pa: u64, fbits: u64) -> u64 {
+    loop {
+        // SAFETY: root task は単一スレッド
+        let n = unsafe { P_N }
+        let mut i: usize = 0
+        let mut found = MAXP
+        while i < n {
+            // SAFETY: 同上
+            let (b, bits) = unsafe { (P_BASE[i], P_BITS[i]) }
+            if pa >= b && pa - b < (1u64 << bits) { found = i }
+            i += 1
+        }
+        if found == MAXP { return 0 }
+        // SAFETY: 同上
+        let (slot, base, bits) = unsafe { (P_SLOT[found], P_BASE[found], P_BITS[found]) }
+        if bits < fbits { return 0 }
+        if bits == fbits {
+            let s = take()
+            ok(inv.retype(slot, kura_abi.OBJ_FRAME, fbits, ROOT_CN, s, 1), "device frame")
+            // 使い切った断片を外す（末尾と入れ替える）
+            // SAFETY: 同上
+            unsafe {
+                P_N -= 1
+                P_SLOT[found] = P_SLOT[P_N]
+                P_BASE[found] = P_BASE[P_N]
+                P_BITS[found] = P_BITS[P_N]
+            }
+            return s
+        }
+        // 半分ずつに割る（2 つの子は連続したスロットに入る）
+        let s0 = take()
+        let _s1 = take()
+        ok(inv.retype(slot, kura_abi.OBJ_UNTYPED, bits - 1, ROOT_CN, s0, 2), "split device untyped")
+        // SAFETY: 同上
+        unsafe {
+            P_SLOT[found] = s0
+            P_BASE[found] = base
+            P_BITS[found] = bits - 1
+        }
+        add_piece(s0 + 1, base + (1u64 << (bits - 1)), bits - 1)
+    }
+}
+
+// ---------------- PCI の構成空間 ----------------
+
+static mut ECAM_ON: bool = false
+
+fn cfg(dev: u64, func: u64) -> u64 { ECAM_VA + (dev << 15) + (func << 12) }
+fn r32(a: u64) -> u64 {
+    // SAFETY: ECAM_VA 以下に構成空間をキャッシュ無効でマップしている
+    unsafe { std.intrinsics.volatile_load(a as *const u32) as u64 }
+}
+fn w32(a: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_store(a as *mut u32, v as u32) }
+}
+fn r16(a: u64) -> u64 { (r32(a & !3) >> ((a & 2) * 8)) & 0xFFFF }
+fn w16(a: u64, v: u64) {
+    let sh = (a & 2) * 8
+    let old = r32(a & !3)
+    w32(a & !3, (old & !(0xFFFFu64 << sh)) | ((v & 0xFFFF) << sh))
+}
+
+fn ecam_on() -> bool {
+    // SAFETY: root task は単一スレッド
+    if unsafe { ECAM_ON } { return true }
+    let e = bi().pci_ecam
+    if e == 0 { return false }
+    // バス 0・1 の 2 MiB を 1 枚の Frame で切り出す
+    let f = carve(e, 21)
+    if f == 0 { return false }
+    root_map(f, ECAM_VA)
+    // SAFETY: 同上
+    unsafe { ECAM_ON = true }
+    true
+}
+
+// ---------------- サーバへの割当て ----------------
+
+pub const MAX_DEV_PAGES: usize = 64
+/// サーバごとの割当て（root の起動時に一度だけ作り、サーバの再起動のたびに複製して渡す）
+@derive(Clone, Copy)
+pub struct Grant {
+    pub found: bool
+    pub dev: u64
+    pub func: u64
+    pub vector: u64
+    pub npages: usize
+    pub page_slot: [64]u64
+    pub page_va: [64]u64
+    pub bar_va: [6]u64
+    pub bar_size: [6]u64
+    pub cfg: [256]u8
+    pub ndma: u64
+    pub dma_slot: [64]u64
+    pub dma_pa: [64]u64
+}
+
+pub fn empty_grant() -> Grant {
+    Grant { found: false, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 64], page_va: [0; 64], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64] }
+}
+
+/// BAR を渡す仮想アドレス（BAR ごとに 1 MiB）
+pub const DEV_VA: u64 = server.DEV_VA
+
+/// vendor:device のデバイス（バス 0）を探し、BAR を切り出して g に記録する。vector はこのデバイスの MSI-X に使うベクタ
+pub fn grant(vendor: u64, device: u64, vector: u64, g: &mut Grant) -> bool {
+    // SAFETY: 同上
+    if unsafe { P_N } == 0 { init_pieces() }
+    if !ecam_on() { return false }
+    let mut dev: u64 = 0
+    while dev < 32 {
+        let mut func: u64 = 0
+        while func < 8 {
+            let c = cfg(dev, func)
+            let id = r32(c)
+            if id & 0xFFFF == vendor && id >> 16 == device {
+                return take_device(dev, func, vector, g)
+            }
+            // 単機能のデバイスは機能 0 だけを見る
+            if func == 0 && (id & 0xFFFF == 0xFFFF || (r32(c + 0xC) >> 16) & 0x80 == 0) { func = 8 } else { func += 1 }
+        }
+        dev += 1
+    }
+    false
+}
+
+fn take_device(dev: u64, func: u64, vector: u64, g: &mut Grant) -> bool {
+    let c = cfg(dev, func)
+    g.found = true
+    g.dev = dev
+    g.func = func
+    g.vector = vector
+    // 大きさを測る間はデコードを止める
+    let cmd = r16(c + 4)
+    w16(c + 4, cmd & !7)
+    let mut bar: u64 = 0
+    while bar < 6 {
+        let off = c + 0x10 + bar * 4
+        let lo = r32(off)
+        if lo & 1 != 0 { bar += 1; continue }
+        let is64 = (lo >> 1) & 3 == 2
+        w32(off, 0xFFFF_FFFF)
+        let szlo = r32(off) & !0xF
+        w32(off, lo)
+        let mut base = lo & !0xF
+        let mut size: u64 = 0
+        if is64 && bar < 5 {
+            let hi = r32(off + 4)
+            w32(off + 4, 0xFFFF_FFFF)
+            let szhi = r32(off + 4)
+            w32(off + 4, hi)
+            base |= hi << 32
+            let mask = (szhi << 32) | szlo
+            if mask != 0 { size = (!mask).wrapping_add(1) }
+        } else if szlo != 0 {
+            size = ((!szlo) & 0xFFFF_FFFF) + 1
+        }
+        if size != 0 && base != 0 {
+            let va = DEV_VA + bar * 0x10_0000
+            let mut pages = (size + 4095) / 4096
+            if pages > 256 { pages = 256 }
+            let mut k: u64 = 0
+            while k < pages && g.npages < MAX_DEV_PAGES {
+                let f = carve(base + k * 4096, 12)
+                if f == 0 { break }
+                g.page_slot[g.npages] = f
+                g.page_va[g.npages] = va + k * 4096
+                g.npages += 1
+                k += 1
+            }
+            g.bar_va[bar as usize] = va
+            g.bar_size[bar as usize] = k * 4096
+            io.puts("root: PCI 00:")
+            io.hex(dev)
+            io.puts(".")
+            io.dec(func)
+            io.puts(" BAR")
+            io.dec(bar)
+            io.puts(" ")
+            io.hex(base)
+            io.puts(" (")
+            io.dec(size)
+            io.puts(" bytes)\n")
+        }
+        bar += if is64 { 2 } else { 1 }
+    }
+    // メモリ空間のデコードとバスマスタを有効にし、INTx を止める（割込みは MSI-X だけ）
+    w16(c + 4, (cmd | 0x6 | 0x400) & !1)
+    // MSI-X を有効にする（表の中身はドライバが書く。機能全体のマスクは外す）
+    let mut p = r32(c + 0x34) & 0xFC
+    let mut guard = 0
+    while p != 0 && guard < 48 {
+        let h = r32(c + p)
+        if h & 0xFF == 0x11 {
+            let ctl = (h >> 16) & 0xFFFF
+            w16(c + p + 2, (ctl | 0x8000) & !0x4000)
+        }
+        p = (h >> 8) & 0xFC
+        guard += 1
+    }
+    // 構成空間の写し（ドライバが virtio の構成情報の位置を知るのに使う）
+    let mut i: u64 = 0
+    while i < 256 {
+        let w = r32(c + i)
+        g.cfg[i as usize] = (w & 0xFF) as u8
+        g.cfg[(i + 1) as usize] = ((w >> 8) & 0xFF) as u8
+        g.cfg[(i + 2) as usize] = ((w >> 16) & 0xFF) as u8
+        g.cfg[(i + 3) as usize] = ((w >> 24) & 0xFF) as u8
+        i += 4
+    }
+    true
+}
+
+/// バスマスタの有効・無効（ドライバを止めている間は DMA を止める：解放したメモリにデバイスが書かないように）
+pub fn bus_master(g: &Grant, on: bool) {
+    if !g.found || !ecam_on() { return }
+    let c = cfg(g.dev, g.func)
+    let cmd = r16(c + 4)
+    w16(c + 4, if on { cmd | 0x4 } else { cmd & !0x4 })
+}

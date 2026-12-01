@@ -3,6 +3,7 @@
 
 use kura_root.policy
 use kura_root.policy.{Server, eq}
+use kura_root.dev
 use kura_libos.io
 use kura_libos.sys
 use kura_libos.inv
@@ -23,8 +24,10 @@ const SLOT_SCRATCH: u64 = 902
 /// サーバ i の Untyped（予算）とサービス Endpoint
 fn slot_untyped(i: u64) -> u64 { 920 + i }
 fn slot_service(i: u64) -> u64 { 940 + i }
-/// サーバ i のオブジェクトを置くスロットの範囲（256 個ずつ）
-fn slot_base(i: u64) -> u64 { 1024 + 256 * i }
+/// サーバ i の Notification（自分では待ち、policy で許した他のサーバは signal できる）
+fn slot_ntfn(i: u64) -> u64 { 960 + i }
+/// サーバ i のオブジェクトを置くスロットの範囲（512 個ずつ）
+fn slot_base(i: u64) -> u64 { 1024 + 512 * i }
 const SCRATCH_VA: u64 = 0x0000_5000_0000_0000
 const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
 const STACK_PAGES: u64 = 16
@@ -119,7 +122,7 @@ impl Builder {
     fn take(&mut self) -> u64 {
         let s = self.next
         self.next += 1
-        if self.next > slot_base(self.id) + 256 { panic("server slot range exhausted") }
+        if self.next > slot_base(self.id) + 512 { panic("server slot range exhausted") }
         s
     }
     fn make(&mut self, typ: u64, bits: u64) -> u64 {
@@ -172,6 +175,9 @@ impl Builder {
         inv.delete(ROOT_CN, SLOT_SCRATCH)
     }
 }
+
+/// サーバごとのデバイスの割当て
+static mut GRANTS: [12]dev.Grant = [dev.empty_grant(); 12]
 
 /// サーバの起動情報（ServerInfo）を作るための一時的なページ
 @align(4096)
@@ -282,6 +288,27 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.node = bi().core_node[core_of(&p) as usize] as u64
     // SAFETY: root task は単一スレッド
     info.mem_node = unsafe { MEM_NODE[i as usize] }
+    // SAFETY: root task は単一スレッド
+    let g = unsafe { &GRANTS[i as usize] }
+    info.dev_found = if g.found { 1 } else { 0 }
+    info.dev_vector = g.vector
+    info.dev_bar_va = g.bar_va
+    info.dev_bar_size = g.bar_size
+    info.dev_cfg = g.cfg
+    info.dma_pages = g.ndma
+    info.dma_pa = g.dma_pa
+    info.shm_pages = 0
+    let mut q = 0
+    while q < p.ncaps {
+        if eq(p.caps[q].kind, "shared") {
+            match find_server(ps, n, p.caps[q].to) {
+                // SAFETY: 同上
+                Some(t) => info.shm_pages = unsafe { GRANTS[t as usize].ndma }
+                None => {}
+            }
+        }
+        q += 1
+    }
     let mut la = 0
     while la < 48 { info.linux_app[la] = if la < p.linux_app.len() && la < 47 { p.linux_app[la] } else { 0 }; la += 1 }
     // SAFETY: 同上
@@ -308,6 +335,27 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     check(inv.copy(cn, server.S_CNODE, ROOT_CN, cn_g, kura_abi.R_ALL), "copy own cnode")
     check(inv.copy(cn, server.S_SERVICE, ROOT_CN, slot_service(i), kura_abi.R_READ), "copy service endpoint")
     check(inv.move_cap(cn, server.S_REPLY, ROOT_CN, reply), "move reply")
+    check(inv.copy(cn, server.S_NTFN, ROOT_CN, slot_ntfn(i), kura_abi.R_ALL), "copy notification")
+    if g.found {
+        // BAR をキャッシュ無効でマップし、割込みのベクタの IRQHandler を渡す。止めていた DMA を再開する
+        let mut k = 0
+        while k < g.npages {
+            let d = b.take()
+            check(inv.copy(ROOT_CN, d, ROOT_CN, g.page_slot[k], kura_abi.R_READ | kura_abi.R_WRITE), "copy device frame")
+            b.map(d, g.page_va[k], kura_abi.MAP_RW)
+            k += 1
+        }
+        check(inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, g.vector, cn, server.S_IRQ), "irq get")
+        dev.bus_master(g, true)
+    }
+    // DMA 用のメモリ（root が持ち続け、再起動のたびに同じページを渡す）
+    let mut k3: u64 = 0
+    while k3 < g.ndma {
+        let d = b.take()
+        check(inv.copy(ROOT_CN, d, ROOT_CN, g.dma_slot[k3 as usize], kura_abi.R_READ | kura_abi.R_WRITE), "copy dma frame")
+        b.map(d, server.DMA_VA + k3 * 4096, kura_abi.MAP_RW)
+        k3 += 1
+    }
     match find_server(ps, n, "audit".as_bytes()) {
         Some(a) => if a != i { check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, i + 1), "mint audit cap") }
         None => {}
@@ -340,6 +388,27 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
                     None => panic("policy cap refers to an unknown server")
                 }
             }
+        } else if eq(cs.kind, "shared") {
+            // 相手のサーバの DMA 用メモリを SHM_VA に読み書き可でマップする（パケットの受け渡し、ゼロコピー）
+            match find_server(ps, n, cs.to) {
+                Some(t) => {
+                    // SAFETY: root task は単一スレッド
+                    let tg = unsafe { &GRANTS[t as usize] }
+                    let mut k4: u64 = 0
+                    while k4 < tg.ndma {
+                        let d = b.take()
+                        check(inv.copy(ROOT_CN, d, ROOT_CN, tg.dma_slot[k4 as usize], kura_abi.R_READ | kura_abi.R_WRITE), "copy shared frame")
+                        b.map(d, server.SHM_VA + k4 * 4096, kura_abi.MAP_RW)
+                        k4 += 1
+                    }
+                }
+                None => panic("policy cap refers to an unknown server")
+            }
+        } else if eq(cs.kind, "notification") {
+            match find_server(ps, n, cs.to) {
+                Some(t) => check(inv.mint(cn, dst, ROOT_CN, slot_ntfn(t), kura_abi.R_WRITE, if cs.badge == 0 { 1 } else { cs.badge }), "mint notification cap")
+                None => panic("policy cap refers to an unknown server")
+            }
         } else {
             panic("unknown cap kind in policy")
         }
@@ -367,9 +436,12 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
 
 /// サーバ i を止めて、そのオブジェクトをすべて消す（Untyped の revoke でメモリも戻る）
 fn destroy(i: u64) {
+    // デバイスの DMA を止めてからメモリを戻す（IOMMU がないため、SR-03 の代わり）
+    // SAFETY: root task は単一スレッド
+    dev.bus_master(unsafe { &GRANTS[i as usize] }, false)
     check(inv.revoke(ROOT_CN, slot_untyped(i)), "revoke server untyped")
     let mut s = slot_base(i)
-    while s < slot_base(i) + 256 {
+    while s < slot_base(i) + 512 {
         inv.delete(ROOT_CN, s)
         s += 1
     }
@@ -411,6 +483,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
         }
     }
     if b.empty_start > 900 { panic("too many boot capabilities") }
+    // サーバのスロット範囲（slot_base）がデバイス用の範囲（dev.SLOT_START〜）と重ならないこと
     // ポリシー（initrd 内、ブートローダが署名を検証済み）
     let img = initrd()
     let (poff, plen) = match boot.initrd_find(img, "policy.toml") { Some(x) => x, None => panic("policy.toml not found in initrd") }
@@ -424,12 +497,47 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             sys.halt(4)
         }
     }
+    if slot_base(n as u64) > dev.SLOT_START { panic("too many servers for the root CNode") }
     check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, SLOT_ROOT_EP), "root endpoint")
     check(alloc_general(kura_abi.OBJ_REPLY, 0, SLOT_ROOT_REPLY), "root reply")
     let mut restarts: [12]u64 = [0; 12]
     let mut i: u64 = 0
     while i < n as u64 {
         check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, slot_service(i)), "service endpoint")
+        check(alloc_general(kura_abi.OBJ_NOTIFICATION, 0, slot_ntfn(i)), "server notification")
+        let sp = ps[i as usize]
+        if sp.dma_kib > 0 {
+            // SAFETY: root task は単一スレッド
+            let g = unsafe { &mut GRANTS[i as usize] }
+            let pages = (sp.dma_kib + 3) / 4
+            while g.ndma < pages {
+                let s = dev.take()
+                let (e, _) = alloc_on_node(kura_abi.OBJ_FRAME, 12, s, b.core_node[core_of(&sp) as usize] as u64)
+                check(e, "dma frame")
+                g.dma_slot[g.ndma as usize] = s
+                g.dma_pa[g.ndma as usize] = inv.frame_address(s)
+                g.ndma += 1
+            }
+        }
+        if sp.pci_vendor != 0 {
+            // SAFETY: root task は単一スレッド
+            let g = unsafe { &mut GRANTS[i as usize] }
+            if dev.grant(sp.pci_vendor, sp.pci_device, 0x40 + i, g) {
+                io.puts("root: PCI device ")
+                io.hex(sp.pci_vendor)
+                io.puts(":")
+                io.hex(sp.pci_device)
+                io.puts(" -> ")
+                io.put_bytes(sp.name)
+                io.puts(" (MSI-X vector ")
+                io.hex(0x40 + i)
+                io.puts(")\n")
+            } else {
+                io.puts("root: PCI device for ")
+                io.put_bytes(sp.name)
+                io.puts(" not found\n")
+            }
+        }
         // サーバのメモリは、サーバを動かすコアの NUMA ノードから取る（FR-10）
         let want = b.core_node[core_of(&ps[i as usize]) as usize] as u64
         let (e, got) = alloc_on_node(kura_abi.OBJ_UNTYPED, bits_for_mib(ps[i as usize].memory_mib), slot_untyped(i), want)

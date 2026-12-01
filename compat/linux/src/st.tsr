@@ -22,11 +22,14 @@ pub struct Fd {
     pub pos: u64
     pub size: u64
     pub port: u64
+    /// ソケットの相手のアドレス（IPv4、上位バイトが先頭）とポート
+    pub peer_ip: u64
+    pub peer_port: u64
 }
 
-pub fn none_fd() -> Fd { Fd { kind: F_NONE, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0 } }
+pub fn none_fd() -> Fd { Fd { kind: F_NONE, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0 } }
 
-pub static mut FDS: [64]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0 }; 64]
+pub static mut FDS: [64]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0 }; 64]
 
 pub fn fd(i: u64) -> &'static mut Fd {
     // SAFETY: 互換レイヤは単一スレッド。i < 64 を呼出し元が確認する
@@ -70,6 +73,8 @@ pub const P_SLEEP: u8 = 2
 pub const P_EPOLL: u8 = 3
 pub const P_ACCEPT: u8 = 4
 pub const P_READ: u8 = 5
+/// TCP の接続の確立を待つ
+pub const P_CONNECT: u8 = 6
 pub const NPEND: usize = 16
 
 @derive(Clone, Copy)

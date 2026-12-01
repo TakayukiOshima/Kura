@@ -1,0 +1,159 @@
+//! ソケットの表と、ソケットごとの受信・送信のリングバッファ
+
+pub const NSOCK: usize = 32
+pub const RXCAP: u64 = 8192
+pub const TXCAP: u64 = 8192
+pub const BACKLOG: usize = 8
+/// 持ち主（badge）が閉じた後も、接続の後始末のために残っているソケット
+pub const ORPHAN: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub const FREE: u64 = 0
+pub const LISTEN: u64 = 1
+/// ループバックの接続（同じ計算機の中、相手は peer）
+pub const STREAM: u64 = 2
+pub const TCP: u64 = 3
+pub const UDP: u64 = 4
+
+// TCP の状態（RFC 793）
+pub const T_CLOSED: u64 = 0
+pub const T_SYN_SENT: u64 = 1
+pub const T_SYN_RCVD: u64 = 2
+pub const T_ESTABLISHED: u64 = 3
+pub const T_FIN_WAIT_1: u64 = 4
+pub const T_FIN_WAIT_2: u64 = 5
+pub const T_CLOSE_WAIT: u64 = 6
+pub const T_CLOSING: u64 = 7
+pub const T_LAST_ACK: u64 = 8
+pub const T_TIME_WAIT: u64 = 9
+
+@derive(Clone, Copy)
+pub struct Sock {
+    pub kind: u64
+    pub owner: u64
+    /// 自分のポート
+    pub port: u64
+    /// ループバック：相手のソケット。TCP（SYN_RCVD）：待受ソケット
+    pub peer: u64
+    /// 相手が閉じた（受信は残りを読み終えたら EOF）
+    pub peer_closed: bool
+    /// 接続が壊れた（RST を受けた・再送をあきらめた・接続を拒まれた）
+    pub reset: bool
+    /// 受信リング
+    pub head: u64
+    pub len: u64
+    /// 待受：受け付け待ちの接続
+    pub backlog: [8]u64
+    pub nback: u64
+    // ---- TCP ----
+    pub st: u64
+    pub rip: u64
+    pub rport: u64
+    pub snd_una: u64
+    pub snd_nxt: u64
+    pub snd_wnd: u64
+    pub rcv_nxt: u64
+    /// 送信リング：先頭のバイトの番号（シーケンス番号）と、まだ確認応答されていないバイト数
+    pub tx_seq: u64
+    pub tx_len: u64
+    pub tx_head: u64
+    /// アプリが閉じた（送信を終えたら FIN を送る）・FIN を送った
+    pub fin_pending: bool
+    pub fin_sent: bool
+    /// 再送の時刻（0 なら止まっている）、間隔、回数
+    pub rto_at: u64
+    pub rto: u64
+    pub retries: u64
+    pub mss: u64
+    /// TIME_WAIT を終える時刻
+    pub tw_until: u64
+    /// 前に知らせた受信ウィンドウ（0 から開いたら知らせ直す）
+    pub adv_wnd: u64
+}
+
+pub fn empty() -> Sock {
+    Sock {
+        kind: FREE, owner: 0, port: 0, peer: 0, peer_closed: false, reset: false, head: 0, len: 0, backlog: [0; 8], nback: 0,
+        st: T_CLOSED, rip: 0, rport: 0, snd_una: 0, snd_nxt: 0, snd_wnd: 0, rcv_nxt: 0, tx_seq: 0, tx_len: 0, tx_head: 0,
+        fin_pending: false, fin_sent: false, rto_at: 0, rto: 0, retries: 0, mss: 536, tw_until: 0, adv_wnd: 0,
+    }
+}
+
+static mut SOCKS: [32]Sock = [Sock {
+    kind: 0, owner: 0, port: 0, peer: 0, peer_closed: false, reset: false, head: 0, len: 0, backlog: [0; 8], nback: 0,
+    st: 0, rip: 0, rport: 0, snd_una: 0, snd_nxt: 0, snd_wnd: 0, rcv_nxt: 0, tx_seq: 0, tx_len: 0, tx_head: 0,
+    fin_pending: false, fin_sent: false, rto_at: 0, rto: 0, retries: 0, mss: 536, tw_until: 0, adv_wnd: 0,
+}; 32]
+static mut RXB: [262144]u8 = [0; 262144]
+static mut TXB: [262144]u8 = [0; 262144]
+
+pub fn s(i: u64) -> &'static mut Sock {
+    // SAFETY: ネットワークサーバは単一スレッド。i < NSOCK は呼出し側が確かめる
+    unsafe { &mut SOCKS[(i as usize) % NSOCK] }
+}
+
+pub fn alloc() -> Option[u64] {
+    let mut i: u64 = 0
+    while i < NSOCK as u64 {
+        if s(i).kind == FREE {
+            *s(i) = empty()
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+pub fn free(i: u64) { *s(i) = empty() }
+
+pub fn owned(i: u64, badge: u64) -> bool { i < NSOCK as u64 && s(i).kind != FREE && s(i).owner == badge }
+
+// ---------------- 受信リング ----------------
+
+pub fn rx_space(i: u64) -> u64 { RXCAP - s(i).len }
+
+/// 受信リングの末尾に 1 バイト足す（空きは呼出し側が確かめる）
+pub fn rx_push(i: u64, b: u8) {
+    let k = s(i)
+    let at = (k.head + k.len) % RXCAP
+    // SAFETY: 単一スレッド。添字は i × RXCAP + at < 32 × 8192
+    unsafe { RXB[((i % 32) * RXCAP + at) as usize] = b }
+    k.len += 1
+}
+
+/// 受信リングの先頭から off バイト目
+pub fn rx_peek(i: u64, off: u64) -> u8 {
+    let k = s(i)
+    // SAFETY: 同上
+    unsafe { RXB[((i % 32) * RXCAP + (k.head + off) % RXCAP) as usize] }
+}
+
+pub fn rx_drop(i: u64, n: u64) {
+    let k = s(i)
+    k.head = (k.head + n) % RXCAP
+    k.len -= n
+}
+
+// ---------------- 送信リング（TCP：確認応答されるまで残す） ----------------
+
+pub fn tx_space(i: u64) -> u64 { TXCAP - s(i).tx_len }
+
+pub fn tx_push(i: u64, b: u8) {
+    let k = s(i)
+    let at = (k.tx_head + k.tx_len) % TXCAP
+    // SAFETY: 同上
+    unsafe { TXB[((i % 32) * TXCAP + at) as usize] = b }
+    k.tx_len += 1
+}
+
+pub fn tx_peek(i: u64, off: u64) -> u8 {
+    let k = s(i)
+    // SAFETY: 同上
+    unsafe { TXB[((i % 32) * TXCAP + (k.tx_head + off) % TXCAP) as usize] }
+}
+
+pub fn tx_drop(i: u64, n: u64) {
+    let k = s(i)
+    k.tx_head = (k.tx_head + n) % TXCAP
+    k.tx_len -= n
+    k.tx_seq = (k.tx_seq + n) & 0xFFFF_FFFF
+}
