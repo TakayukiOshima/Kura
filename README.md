@@ -42,7 +42,7 @@ python3 tools/kura.py test-unsigned
 Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `keys/` に作られ、
 公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
 
-QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。サーバを動かすコアは `policy.toml` の `core` で指定する。
+QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`python3 tools/kura.py test-numa` は 4 コア・2 NUMA ノード（各 512 MiB）で起動して T-13 を確かめる。サーバを動かすコアは `policy.toml` の `core` で指定する。
 
 単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
 形式検証：`python3 verify/z3/check.py`、TLA+ は `verify/README.md` を参照。
@@ -83,7 +83,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
 | T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤが未実装） |
-| T-13 | 64 コア・2 NUMA ノード | 一部（下の S-1〜S-6 で 8 コアまでを確認。NUMA は未対応） |
+| T-13 | 64 コア・2 NUMA ノード | 一部合格（4 コア・2 ノードで `test-numa`：全コアでスレッドが動き、各コアのカーネルデータとサーバのメモリがそのコアのノードにある。コア数は 8 まで確認） |
 
 SMP の試験（FR-10）：
 
@@ -113,7 +113,7 @@ SMP の試験（FR-10）：
 | FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成できるが、サーバ間の大きなデータは現状 IPC バッファで運ぶ |
 | FR-08 | △ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。実デバイスのドライバはない |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
-| FR-10 | △ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA を考慮した配置は未実装 |
+| FR-10 | ○ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA：SRAT を読み、各コアのカーネルデータ（スケジューラの状態・コアごとの領域・スタック）をそのコアのノードに置き、Untyped をノードの境界で分けてノード番号付きで渡す。root task はサーバのメモリをそのサーバのコアのノードから取る |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | × | virtio・NVMe ドライバ |
@@ -159,7 +159,7 @@ SMP の試験（FR-10）：
 
 ## 今後の作業
 
-NUMA を考慮したメモリ配置、性能測定に応じたロックの細分化（PR-10）、KPTI と PCID、IOMMU、virtio-net / virtio-blk のドライバと TCP/IP スタック、
+性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、KPTI と PCID、IOMMU、virtio-net / virtio-blk のドライバと TCP/IP スタック、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
 
 ## 履歴

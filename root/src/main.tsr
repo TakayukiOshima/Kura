@@ -81,6 +81,32 @@ fn alloc_general(typ: u64, bits: u64, slot: u64) -> u64 {
     kura_abi.E_NOT_ENOUGH_MEMORY
 }
 
+/// ノード node の Untyped から作る（そのノードに空きがなければ他のノードから）。戻り値は（エラー、使ったノード）
+fn alloc_on_node(typ: u64, bits: u64, slot: u64, node: u64) -> (u64, u64) {
+    let b = bi()
+    let mut pass = 0
+    while pass < 2 {
+        let mut u = b.untyped_start
+        while u < b.untyped_end {
+            let d = b.untyped_desc[(u - b.untyped_start) as usize]
+            if d.is_device == 0 && (pass == 1 || d.numa_node as u64 == node) {
+                let e = inv.retype(u, typ, bits, ROOT_CN, slot, 1)
+                if e == kura_abi.OK { return (kura_abi.OK, d.numa_node as u64) }
+                if e != kura_abi.E_NOT_ENOUGH_MEMORY && e != kura_abi.E_RANGE { return (e, 0) }
+            }
+            u += 1
+        }
+        pass += 1
+    }
+    (kura_abi.E_NOT_ENOUGH_MEMORY, 0)
+}
+
+/// サーバを動かすコア（policy の core。起動していないコアなら 0）
+fn core_of(p: &Server) -> u64 { if p.core < bi().core_count as u64 { p.core } else { 0 } }
+
+/// サーバのメモリを置いたノード
+static mut MEM_NODE: [12]u64 = [0; 12]
+
 /// サーバの構築中の状態
 struct Builder {
     id: u64
@@ -249,7 +275,11 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.initrd_len = if p.initrd { bi().initrd_len } else { 0 }
     info.has_audit_ring = if p.audit_ring { 1 } else { 0 }
     info.cores = bi().core_count as u64
-    info.core = p.core
+    info.core = core_of(&p)
+    info.numa_nodes = bi().numa_nodes
+    info.node = bi().core_node[core_of(&p) as usize] as u64
+    // SAFETY: root task は単一スレッド
+    info.mem_node = unsafe { MEM_NODE[i as usize] }
     // SAFETY: 同上
     b.fill(infof, unsafe { &INFO_PAGE }, 0)
     b.map(infof, server.INFO_VA, kura_abi.MAP_R)
@@ -354,7 +384,27 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     io.dec(b.untyped_end - b.untyped_start)
     io.puts(" untyped regions, ")
     io.dec(b.core_count as u64)
-    io.puts(" core)\n")
+    io.puts(" core, ")
+    io.dec(b.numa_nodes)
+    io.puts(" NUMA node)\n")
+    if b.numa_nodes > 1 {
+        let mut nd: u64 = 0
+        while nd < b.numa_nodes {
+            let mut total: u64 = 0
+            let mut u: u64 = 0
+            while u < b.untyped_end - b.untyped_start {
+                let d = b.untyped_desc[u as usize]
+                if d.is_device == 0 && d.numa_node as u64 == nd { total += 1u64 << d.size_bits }
+                u += 1
+            }
+            io.puts("root: NUMA: node ")
+            io.dec(nd)
+            io.puts(": ")
+            io.dec(total >> 20)
+            io.puts(" MiB of untyped memory\n")
+            nd += 1
+        }
+    }
     if b.empty_start > 900 { panic("too many boot capabilities") }
     // ポリシー（initrd 内、ブートローダが署名を検証済み）
     let img = initrd()
@@ -375,7 +425,23 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     let mut i: u64 = 0
     while i < n as u64 {
         check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, slot_service(i)), "service endpoint")
-        check(alloc_general(kura_abi.OBJ_UNTYPED, bits_for_mib(ps[i as usize].memory_mib), slot_untyped(i)), "server untyped (memory_mib)")
+        // サーバのメモリは、サーバを動かすコアの NUMA ノードから取る（FR-10）
+        let want = b.core_node[core_of(&ps[i as usize]) as usize] as u64
+        let (e, got) = alloc_on_node(kura_abi.OBJ_UNTYPED, bits_for_mib(ps[i as usize].memory_mib), slot_untyped(i), want)
+        check(e, "server untyped (memory_mib)")
+        // SAFETY: root task は単一スレッド
+        unsafe { MEM_NODE[i as usize] = got }
+        if b.numa_nodes > 1 {
+            io.puts("root: NUMA: ")
+            io.put_bytes(ps[i as usize].name)
+            io.puts(" runs on core ")
+            io.dec(core_of(&ps[i as usize]))
+            io.puts(" (node ")
+            io.dec(want)
+            io.puts("), memory on node ")
+            io.dec(got)
+            io.puts(if got == want { "\n" } else { " (fallback: the node has no free memory)\n" })
+        }
         i += 1
     }
     // 依存順（ポリシーに書いた順）に起動する

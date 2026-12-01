@@ -18,7 +18,8 @@ fn on_panic(msg: &str, loc: &str) -> ! {
 const CN: u64 = server.S_CNODE
 const UT: u64 = server.S_UNTYPED
 const VS: u64 = server.S_VSPACE
-const SCTL: u64 = server.S_SCHED_CONTROL
+/// 自分のコアの SchedControl（T-08・T-10 のスレッドは自分と同じコアに置く）
+fn sctl() -> u64 { server.S_SCHED_CONTROLS + server.info().core }
 /// ポリシーの caps の並び（policy.toml の ktest を参照）
 const CAP_FS: u64 = server.S_POLICY_CAPS
 const CAP_NET: u64 = server.S_POLICY_CAPS + 1
@@ -114,6 +115,7 @@ fn thread(entry: u64, stack_top: u64, arg0: u64, arg1: u64, prio: u64, idx: u64)
     let e = inv.tcb_configure(t, 0, sys.ipc_buffer_va(idx), CN, VS, ib)
     if e != kura_abi.OK { result("thread", false, kura_abi.error_name(e)) }
     inv.tcb_set_priority(t, server.S_TCB, prio, prio)
+    inv.tcb_set_affinity(t, server.info().core)
     inv.tcb_write_registers5(t, false, entry, stack_top - 8, arg0, arg1)
     t
 }
@@ -311,7 +313,7 @@ extern "C" fn _start(info: u64) -> ! {
     map(cf, SPIN_COUNTER_VA, kura_abi.MAP_RW)
     let sp = thread(fnaddr1(spinner), T2_STACK, SPIN_COUNTER_VA, 0, 200, 1)
     let sc = new_obj(kura_abi.OBJ_SCHED_CONTEXT, 0)
-    inv.sc_configure(sc, SCTL, 1_000_000, 10_000_000)
+    inv.sc_configure(sc, sctl(), 1_000_000, 10_000_000)
     inv.sc_bind(sc, sp)
     inv.tcb_resume(sp)
     let with = busy_ns(100_000_000)
@@ -344,7 +346,7 @@ extern "C" fn _start(info: u64) -> ! {
     let rp3 = new_obj(kura_abi.OBJ_REPLY, 0)
     let et = thread(fnaddr2(echo), T2_STACK + 0x100000, ep3, rp3, 100, 2)
     let sc2 = new_obj(kura_abi.OBJ_SCHED_CONTEXT, 0)
-    inv.sc_configure(sc2, SCTL, 10_000_000, 10_000_000)
+    inv.sc_configure(sc2, sctl(), 10_000_000, 10_000_000)
     inv.sc_bind(sc2, et)
     inv.tcb_resume(et)
     // 受信待ちに入ったら SchedContext を外し、パッシブサーバにする
@@ -387,6 +389,21 @@ extern "C" fn _start(info: u64) -> ! {
 
     smp_tests()
 
+    // T-13（NUMA）：2 ノード以上のとき、自分のメモリ（root task が配った Untyped）が自分のコアのノードにある
+    let inf = server.info()
+    if inf.numa_nodes > 1 {
+        io.puts("KTEST: T-13 ")
+        io.dec(inf.numa_nodes)
+        io.puts(" NUMA nodes, ktest on core ")
+        io.dec(inf.core)
+        io.puts(" (node ")
+        io.dec(inf.node)
+        io.puts("), memory on node ")
+        io.dec(inf.mem_node)
+        io.puts("\n")
+        result("T-13", inf.mem_node == inf.node, "server memory is allocated on the node of its core")
+    }
+
     // SAFETY: 単一スレッド
     let fails = unsafe { FAILS }
     if fails == 0 {
@@ -414,9 +431,10 @@ fn smp_tests() {
     let base: u64 = 0x0000_6300_0000_0000
     // S-1：各コアのスレッドが同時に動く（自分は core 0 で計算を続けたまま、他のコアのカウンタが進む）
     let mut ok = true
+    let me = server.info().core
     let mut k: u64 = 1
     let mut ids: [64]u64 = [0; 64]
-    ids[0] = sys.apic_id()
+    ids[me as usize] = sys.apic_id()
     let mut tcbs: [64]u64 = [0; 64]
     while k < cores && k < 8 {
         page(base + k * 0x1000)
@@ -436,8 +454,9 @@ fn smp_tests() {
         io.dec(n)
         io.puts(" iterations\n")
         if n == 0 { ok = false }
-        let mut j: u64 = 0
+        let mut j: u64 = 1
         while j < k { if ids[j as usize] == ids[k as usize] { ok = false }; j += 1 }
+        if k != me && ids[k as usize] == sys.apic_id() { ok = false }
         k += 1
     }
     result("S-1", ok, "threads run in parallel on every core (distinct APIC IDs)")
@@ -456,9 +475,15 @@ fn smp_tests() {
 
     // S-3：アフィニティの変更で別のコアへ移る（APIC ID が変わる）
     let before = rd(c1 + 8)
-    let target = if cores > 2 { 2 } else { 0 }
+    // 移し先：core 1 と ktest のコア以外（2 コアのときは ktest のコア）
+    let mut target = me
+    let mut tc: u64 = 2
+    while tc < cores && tc < 8 {
+        if tc != me { target = tc; break }
+        tc += 1
+    }
     inv.tcb_set_affinity(tcbs[1], target)
-    busy_ns(20_000_000)
+    busy_ns(50_000_000)
     let after = rd(c1 + 8)
     let n1 = rd(c1)
     busy_ns(20_000_000)

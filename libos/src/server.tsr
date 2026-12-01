@@ -43,6 +43,10 @@ pub struct ServerInfo {
     pub cores: u64
     /// このサーバを動かすコア
     pub core: u64
+    /// NUMA ノードの数、このサーバのコアのノード、このサーバのメモリ（Untyped）を取ったノード
+    pub numa_nodes: u64
+    pub node: u64
+    pub mem_node: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 
