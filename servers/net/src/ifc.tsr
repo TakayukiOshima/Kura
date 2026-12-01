@@ -1,0 +1,248 @@
+//! ネットワークインタフェース：アドレスの設定、Ethernet と IPv4 のヘッダ、ARP、ドライバへ渡す送信待ちのキュー
+
+use kura_libos.{io, sys, server}
+use kura_abi
+use kura_net.pkt
+use kura_net.pkt.{L3, L4}
+
+/// ドライバの Notification（policy の caps の 0 番、badge 2 で signal する）
+pub const NTFN_DRV: u64 = server.S_POLICY_CAPS
+pub const BCAST: u64 = 0xFFFF_FFFF
+pub const MAC_BCAST: u64 = 0xFFFF_FFFF_FFFF
+
+pub static mut UP: bool = false
+pub static mut MAC: u64 = 0
+pub static mut IP: u64 = 0
+pub static mut MASK: u64 = 0
+pub static mut GW: u64 = 0
+pub static mut DNS: u64 = 0
+static mut IP_ID: u64 = 1
+
+pub fn up() -> bool {
+    // SAFETY: ネットワークサーバは単一スレッド（以下、この module の static mut はすべて同じ）
+    unsafe { UP }
+}
+pub fn mac() -> u64 { unsafe { MAC } }
+pub fn ip() -> u64 { unsafe { IP } }
+
+/// 送信用の作業フレーム
+static mut OUT: [1536]u8 = [0; 1536]
+pub fn out() -> &'static mut [1536]u8 { unsafe { &mut OUT } }
+
+// ---------------- ドライバへ渡す送信待ちのキュー ----------------
+
+const NTX: usize = 64
+static mut TXQ: [98304]u8 = [0; 98304]
+static mut TXQ_LEN: [64]u64 = [0; 64]
+static mut TXQ_HEAD: usize = 0
+static mut TXQ_N: usize = 0
+pub static mut TX_DROPS: u64 = 0
+pub static mut TX_FRAMES: u64 = 0
+pub static mut RX_FRAMES: u64 = 0
+
+pub fn tx_pending() -> u64 { unsafe { TXQ_N as u64 } }
+
+/// OUT の先頭 n バイトを送信待ちに入れる。キューが空から空でなくなったらドライバに知らせる
+fn enqueue_out(n: usize) {
+    unsafe {
+        if TXQ_N >= NTX { TX_DROPS += 1; return }
+        let i = (TXQ_HEAD + TXQ_N) % NTX
+        let mut k: usize = 0
+        while k < n { TXQ[i * 1536 + k] = OUT[k]; k += 1 }
+        TXQ_LEN[i] = n as u64
+        TXQ_N += 1
+        if TXQ_N == 1 && UP_DRIVER { sys.signal(NTFN_DRV); }
+    }
+}
+
+/// ドライバが Hello を送ってきたか（来るまでは知らせない）
+pub static mut UP_DRIVER: bool = false
+
+/// 先頭の送信待ちを、ドライバの送信バッファ slot に写す。戻り値は（長さ、残りの数）
+pub fn pull(slot: u64) -> (u64, u64) {
+    unsafe {
+        if TXQ_N == 0 || slot >= kura_abi.NETDRV_NBUF { return (0, TXQ_N as u64) }
+        let i = TXQ_HEAD
+        let n = TXQ_LEN[i]
+        let dst = server.SHM_VA + kura_abi.NETDRV_TX_BUF_OFF + slot * kura_abi.NETDRV_BUF_SIZE + kura_abi.NETDRV_HDR
+        let mut k: u64 = 0
+        while k < n { *((dst + k) as *mut u8) = TXQ[i * 1536 + k as usize]; k += 1 }
+        TXQ_HEAD = (TXQ_HEAD + 1) % NTX
+        TXQ_N -= 1
+        TX_FRAMES += 1
+        (n, TXQ_N as u64)
+    }
+}
+
+/// ドライバが（再）起動した：送信待ちを捨てる
+pub fn reset_queue() {
+    unsafe {
+        TXQ_HEAD = 0
+        TXQ_N = 0
+    }
+}
+
+// ---------------- ARP ----------------
+
+const NARP: usize = 16
+static mut ARP_IP: [16]u64 = [0; 16]
+static mut ARP_MAC: [16]u64 = [0; 16]
+static mut ARP_NEXT: usize = 0
+
+/// アドレスの解決を待っているフレーム（解決したら送る。2 秒で捨てる）
+const NPEND: usize = 8
+static mut PEND: [12288]u8 = [0; 12288]
+static mut PEND_LEN: [8]u64 = [0; 8]
+static mut PEND_HOP: [8]u64 = [0; 8]
+static mut PEND_T: [8]u64 = [0; 8]
+
+fn arp_lookup(ip: u64) -> Option[u64] {
+    let mut i: usize = 0
+    while i < NARP {
+        unsafe { if ARP_IP[i] == ip && ip != 0 { return Some(ARP_MAC[i]) } }
+        i += 1
+    }
+    None
+}
+
+fn arp_learn(ip: u64, mac: u64) {
+    if ip == 0 { return }
+    unsafe {
+        let mut i: usize = 0
+        while i < NARP {
+            if ARP_IP[i] == ip { ARP_MAC[i] = mac; return }
+            i += 1
+        }
+        ARP_IP[ARP_NEXT] = ip
+        ARP_MAC[ARP_NEXT] = mac
+        ARP_NEXT = (ARP_NEXT + 1) % NARP
+    }
+}
+
+fn eth(o: &mut [1536]u8, dst: u64, typ: u64) {
+    pkt.put_mac(o, 0, dst)
+    pkt.put_mac(o, 6, mac())
+    pkt.put16(o, 12, typ)
+}
+
+fn send_arp(op: u64, tmac: u64, tip: u64) {
+    let o = out()
+    eth(o, if op == 1 { MAC_BCAST } else { tmac }, 0x0806)
+    pkt.put16(o, 14, 1)
+    pkt.put16(o, 16, 0x0800)
+    pkt.put8(o, 18, 6)
+    pkt.put8(o, 19, 4)
+    pkt.put16(o, 20, op)
+    pkt.put_mac(o, 22, mac())
+    pkt.put32(o, 28, ip())
+    pkt.put_mac(o, 32, if op == 1 { 0 } else { tmac })
+    pkt.put32(o, 38, tip)
+    let mut k: usize = 42
+    while k < 60 { o[k] = 0; k += 1 }
+    enqueue_out(60)
+}
+
+/// ARP のフレーム（f の先頭 n バイト）を処理する
+pub fn handle_arp(f: &[1536]u8, n: usize) {
+    if n < 42 || pkt.get16(f, 14) != 1 || pkt.get16(f, 16) != 0x0800 { return }
+    let op = pkt.get16(f, 20)
+    let smac = pkt.get_mac(f, 22)
+    let sip = pkt.get32(f, 28)
+    let tip = pkt.get32(f, 38)
+    if ip() == 0 { return }
+    if tip == ip() || arp_lookup(sip).is_some() { arp_learn(sip, smac) }
+    if op == 1 && tip == ip() { send_arp(2, smac, sip) }
+    // 解決を待っていたフレームを送る
+    unsafe {
+        let mut p: usize = 0
+        while p < NPEND {
+            if PEND_LEN[p] != 0 && PEND_HOP[p] == sip {
+                let n2 = PEND_LEN[p] as usize
+                let mut k: usize = 0
+                while k < n2 { OUT[k] = PEND[p * 1536 + k]; k += 1 }
+                pkt.put_mac(&mut OUT, 0, smac)
+                PEND_LEN[p] = 0
+                enqueue_out(n2)
+            }
+            p += 1
+        }
+    }
+}
+
+/// 解決を待つフレームの期限切れ（2 秒）
+pub fn expire(now: u64) {
+    unsafe {
+        let mut p: usize = 0
+        while p < NPEND {
+            if PEND_LEN[p] != 0 && now - PEND_T[p] > 2_000_000_000 { PEND_LEN[p] = 0; TX_DROPS += 1 }
+            p += 1
+        }
+    }
+}
+
+// ---------------- IPv4 ----------------
+
+/// OUT の L4 以降に上位の層（l4len バイト）を書いた後で呼ぶ：IPv4 と Ethernet のヘッダを付けて送る
+pub fn send_ip(dst: u64, proto: u64, l4len: usize) {
+    let o = out()
+    let total = 20 + l4len
+    pkt.put8(o, L3, 0x45)
+    pkt.put8(o, L3 + 1, 0)
+    pkt.put16(o, L3 + 2, total as u64)
+    let id = unsafe { IP_ID }
+    unsafe { IP_ID = (IP_ID + 1) & 0xFFFF }
+    pkt.put16(o, L3 + 4, id)
+    pkt.put16(o, L3 + 6, 0x4000)
+    pkt.put8(o, L3 + 8, 64)
+    pkt.put8(o, L3 + 9, proto)
+    pkt.put16(o, L3 + 10, 0)
+    pkt.put32(o, L3 + 12, ip())
+    pkt.put32(o, L3 + 16, dst)
+    let c = pkt.fold(pkt.sum(0, o, L3, 20))
+    pkt.put16(o, L3 + 10, c)
+    let n = if L3 + total < 60 { 60 } else { L3 + total }
+    let mut k = L3 + total
+    while k < n { o[k] = 0; k += 1 }
+    if dst == BCAST {
+        eth(o, MAC_BCAST, 0x0800)
+        enqueue_out(n)
+        return
+    }
+    let hop = if (dst ^ ip()) & unsafe { MASK } == 0 { dst } else { unsafe { GW } }
+    match arp_lookup(hop) {
+        Some(m) => {
+            eth(o, m, 0x0800)
+            enqueue_out(n)
+        }
+        None => {
+            // 解決を待つ（空きがなければ捨てる：TCP は再送する）
+            eth(o, 0, 0x0800)
+            unsafe {
+                let mut p: usize = 0
+                let mut slot = NPEND
+                while p < NPEND { if PEND_LEN[p] == 0 && slot == NPEND { slot = p }; p += 1 }
+                if slot == NPEND { TX_DROPS += 1 } else {
+                    let mut k2: usize = 0
+                    while k2 < n { PEND[slot * 1536 + k2] = OUT[k2]; k2 += 1 }
+                    PEND_LEN[slot] = n as u64
+                    PEND_HOP[slot] = hop
+                    PEND_T[slot] = sys.time_ns()
+                }
+            }
+            send_arp(1, 0, hop)
+        }
+    }
+}
+
+/// 設定を表示する
+pub fn print_config(how: &str) {
+    io.puts("net: ")
+    io.puts(how)
+    io.puts(": ")
+    pkt.print_ip(ip())
+    io.puts(" netmask ")
+    pkt.print_ip(unsafe { MASK })
+    io.puts(" gateway ")
+    pkt.print_ip(unsafe { GW })
+    io.puts("\n")
+}

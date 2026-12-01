@@ -34,7 +34,7 @@ KEY = os.path.join(KURA, "keys", "dev_ed25519.pem")
 IMAGE_VERSION = 1
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("keys.elf", "servers/keys"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
+            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("keys.elf", "servers/keys"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
 
 
@@ -91,13 +91,18 @@ def mkinitrd(files):
     return bytes(out)
 
 
-def build_linux_test():
+def build_linux_test(name="hello"):
     """Linux 互換レイヤの試験用プログラム（libc なしの静的 x86-64 Linux 実行ファイル）"""
-    out = os.path.join(BUILD, "hello-linux")
+    out = os.path.join(BUILD, name + "-linux")
     os.makedirs(BUILD, exist_ok=True)
     sh(["clang", "--target=x86_64-linux-gnu", "-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector", "-fno-builtin",
-        "-O2", "-fno-pic", "-Wl,--build-id=none", "-o", out, os.path.join(KURA, "tests", "linux", "hello.c")])
+        "-O2", "-fno-pic", "-Wl,--build-id=none", "-o", out, os.path.join(KURA, "tests", "linux", name + ".c")])
     return out
+
+
+def big_file():
+    """HTTP の試験に使う大きなファイル（256 KiB、決まった内容）"""
+    return bytes((i * 7 + (i >> 9)) % 251 for i in range(256 * 1024))
 
 
 def build(tamper=False):
@@ -110,6 +115,8 @@ def build(tamper=False):
     for name, p in EXTRA:
         files.append((name, open(os.path.join(KURA, p), "rb").read()))
     files.append(("hello-linux", open(build_linux_test(), "rb").read()))
+    files.append(("httpd-linux", open(build_linux_test("httpd"), "rb").read()))
+    files.append(("www/big.bin", big_file()))
     initrd = mkinitrd(files)
     kimg = open(kernel, "rb").read()
     signed = struct.pack("<QQ", 0x3147495341525548 if False else 0x314749534152554B, IMAGE_VERSION) + hashlib.sha256(kimg).digest() + hashlib.sha256(initrd).digest()
@@ -137,6 +144,111 @@ NUMA_ARGS = ["-object", "memory-backend-ram,size=512M,id=m0", "-object", "memory
              "-numa", "node,nodeid=0,cpus=0-1,memdev=m0", "-numa", "node,nodeid=1,cpus=2-3,memdev=m1"]
 
 
+HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
+
+
+def net_args():
+    """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する"""
+    return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % HTTP_PORT,
+            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]
+
+
+ECHO_TCP, ECHO_UDP = 17007, 17008
+_echo_started = False
+
+
+def start_echo_servers():
+    """ゲストの試験（N-3・N-6）の相手：ホストの TCP と UDP のエコーサーバ（ゲストからは 10.0.2.2）"""
+    global _echo_started
+    if _echo_started:
+        return
+    _echo_started = True
+    import socket
+    import threading
+
+    def tcp_conn(c):
+        with c:
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    return
+                c.sendall(d)
+
+    def tcp_loop():
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", ECHO_TCP))
+        s.listen(8)
+        while True:
+            c, _ = s.accept()
+            threading.Thread(target=tcp_conn, args=(c,), daemon=True).start()
+
+    def udp_loop():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", ECHO_UDP))
+        while True:
+            d, a = s.recvfrom(65536)
+            s.sendto(d, a)
+
+    for f in (tcp_loop, udp_loop):
+        threading.Thread(target=f, daemon=True).start()
+
+
+def host_http_test(report):
+    """ゲストの HTTP サーバ（tests/linux/httpd.c）に、QEMU のポート転送を通して要求を送って確かめる"""
+    import http.client
+    import threading
+    fails = []
+
+    def get(path):
+        c = http.client.HTTPConnection("127.0.0.1", HTTP_PORT, timeout=60)
+        c.request("GET", path)
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+        return r.status, body
+
+    try:
+        index = open(os.path.join(KURA, "rootfs", "www", "index.html"), "rb").read()
+        st, body = get("/index.html")
+        report("index.html: status %d, %d bytes, %s" % (st, len(body), "same" if body == index else "DIFFERENT"))
+        if st != 200 or body != index:
+            fails.append("index.html")
+        t0 = time.time()
+        st, body = get("/big.bin")
+        dt = time.time() - t0
+        ok = st == 200 and body == big_file()
+        report("big.bin: status %d, %d bytes in %.2f s (%.0f KiB/s), %s" % (st, len(body), dt, len(body) / 1024 / max(dt, 1e-6), "same" if ok else "DIFFERENT"))
+        if not ok:
+            fails.append("big.bin")
+        res = []
+
+        def worker():
+            try:
+                res.append(get("/index.html"))
+            except Exception as e:
+                res.append((0, str(e).encode()))
+        ts = [threading.Thread(target=worker) for _ in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        good = sum(1 for s2, b in res if s2 == 200 and b == index)
+        report("4 concurrent requests: %d ok" % good)
+        if good != 4:
+            fails.append("concurrent")
+        st, _ = get("/no-such-file")
+        report("missing file: status %d" % st)
+        if st != 404:
+            fails.append("404")
+        st, body = get("/quit")
+        if st != 200:
+            fails.append("quit")
+    except Exception as e:
+        fails.append("exception: %r" % e)
+    report("PASS" if not fails else "FAIL " + ", ".join(fails))
+
+
 def qemu(timeout=120, extra=(), mem="512", smp=None):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
@@ -144,9 +256,10 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
            "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
-           "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio", "-net", "none"] + list(extra)
+           "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + net_args() + list(extra)
     if os.path.exists("/dev/kvm"):
         cmd[1:1] = ["-enable-kvm"]
+    start_echo_servers()
     start = time.time()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     import threading
@@ -158,19 +271,30 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
     timer.daemon = True
     timer.start()
     out = bytearray()
+    host_lines = []
+    started = False
+
+    def report(msg):
+        line = "HOST-HTTP: " + msg
+        host_lines.append(line)
+        print("\n" + line, flush=True)
     try:
         while True:
             b = p.stdout.read1(4096) if hasattr(p.stdout, "read1") else p.stdout.read(1)
             if not b:
                 break
             out += b
+            if not started and b"HTTPD: listening" in out:
+                started = True
+                import threading
+                threading.Thread(target=host_http_test, args=(report,), daemon=True).start()
             sys.stdout.write(b.decode("utf-8", "replace").replace("\x1b", ""))
             sys.stdout.flush()
     finally:
         p.wait()
         timer.cancel()
     # isa-debug-exit：書いた値 v に対して終了コード (v << 1) | 1
-    return p.returncode, out.decode("utf-8", "replace")
+    return p.returncode, out.decode("utf-8", "replace") + "\n" + "\n".join(host_lines)
 
 
 def main():
@@ -183,13 +307,14 @@ def main():
     elif cmd == "test":
         build()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
-        ok = "KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
+        ok = ("KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
+              and "HOST-HTTP: PASS" in out)
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "test-numa":
         build()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")), extra=NUMA_ARGS, mem="1G", smp="4")
-        ok = ("KTEST: ALL PASSED" in out and "2 NUMA node(s)" in out and "per-core data placement OK" in out
+        ok = ("KTEST: ALL PASSED" in out and "2 NUMA node(s)" in out and "HOST-HTTP: PASS" in out and "per-core data placement OK" in out
               and "NUMA MISMATCH" not in out)
         print("\nkura: T-13 (NUMA, 4 cores / 2 nodes)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)

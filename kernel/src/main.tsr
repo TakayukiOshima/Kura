@@ -61,6 +61,7 @@ extern "C" fn kura_main(handoff: u64) {
     numa.init(h)
     numa.place_core(h, 0, apic.id())
     gdt.init_core(0)
+    // SAFETY: 起動時に BSP だけが実行する。CLEAN_FPU は fxsave に必要な 16 バイト境界の 512 バイトの静的領域
     unsafe {
         asm("fninit", "")
         cpu.fxsave(&syscall.CLEAN_FPU as *const [64]u64 as u64)

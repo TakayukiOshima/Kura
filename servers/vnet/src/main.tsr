@@ -1,0 +1,289 @@
+//! virtio-net ドライバ（基本設計書 7.3、FR-22）。非特権のサーバとして動き、root task から渡された BAR（MMIO）・
+//! MSI-X のベクタ・DMA 用メモリだけを使う。デバイスが書く値（使用済みリングの番号・長さ）はすべて範囲を検査してから使う。
+//! 受信したフレームはネットワークサーバに番号と長さで渡し（データは共有の DMA 用メモリ、ゼロコピー）、
+//! 送るフレームはネットワークサーバから引き取る（abi の NETDRV_*）。
+
+use kura_libos.{io, sys, server, rt, inv}
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+const NQ: u64 = 32
+const NET: u64 = server.S_POLICY_CAPS
+/// IRQ 用に badge 1 を付けた自分の Notification
+const S_IRQ_NTFN: u64 = 64
+
+const ST_ACK: u64 = 1
+const ST_DRIVER: u64 = 2
+const ST_DRIVER_OK: u64 = 4
+const ST_FEATURES_OK: u64 = 8
+
+fn r8(a: u64) -> u64 {
+    // SAFETY: a はマップ済みの BAR か DMA 用メモリの中（呼出し側が範囲を確かめる）
+    unsafe { std.intrinsics.volatile_load(a as *const u8) as u64 }
+}
+fn r16(a: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_load(a as *const u16) as u64 }
+}
+fn r32(a: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_load(a as *const u32) as u64 }
+}
+fn w8(a: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_store(a as *mut u8, v as u8) }
+}
+fn w16(a: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_store(a as *mut u16, v as u16) }
+}
+fn w32(a: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_store(a as *mut u32, v as u32) }
+}
+fn w64(a: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_store(a as *mut u64, v) }
+}
+
+fn cfg8(i: u64) -> u64 { server.info().dev_cfg[(i & 255) as usize] as u64 }
+fn cfg32(i: u64) -> u64 { cfg8(i) | (cfg8(i + 1) << 8) | (cfg8(i + 2) << 16) | (cfg8(i + 3) << 24) }
+
+/// DMA 用メモリの中の位置 off の、仮想アドレスと物理アドレス
+fn va(off: u64) -> u64 { server.DMA_VA + off }
+fn pa(off: u64) -> u64 { server.info().dma_pa[(off / 4096) as usize] + off % 4096 }
+
+/// BAR bar の中の [off, off + len) をドライバの仮想アドレスにする（範囲外なら 0）
+fn bar_addr(bar: u64, off: u64, len: u64) -> u64 {
+    if bar >= 6 { return 0 }
+    let i = server.info()
+    let base = i.dev_bar_va[bar as usize]
+    let size = i.dev_bar_size[bar as usize]
+    if base == 0 || off > size || len > size - off { return 0 }
+    base + off
+}
+
+fn hexd(v: u64) -> u8 { (if v < 10 { 48 + v } else { 87 + v }) as u8 }
+
+fn fail(what: &str) -> ! {
+    io.puts("vnet: ")
+    io.puts(what)
+    io.puts("\n")
+    // 先に進めないので、Notification を待ち続ける（root task の監視の対象にはしない）
+    loop { sys.wait(server.S_NTFN) }
+}
+
+/// virtqueue（q = 0 受信、1 送信）。desc と avail はページ 2q、used はページ 2q+1
+struct Vq {
+    desc: u64
+    avail: u64
+    used: u64
+    notify: u64
+    q: u64
+    avail_idx: u64
+    last_used: u64
+}
+
+impl Vq {
+    fn set_desc(&self, i: u64, addr: u64, len: u64, flags: u64) {
+        let d = self.desc + i * 16
+        w64(d, addr)
+        w32(d + 8, len)
+        w16(d + 12, flags)
+        w16(d + 14, 0)
+    }
+    fn push(&mut self, i: u64) {
+        w16(self.avail + 4 + (self.avail_idx % NQ) * 2, i)
+        self.avail_idx = (self.avail_idx + 1) & 0xFFFF
+        w16(self.avail + 2, self.avail_idx)
+    }
+    fn kick(&self) { w16(self.notify, self.q) }
+    /// 使用済みの次の要素（番号、長さ）。なければ None
+    fn pop(&mut self) -> Option[(u64, u64)] {
+        let idx = r16(self.used + 2)
+        if idx == self.last_used { return None }
+        let e = self.used + 4 + (self.last_used % NQ) * 8
+        let id = r32(e)
+        let len = r32(e + 4)
+        self.last_used = (self.last_used + 1) & 0xFFFF
+        Some((id, len))
+    }
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let inf = server.info()
+    if inf.dev_found == 0 { fail("no virtio-net device was granted") }
+    if inf.dma_pages < kura_abi.NETDRV_DMA_PAGES { fail("DMA memory is too small") }
+    // ---- virtio の構成情報の位置（ベンダ固有の capability、PCI の構成空間の写しから読む） ----
+    let mut common: u64 = 0
+    let mut notify_base: u64 = 0
+    let mut notify_mult: u64 = 0
+    let mut notify_len: u64 = 0
+    let mut devcfg: u64 = 0
+    let mut msix_table: u64 = 0
+    let mut p = cfg8(0x34) & 0xFC
+    let mut guard = 0
+    while p != 0 && p < 0xF0 && guard < 48 {
+        let id = cfg8(p)
+        if id == 0x09 {
+            let typ = cfg8(p + 3)
+            let bar = cfg8(p + 4)
+            let off = cfg32(p + 8)
+            let len = cfg32(p + 12)
+            let a = bar_addr(bar, off, len)
+            if typ == 1 && len >= 0x38 { common = a }
+            if typ == 2 { notify_base = a; notify_mult = cfg32(p + 16); notify_len = len }
+            if typ == 4 && len >= 6 { devcfg = a }
+        }
+        if id == 0x11 {
+            let t = cfg32(p + 4)
+            msix_table = bar_addr(t & 7, t & !7, 16)
+        }
+        p = cfg8(p + 1) & 0xFC
+        guard += 1
+    }
+    if common == 0 || notify_base == 0 || devcfg == 0 || msix_table == 0 { fail("virtio capabilities not found (needs a modern virtio-net-pci with MSI-X)") }
+    // ---- 初期化（virtio 1.0 の 3.1.1） ----
+    w8(common + 0x14, 0)
+    while r8(common + 0x14) != 0 {}
+    w8(common + 0x14, ST_ACK | ST_DRIVER)
+    w32(common + 0x00, 1)
+    let feat_hi = r32(common + 0x04)
+    w32(common + 0x00, 0)
+    let feat_lo = r32(common + 0x04)
+    if feat_hi & 1 == 0 || feat_lo & (1 << 5) == 0 { fail("device lacks VERSION_1 or MAC") }
+    w32(common + 0x08, 0)
+    w32(common + 0x0C, 1 << 5)
+    w32(common + 0x08, 1)
+    w32(common + 0x0C, 1)
+    w8(common + 0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK)
+    if r8(common + 0x14) & ST_FEATURES_OK == 0 { fail("features not accepted") }
+    // MSI-X の表の 0 番：このコアの Local APIC へ、root task が割り当てたベクタで届ける
+    w32(msix_table, 0xFEE0_0000 | (sys.apic_id() << 12))
+    w32(msix_table + 4, 0)
+    w32(msix_table + 8, inf.dev_vector)
+    w32(msix_table + 12, 0)
+    w16(common + 0x10, 0xFFFF)
+    // virtqueue のページを消す（DMA 用メモリは再起動しても同じページなので、前の使用済みリングの番号が残っている）
+    let mut z: u64 = 0
+    while z < 4 * 4096 { w64(va(z), 0); z += 8 }
+    let mut qs: [2]Vq = [Vq { desc: 0, avail: 0, used: 0, notify: 0, q: 0, avail_idx: 0, last_used: 0 }, Vq { desc: 0, avail: 0, used: 0, notify: 0, q: 1, avail_idx: 0, last_used: 0 }]
+    let mut q: u64 = 0
+    while q < 2 {
+        w16(common + 0x16, q)
+        let max = r16(common + 0x18)
+        if max < NQ { fail("virtqueue is too small") }
+        w16(common + 0x18, NQ)
+        w16(common + 0x1A, 0)
+        if r16(common + 0x1A) != 0 { fail("MSI-X vector not accepted") }
+        let page = q * 2 * 4096
+        w64(common + 0x20, pa(page))
+        w64(common + 0x28, pa(page + 2048))
+        w64(common + 0x30, pa(page + 4096))
+        let noff = r16(common + 0x1E)
+        // 通知の位置も、通知の領域（BAR の中）にあることを確かめる
+        if notify_mult > 0x1000 || noff > 0x100 || noff * notify_mult + 2 > notify_len { fail("bad notify offset") }
+        let na = notify_base + noff * notify_mult
+        let vq = &mut qs[q as usize]
+        vq.desc = va(page)
+        vq.avail = va(page + 2048)
+        vq.used = va(page + 4096)
+        vq.notify = na
+        w16(common + 0x1C, 1)
+        q += 1
+    }
+    let mut mac: u64 = 0
+    let mut k: u64 = 0
+    while k < 6 { mac |= r8(devcfg + k) << (8 * k); k += 1 }
+    // 受信バッファを全部渡す
+    k = 0
+    while k < NQ {
+        qs[0].set_desc(k, pa(kura_abi.NETDRV_RX_BUF_OFF + k * kura_abi.NETDRV_BUF_SIZE), kura_abi.NETDRV_BUF_SIZE, 2)
+        qs[0].push(k)
+        k += 1
+    }
+    w8(common + 0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK)
+    qs[0].kick()
+    // 割込み → badge 1 で自分の Notification に届ける
+    if inv.mint(server.S_CNODE, S_IRQ_NTFN, server.S_CNODE, server.S_NTFN, kura_abi.R_ALL, 1) != kura_abi.OK { fail("mint irq notification") }
+    if inv.irq_set_notification(server.S_IRQ, S_IRQ_NTFN) != kura_abi.OK { fail("irq set notification") }
+    io.puts("vnet: virtio-net ready, MAC ")
+    k = 0
+    while k < 6 {
+        let b = (mac >> (8 * k)) & 0xFF
+        io.putc(hexd(b >> 4))
+        io.putc(hexd(b & 15))
+        if k < 5 { io.putc(58) }
+        k += 1
+    }
+    io.puts(", MSI-X vector ")
+    io.hex(inf.dev_vector)
+    io.puts("\n")
+    let h = sys.call(NET, kura_abi.NETDRV_HELLO, 1, [mac, 0, 0, 0])
+    if h.err() != kura_abi.OK || h.mr(0) != kura_abi.OK { fail("network server refused the driver") }
+    // 空いている送信バッファ（ビット）
+    let mut tx_free: u64 = (1u64 << NQ) - 1
+    let mut pending: u64 = 1
+    loop {
+        // 送信の完了を回収する
+        loop {
+            match qs[1].pop() {
+                Some((id, _)) => { if id < NQ { tx_free |= 1u64 << id } }
+                None => break
+            }
+        }
+        // 受信したフレームを渡し、バッファを戻す
+        let mut got = false
+        loop {
+            match qs[0].pop() {
+                Some((id, len)) => {
+                    if id < NQ {
+                        if len > kura_abi.NETDRV_HDR && len <= kura_abi.NETDRV_BUF_SIZE {
+                            let r = sys.call(NET, kura_abi.NETDRV_RX, 2, [id, len - kura_abi.NETDRV_HDR, 0, 0])
+                            if r.err() == kura_abi.OK && r.mr(0) == kura_abi.OK { pending += r.mr(1) }
+                            if r.err() == kura_abi.OK && r.mr(0) == kura_abi.E_ILLEGAL_OPERATION {
+                                // ネットワークサーバが再起動した：もう一度 Hello を送る
+                                sys.call(NET, kura_abi.NETDRV_HELLO, 1, [mac, 0, 0, 0]);
+                            }
+                        }
+                        qs[0].push(id)
+                        got = true
+                    }
+                }
+                None => break
+            }
+        }
+        if got { qs[0].kick() }
+        // 送るフレームを引き取る
+        let mut sent = false
+        while pending > 0 && tx_free != 0 {
+            let mut slot: u64 = 0
+            while tx_free & (1u64 << slot) == 0 { slot += 1 }
+            let off = kura_abi.NETDRV_TX_BUF_OFF + slot * kura_abi.NETDRV_BUF_SIZE
+            let r = sys.call(NET, kura_abi.NETDRV_TX_PULL, 1, [slot, 0, 0, 0])
+            let len = r.mr(1)
+            if r.err() != kura_abi.OK || len == 0 || len > kura_abi.NETDRV_BUF_SIZE - kura_abi.NETDRV_HDR { pending = 0; break }
+            // ヘッダ（12 バイト）は 0（チェックサムの代行・分割なし）
+            w64(va(off), 0)
+            w32(va(off + 8), 0)
+            qs[1].set_desc(slot, pa(off), len + kura_abi.NETDRV_HDR, 0)
+            qs[1].push(slot)
+            tx_free &= !(1u64 << slot)
+            sent = true
+            pending = r.mr(2)
+        }
+        if sent { qs[1].kick() }
+        // 割込み（badge 1）か、ネットワークサーバからの送信の知らせ（badge 2）を待つ
+        let (_, bits) = sys.wait(server.S_NTFN)
+        if bits & 2 != 0 { pending = 1 }
+        if bits & 4 != 0 {
+            // 結合テスト（T-05）：異常終了して root task に再起動させる（policy で ktest だけが badge 4 で signal できる）
+            io.puts("vnet: crashing on request (null pointer write)\n")
+            // SAFETY: 意図的に未マップのアドレスへ書き、ページフォールトを起こす
+            unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
+        }
+    }
+}

@@ -82,6 +82,22 @@ pub fn flush(pml4: u64, va: u64) {
 }
 
 /// ページテーブルエントリの権限ビット：R → P+U+NX、RW → P+U+W+NX、RX → P+U（W なし）
+/// デバイス領域（物理アドレスの範囲、起動時に boot が書く）。ここにある Frame はキャッシュ無効（PCD・PWT）でマップする
+pub static mut DEV_RANGES: [4][2]u64 = [[0; 2]; 4]
+pub const PTE_PWT: u64 = 8
+pub const PTE_PCD: u64 = 16
+
+pub fn is_device_pa(pa: u64) -> bool {
+    let mut i = 0
+    while i < 4 {
+        // SAFETY: 起動時に一度だけ書かれる
+        let r = unsafe { DEV_RANGES[i] }
+        if pa >= r[0] && pa < r[1] { return true }
+        i += 1
+    }
+    false
+}
+
 pub fn pte_flags(perm: u64) -> u64 {
     match perm {
         kura_abi.MAP_R => PTE_P | PTE_U | PTE_NX
@@ -117,6 +133,7 @@ pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm: u64) -> u64 {
     if phys.rd64(ep) & PTE_P != 0 { return kura_abi.E_DELETE_FIRST }
     let mut e = f.obj() | pte_flags(perm)
     if level == 2 { e |= PTE_PS }
+    if is_device_pa(f.obj()) { e |= PTE_PCD | PTE_PWT }
     // 検査をすべて通ってから状態を変える（4.2）
     phys.wr64(ep, e)
     let asid = vs.w1 & 0xFFF
