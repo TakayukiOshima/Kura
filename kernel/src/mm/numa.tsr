@@ -1,0 +1,242 @@
+//! NUMA（FR-10、基本設計書 6.3、詳細設計書 7.1・8.1）。
+//! ACPI の SRAT から「コア（APIC ID）→ ノード」「物理メモリの範囲 → ノード」を読み、
+//! 各コアのカーネルデータ（スケジューラの状態・コアごとの領域・カーネルスタック）を、そのコアのノードのメモリに置く。
+//! 起動時の割当ては、Untyped として配る前の空きメモリの上端から切り出し、配る範囲から除く（FR-06：起動後は確保しない）。
+//! SRAT がなければノード 0 だけとして扱う。
+
+use kura_kernel.arch.acpi
+use kura_kernel.arch.gdt
+use kura_kernel.mm.phys
+use kura_kernel.sched.sched
+use kura_kernel.console
+use kura_abi.boot
+use kura_abi.boot.Handoff
+
+pub const MAX_NODES: u64 = 8
+/// alloc：どのノードでもよい
+pub const ANY: u64 = 0xFFFF
+const MAX_RANGES: usize = 32
+/// コア 1 つ分の領域：0 Core（8 KiB）、8 KiB PerCpu、12 KiB IST スタック（4 KiB）、16 KiB カーネルスタック（16 KiB）
+pub const CORE_BLOCK: u64 = 0x8000
+
+pub static mut NODES: u64 = 1
+static mut RANGE_BASE: [32]u64 = [0; 32]
+static mut RANGE_END: [32]u64 = [0; 32]
+static mut RANGE_NODE: [32]u64 = [0; 32]
+static mut NRANGES: u64 = 0
+/// APIC ID → ノード（SRAT にないものは 0）
+static mut APIC_NODE: [256]u8 = [0; 256]
+/// 近接ドメイン → ノード番号（0..NODES）
+static mut DOMAINS: [8]u64 = [0; 8]
+
+/// 起動時に切り出した範囲（Untyped として配らない）
+pub static mut RESERVED_BASE: [64]u64 = [0; 64]
+pub static mut RESERVED_LEN: [64]u64 = [0; 64]
+pub static mut NRESERVED: u64 = 0
+/// コアごとの領域の物理アドレスと、そのコアのノード
+pub static mut CORE_BLOCK_PA: [64]u64 = [0; 64]
+pub static mut CORE_NODE: [64]u64 = [0; 64]
+
+static mut NDOM: u64 = 0
+
+/// SRAT の近接ドメイン番号を、出てきた順に 0 からのノード番号にする
+fn node_of_domain(d: u64) -> u64 {
+    // SAFETY: 起動処理（BSP だけが動いている）
+    unsafe {
+        let mut i: u64 = 0
+        while i < NDOM {
+            if DOMAINS[i as usize] == d { return i }
+            i += 1
+        }
+        if NDOM >= MAX_NODES { return 0 }
+        DOMAINS[NDOM as usize] = d
+        NDOM += 1
+        NODES = NDOM
+        NDOM - 1
+    }
+}
+
+/// SRAT を読む
+pub fn init(h: &Handoff) {
+    let t = acpi.find(h.rsdp_phys, "SRAT")
+    if t == 0 { return }
+    let tl = acpi.rd32(t + 4)
+    let mut e: u64 = 48
+    while e + 2 <= tl {
+        let ty = phys.rd8(t + e)
+        let el = phys.rd8(t + e + 1) as u64
+        if el < 2 { break }
+        // 種別 0：Local APIC の所属（ドメインは 2 と 9〜11 のバイト）、種別 2：x2APIC の所属、種別 1：メモリの所属
+        if ty == 0 && el >= 16 && acpi.rd32(t + e + 4) & 1 == 1 {
+            let d = (phys.rd8(t + e + 2) as u64) | ((phys.rd8(t + e + 9) as u64) << 8) | ((phys.rd8(t + e + 10) as u64) << 16) | ((phys.rd8(t + e + 11) as u64) << 24)
+            let id = phys.rd8(t + e + 3) as usize
+            let n = node_of_domain(d)
+            // SAFETY: 同上
+            unsafe { APIC_NODE[id] = n as u8 }
+        }
+        if ty == 2 && el >= 24 && acpi.rd32(t + e + 12) & 1 == 1 {
+            let d = acpi.rd32(t + e + 4)
+            let id = acpi.rd32(t + e + 8)
+            let n = node_of_domain(d)
+            // SAFETY: 同上
+            if id < 256 { unsafe { APIC_NODE[id as usize] = n as u8 } }
+        }
+        if ty == 1 && el >= 40 && acpi.rd32(t + e + 28) & 1 == 1 {
+            let d = acpi.rd32(t + e + 2)
+            let base = acpi.rd64(t + e + 8)
+            let len = acpi.rd64(t + e + 16)
+            let n = node_of_domain(d)
+            // SAFETY: 同上
+            unsafe {
+                if (NRANGES as usize) < MAX_RANGES && len > 0 {
+                    RANGE_BASE[NRANGES as usize] = base
+                    RANGE_END[NRANGES as usize] = base + len
+                    RANGE_NODE[NRANGES as usize] = n
+                    NRANGES += 1
+                }
+            }
+        }
+        e += el
+    }
+    // SAFETY: 同上
+    unsafe { if NODES == 0 { NODES = 1 } }
+}
+
+pub fn nodes() -> u64 {
+    // SAFETY: 起動時に書かれる
+    unsafe { NODES }
+}
+
+pub fn node_of_apic(id: u64) -> u64 {
+    if id >= 256 { return 0 }
+    // SAFETY: 同上
+    unsafe { APIC_NODE[id as usize] as u64 }
+}
+
+/// 物理アドレスのノード（SRAT にない範囲は 0）
+pub fn node_of_addr(pa: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe {
+        let mut i: usize = 0
+        while i < NRANGES as usize {
+            if pa >= RANGE_BASE[i] && pa < RANGE_END[i] { return RANGE_NODE[i] }
+            i += 1
+        }
+    }
+    0
+}
+
+/// [b, e) のうち、pa から始まり同じノードに属する部分の終わり（次のノードの境界か e）
+pub fn node_run_end(b: u64, e: u64) -> u64 {
+    let mut end = e
+    // SAFETY: 同上
+    unsafe {
+        let mut i: usize = 0
+        while i < NRANGES as usize {
+            // b を含む範囲の終わり、または b より後に始まる範囲の始まり
+            if b >= RANGE_BASE[i] && b < RANGE_END[i] && RANGE_END[i] < end { end = RANGE_END[i] }
+            if RANGE_BASE[i] > b && RANGE_BASE[i] < end { end = RANGE_BASE[i] }
+            i += 1
+        }
+    }
+    end
+}
+
+fn overlaps_reserved(b: u64, e: u64) -> Option[u64] {
+    // SAFETY: 同上
+    unsafe {
+        let mut i: usize = 0
+        while i < NRESERVED as usize {
+            if b < RESERVED_BASE[i] + RESERVED_LEN[i] && RESERVED_BASE[i] < e { return Some(RESERVED_BASE[i]) }
+            i += 1
+        }
+    }
+    None
+}
+
+/// ノード node の空きメモリから size バイト（4 KiB 境界）を切り出す。空き領域の上端から取り、
+/// 各領域の先頭 32 MiB（起動用 Untyped の置き場所）は使わない。見つからなければ None
+pub fn alloc(h: &Handoff, node: u64, size: u64) -> Option[u64] {
+    let mut i: usize = 0
+    while i < h.mem_count as usize {
+        let r = h.mem[i]
+        i += 1
+        if r.kind != boot.MEM_USABLE || r.base + r.len < 0x200_0000 { continue }
+        let floor = (if r.base < 0x10_0000 { 0x10_0000 } else { r.base }) + 0x200_0000
+        let mut top = (r.base + r.len) & !0xFFF
+        while top >= floor + size {
+            let cand = (top - size) & !0xFFF
+            if nodes() > 1 && node != ANY && (node_of_addr(cand) != node || node_of_addr(cand + size - 1) != node) {
+                // このノードの範囲まで下がる
+                if top <= floor + size { break }
+                top -= 0x10_0000
+                continue
+            }
+            match overlaps_reserved(cand, cand + size) {
+                Some(rb) => top = rb
+                None => {
+                    // SAFETY: 起動処理
+                    unsafe {
+                        if NRESERVED as usize >= 64 { return None }
+                        RESERVED_BASE[NRESERVED as usize] = cand
+                        RESERVED_LEN[NRESERVED as usize] = size
+                        NRESERVED += 1
+                    }
+                    return Some(cand)
+                }
+            }
+        }
+    }
+    None
+}
+
+/// コア core（APIC ID apic）のカーネルデータを、そのノードのメモリに置く
+pub fn place_core(h: &Handoff, core: u64, apic: u64) {
+    let want = node_of_apic(apic)
+    let pa = match alloc(h, want, CORE_BLOCK) {
+        Some(p) => p
+        None => match alloc(h, ANY, CORE_BLOCK) {
+            Some(p) => p
+            None => {
+                console.puts("kura: NUMA: no memory for per-core data; using the static area\n")
+                return
+            }
+        }
+    }
+    phys.zero(pa, CORE_BLOCK)
+    let va = phys.va(pa)
+    let c = (core & 63) as usize
+    // SAFETY: 起動処理。このコアはまだ動いていない（BSP は gdt.init_core の前に呼ぶ）
+    unsafe {
+        sched.CORE_PTR[c] = va
+        gdt.PERCPU_PTR[c] = va + 0x2000
+        gdt.IST_TOP[c] = va + 0x4000
+        gdt.KSTACK_TOP[c] = va + CORE_BLOCK
+        CORE_BLOCK_PA[c] = pa
+        CORE_NODE[c] = want
+    }
+    sched.core(core).numa_node = want
+}
+
+/// 自己検査：各コアのカーネルデータが、そのコアのノードのメモリにあるか（T-13）
+pub fn verify(ncores: u64) -> bool {
+    let mut ok = true
+    let mut c: u64 = 0
+    while c < ncores {
+        // SAFETY: 起動時に書かれた値を読む
+        let (pa, node) = unsafe { (CORE_BLOCK_PA[c as usize], CORE_NODE[c as usize]) }
+        let actual = node_of_addr(pa)
+        console.puts("kura: NUMA: core ")
+        console.dec(c)
+        console.puts(" node ")
+        console.dec(node)
+        console.puts(", per-core data at ")
+        console.hex(pa)
+        console.puts(" (node ")
+        console.dec(actual)
+        console.puts(")\n")
+        if pa == 0 || actual != node { ok = false }
+        c += 1
+    }
+    ok
+}

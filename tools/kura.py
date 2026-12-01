@@ -4,6 +4,7 @@
   python3 tools/kura.py build            # 全パッケージをビルドし、署名付きの起動イメージ（build/esp）を作る
   python3 tools/kura.py run              # QEMU（OVMF）で起動し、シリアル出力を表示する
   python3 tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
+  python3 tools/kura.py test-numa        # 4 コア・2 NUMA ノードで結合テストと NUMA の配置の検査を行う（T-13）
   python3 tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
 
 QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
@@ -121,10 +122,15 @@ def build(tamper=False):
     print("kura: image ready: kernel %d bytes, initrd %d bytes (%d files)" % (len(kimg), len(initrd), len(files)))
 
 
-def qemu(timeout=120, extra=()):
+# NUMA の試験（T-13）：4 コア・2 ノード（各 512 MiB）
+NUMA_ARGS = ["-object", "memory-backend-ram,size=512M,id=m0", "-object", "memory-backend-ram,size=512M,id=m1",
+             "-numa", "node,nodeid=0,cpus=0-1,memdev=m0", "-numa", "node,nodeid=1,cpus=2-3,memdev=m1"]
+
+
+def qemu(timeout=120, extra=(), mem="512", smp=None):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
-    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "512", "-smp", os.environ.get("KURA_SMP", "4"), "-nographic", "-no-reboot",
+    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", mem, "-smp", smp or os.environ.get("KURA_SMP", "4"), "-nographic", "-no-reboot",
            "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
@@ -169,6 +175,13 @@ def main():
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         ok = "KTEST: ALL PASSED" in out
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-numa":
+        build()
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")), extra=NUMA_ARGS, mem="1G", smp="4")
+        ok = ("KTEST: ALL PASSED" in out and "2 NUMA node(s)" in out and "per-core data placement OK" in out
+              and "NUMA MISMATCH" not in out)
+        print("\nkura: T-13 (NUMA, 4 cores / 2 nodes)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)

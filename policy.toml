@@ -62,6 +62,7 @@ caps = []
 # 結合テスト（Web アプリの位置づけ：nginx と同じく、443 番の待受権・/srv/www の読取権・監査への送信権だけを持つ）
 [[server]]
 name = "ktest"
+core = 2
 image = "ktest.elf"
 priority = 100
 budget_us = 8000

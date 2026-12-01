@@ -42,24 +42,48 @@ fn addr_of_gdt(i: u64) -> u64 {
     unsafe { &GDT[((i & 63) * 7) as usize] as *const u64 as u64 }
 }
 
+/// コアごとの領域・スタックの置き場所（仮想アドレス）。起動時に、そのコアの NUMA ノードのメモリへ移す（0 なら静的領域）
+pub static mut PERCPU_PTR: [64]u64 = [0; 64]
+pub static mut KSTACK_TOP: [64]u64 = [0; 64]
+pub static mut IST_TOP: [64]u64 = [0; 64]
+
 /// コア i のカーネルスタックの先頭（AP の起動に使う）
 pub fn kstack_top(i: u64) -> u64 {
     // SAFETY: アドレスを取るだけ
-    unsafe { &KSTACKS as *const [1048576]u8 as u64 + ((i & 63) + 1) * KSTACK_SIZE }
+    unsafe {
+        let t = KSTACK_TOP[(i & 63) as usize]
+        if t != 0 { t } else { &KSTACKS as *const [1048576]u8 as u64 + ((i & 63) + 1) * KSTACK_SIZE }
+    }
+}
+
+fn ist_top(i: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe {
+        let t = IST_TOP[(i & 63) as usize]
+        if t != 0 { t } else { &IST_STACKS as *const [262144]u8 as u64 + ((i & 63) + 1) * 4096 }
+    }
+}
+
+fn percpu_addr(i: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe {
+        let p = PERCPU_PTR[(i & 63) as usize]
+        if p != 0 { p } else { &PERCPU[(i & 63) as usize] as *const PerCpu as u64 }
+    }
 }
 
 pub fn percpu(i: u64) -> &'static mut PerCpu {
-    // SAFETY: i は 64 未満。各コアは自分の領域だけを書く
-    unsafe { &mut PERCPU[(i & 63) as usize] }
+    // SAFETY: i は 64 未満。各コアは自分の領域だけを書く。PERCPU_PTR はゼロ初期化した PerCpu 以上の領域を指す
+    unsafe { &mut *(percpu_addr(i) as *mut PerCpu) }
 }
 
 /// コア i の GDT・TSS・IDT・syscall・保護機能を設定する
 pub fn init_core(i: u64) {
     // SAFETY: 起動処理（割込み禁止・単一コア）の中で一度だけ行う。各値は Intel SDM の形式どおり
     unsafe {
-        let kstack_top = &KSTACKS as *const [1048576]u8 as u64 + (i + 1) * KSTACK_SIZE
-        let ist_top = &IST_STACKS as *const [262144]u8 as u64 + (i + 1) * 4096
-        let self_ptr = &PERCPU[(i & 63) as usize] as *const PerCpu as u64
+        let kstack_top = kstack_top(i)
+        let ist_top = ist_top(i)
+        let self_ptr = percpu_addr(i)
         let p = percpu(i)
         p.self_ptr = self_ptr
         p.kstack_top = kstack_top

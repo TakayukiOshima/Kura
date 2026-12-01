@@ -6,6 +6,8 @@ use kura_kernel.arch.cpu
 use kura_kernel.arch.apic
 use kura_kernel.arch.smp
 use kura_kernel.arch.gdt
+use kura_kernel.arch.acpi
+use kura_kernel.mm.numa
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
 use kura_kernel.sched.sched
@@ -26,49 +28,27 @@ const AP_PDPT: u64 = 0xA000
 const AP_PD: u64 = 0xB000
 const PARAMS: u64 = 0x8F00
 
-fn sig(pa: u64, s: &str) -> bool {
-    let b = s.as_bytes()
-    let mut i = 0
-    while i < b.len() {
-        if phys.rd8(pa + i as u64) != b[i] { return false }
-        i += 1
-    }
-    true
-}
-fn rd32(pa: u64) -> u64 { (phys.rd64(pa) & 0xFFFF_FFFF) }
-
 /// MADT の Local APIC ID（有効なもの）を out に並べ、個数を返す
 pub fn madt_apic_ids(rsdp: u64, out: &mut [64]u64) -> u64 {
-    if rsdp == 0 || !sig(rsdp, "RSD PTR ") { return 0 }
-    let rev = phys.rd8(rsdp + 15)
-    let (root, wide) = if rev >= 2 { (phys.rd64(rsdp + 24), true) } else { (rd32(rsdp + 16), false) }
-    if root == 0 { return 0 }
-    let len = rd32(root + 4)
-    let esz: u64 = if wide { 8 } else { 4 }
+    let t = acpi.find(rsdp, "APIC")
+    if t == 0 { return 0 }
     let mut n: u64 = 0
-    let mut off: u64 = 36
-    while off + esz <= len {
-        let t = if wide { phys.rd64(root + off) } else { rd32(root + off) }
-        if t != 0 && sig(t, "APIC") {
-            let tl = rd32(t + 4)
-            let mut e: u64 = 44
-            while e + 2 <= tl {
-                let ty = phys.rd8(t + e)
-                let el = phys.rd8(t + e + 1) as u64
-                if el < 2 { break }
-                // 種別 0：プロセッサの Local APIC（フラグ bit0 = 有効）、種別 9：x2APIC
-                if ty == 0 && el >= 8 && rd32(t + e + 4) & 1 == 1 && n < 64 {
-                    out[n as usize] = phys.rd8(t + e + 3) as u64
-                    n += 1
-                }
-                if ty == 9 && el >= 16 && rd32(t + e + 8) & 1 == 1 && n < 64 {
-                    out[n as usize] = rd32(t + e + 4)
-                    n += 1
-                }
-                e += el
-            }
+    let tl = acpi.rd32(t + 4)
+    let mut e: u64 = 44
+    while e + 2 <= tl {
+        let ty = phys.rd8(t + e)
+        let el = phys.rd8(t + e + 1) as u64
+        if el < 2 { break }
+        // 種別 0：プロセッサの Local APIC（フラグ bit0 = 有効）、種別 9：x2APIC
+        if ty == 0 && el >= 8 && acpi.rd32(t + e + 4) & 1 == 1 && n < 64 {
+            out[n as usize] = phys.rd8(t + e + 3) as u64
+            n += 1
         }
-        off += esz
+        if ty == 9 && el >= 16 && acpi.rd32(t + e + 8) & 1 == 1 && n < 64 {
+            out[n as usize] = acpi.rd32(t + e + 4)
+            n += 1
+        }
+        e += el
     }
     n
 }
@@ -133,6 +113,8 @@ pub fn start_aps(h: &Handoff) -> u64 {
         let id = ids[j as usize]
         j += 1
         if id == bsp { continue }
+        // このコアのカーネルデータ（スケジューラの状態・コアごとの領域・スタック）を、コアの NUMA ノードのメモリに置く
+        numa.place_core(h, core, id)
         phys.wr64(PARAMS, AP_PML4)
         phys.wr64(PARAMS + 8, gdt.kstack_top(core))
         phys.wr64(PARAMS + 16, core)

@@ -12,6 +12,7 @@ use kura_kernel.object.untyped
 use kura_kernel.sched.sched
 use kura_kernel.ipc.ipc
 use kura_kernel.audit
+use kura_kernel.mm.numa
 use kura_kernel.console
 use kura_abi
 use kura_abi.{BootInfo, UntypedDesc}
@@ -101,8 +102,34 @@ fn give_untyped(cx: &mut Ctx, bi: &mut BootInfo, base: u64, end: u64, device: bo
         let s = cx.take()
         cte(cx.slot(s)).cap = untyped.untyped_cap(b, bits, device)
         cdt.init_root(cx.slot(s))
-        bi.untyped_desc[n as usize] = UntypedDesc { paddr: b, size_bits: bits as u8, is_device: if device { 1 } else { 0 }, numa_node: 0, pad: [0; 5] }
+        // Untyped は 1 つのノードの中に収まる（give_range がノードの境界で分ける）
+        bi.untyped_desc[n as usize] = UntypedDesc { paddr: b, size_bits: bits as u8, is_device: if device { 1 } else { 0 }, numa_node: if device { 0 } else { numa.node_of_addr(b) as u8 }, pad: [0; 5] }
         b += 1u64 << bits
+    }
+}
+
+/// [b, e) を、起動時に切り出した範囲（コアごとのデータ）を除き、NUMA ノードの境界で分けて Untyped として渡す
+fn give_range(cx: &mut Ctx, bi: &mut BootInfo, b: u64, e: u64) {
+    if b >= e { return }
+    // 切り出した範囲と重なれば、その前後に分ける
+    let mut i: usize = 0
+    // SAFETY: 起動時に書かれた値を読む
+    let nres = unsafe { numa.NRESERVED } as usize
+    while i < nres {
+        // SAFETY: 同上
+        let (rb, rl) = unsafe { (numa.RESERVED_BASE[i], numa.RESERVED_LEN[i]) }
+        if b < rb + rl && rb < e {
+            give_range(cx, bi, b, rb)
+            give_range(cx, bi, rb + rl, e)
+            return
+        }
+        i += 1
+    }
+    let mut s = b
+    while s < e {
+        let t = numa.node_run_end(s, e)
+        give_untyped(cx, bi, s, t, false)
+        s = t
     }
 }
 
@@ -146,6 +173,15 @@ pub fn init(h: &Handoff) {
     let ut_base = (if rb < 0x10_0000 { 0x10_0000 } else { rb } + 0x1F_FFFF) & !0x1F_FFFF
     let ut_bits: u64 = 24
     if ut_base + (1u64 << ut_bits) > rb + best_len { panic("not enough memory to boot (need 16 MiB)") }
+    // SAFETY: 起動時に書かれた値を読む
+    let nres = unsafe { numa.NRESERVED } as usize
+    let mut ri: usize = 0
+    while ri < nres {
+        // SAFETY: 同上
+        let (xb, xl) = unsafe { (numa.RESERVED_BASE[ri], numa.RESERVED_LEN[ri]) }
+        if xb < ut_base + (1u64 << ut_bits) && ut_base < xb + xl { panic("per-core data overlaps the boot untyped") }
+        ri += 1
+    }
     cx.boot_ut = bs
     cte(bs).cap = untyped.untyped_cap(ut_base, ut_bits, false)
     cdt.init_root(bs)
@@ -174,6 +210,12 @@ pub fn init(h: &Handoff) {
     let bi = unsafe { phys.at[BootInfo](bip) }
     bi.version = kura_abi.BOOTINFO_VERSION
     bi.core_count = ncores as u16
+    bi.numa_nodes = numa.nodes()
+    let mut cn: u64 = 0
+    while cn < ncores {
+        bi.core_node[cn as usize] = sched.core(cn).numa_node as u8
+        cn += 1
+    }
     bi.root_cnode_bits = ROOT_CNODE_BITS as u8
     bi.fixed_caps[0] = kura_abi.SLOT_TCB
     bi.fixed_caps[1] = kura_abi.SLOT_CNODE
@@ -272,7 +314,7 @@ pub fn init(h: &Handoff) {
     // ---- 残りのメモリをすべて Untyped として渡す ----
     let used_end = ut_base + untyped.watermark(&cte(bs).cap)
     bi.untyped_start = cx.next
-    give_untyped(&mut cx, bi, (used_end + 0xFFFF) & !0xFFFF, ut_base + (1u64 << ut_bits), false)
+    give_range(&mut cx, bi, (used_end + 0xFFFF) & !0xFFFF, ut_base + (1u64 << ut_bits))
     i = 0
     while i < h.mem_count as usize {
         let r = h.mem[i]
@@ -281,10 +323,10 @@ pub fn init(h: &Handoff) {
             let e2 = r.base + r.len
             // 起動用 Untyped の範囲を除く
             if b < ut_base + (1u64 << ut_bits) && e2 > ut_base {
-                if b < ut_base { give_untyped(&mut cx, bi, b, ut_base, false) }
+                if b < ut_base { give_range(&mut cx, bi, b, ut_base) }
                 b = ut_base + (1u64 << ut_bits)
             }
-            if b < e2 { give_untyped(&mut cx, bi, b, e2, false) }
+            if b < e2 { give_range(&mut cx, bi, b, e2) }
         }
         i += 1
     }
