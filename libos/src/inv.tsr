@@ -40,6 +40,7 @@ pub fn tcb_write_registers5(tcb: u64, resume: bool, rip: u64, rsp: u64, rdi: u64
     sys.crate_ipcbuf_set(4, rsi)
     sys.call(tcb, kura_abi.L_TCB_WRITE_REGISTERS, 5, [if resume { 1 } else { 0 }, rip, rsp, rdi]).err()
 }
+pub fn tcb_set_affinity(tcb: u64, core: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_SET_AFFINITY, 1, [core, 0, 0, 0]).err() }
 pub fn tcb_resume(tcb: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_RESUME_SUSPEND, 1, [0, 0, 0, 0]).err() }
 pub fn tcb_suspend(tcb: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_RESUME_SUSPEND, 1, [1, 0, 0, 0]).err() }
 pub fn tcb_bind_notification(tcb: u64, ntfn: u64) -> u64 {

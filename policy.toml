@@ -1,6 +1,7 @@
 # Kura のポリシーファイル（詳細設計書 8.2）。root task はここに書かれた分だけを各サーバに渡す。
 # このファイルは initrd に入り、カーネル・initrd と一緒に署名される（改ざんされたら起動しない）。
 # 未知のキーがあれば root task は起動を中止する。
+# core はサーバを動かすコア（起動していないコアを指定すると 0 番で動かす）。
 
 [[server]]
 name = "audit"
@@ -15,6 +16,7 @@ caps = []
 
 [[server]]
 name = "drv"
+core = 1
 image = "drv.elf"
 priority = 200
 budget_us = 2000
@@ -25,6 +27,7 @@ caps = []
 
 [[server]]
 name = "fs"
+core = 2
 image = "fs.elf"
 priority = 160
 budget_us = 2000
@@ -36,6 +39,7 @@ caps = []
 
 [[server]]
 name = "net"
+core = 1
 image = "net.elf"
 priority = 180
 budget_us = 2000
@@ -46,6 +50,7 @@ caps = []
 
 [[server]]
 name = "keys"
+core = 3
 image = "keys.elf"
 priority = 140
 budget_us = 2000

@@ -118,6 +118,64 @@ fn thread(entry: u64, stack_top: u64, arg0: u64, arg1: u64, prio: u64, idx: u64)
     t
 }
 
+/// SMP の試験用：自分のカウンタ（page+0）を増やし続け、動いているコアの APIC ID を page+8 に書く
+extern "C" fn worker(page: u64) {
+    loop {
+        wr(page, rd(page) + 1)
+        wr(page + 8, sys.apic_id())
+    }
+}
+
+/// TLB シュートダウンの試験用：src を読み続け、読めた回数を out に数える
+extern "C" fn reader(src: u64, out: u64) {
+    loop {
+        let v = rd(src)
+        wr(out + 8, v)
+        wr(out, rd(out) + 1)
+    }
+}
+
+fn new_from(ut: u64, t: u64, bits: u64) -> u64 {
+    let s = slot()
+    let e = inv.retype(ut, t, bits, CN, s, 1)
+    if e != kura_abi.OK {
+        io.puts("KTEST: retype failed: ")
+        io.puts(kura_abi.error_name(e))
+        io.puts("\n")
+        sys.halt(1)
+    }
+    s
+}
+
+/// コア core で動くスレッドを作って開始する（予算は周期の 50%）。ut は TCB・SchedContext を切り出す Untyped
+fn start_on(ut: u64, core: u64, entry: u64, arg0: u64, arg1: u64, idx: u64) -> u64 {
+    let t = new_from(ut, kura_abi.OBJ_TCB, 0)
+    let ib = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(ib, sys.ipc_buffer_va(idx), kura_abi.MAP_RW)
+    let st = T2_STACK + 0x100000 * idx
+    let mut k: u64 = 0
+    while k < 2 {
+        let f = new_obj(kura_abi.OBJ_FRAME, 12)
+        map(f, st - (k + 1) * 4096, kura_abi.MAP_RW)
+        k += 1
+    }
+    inv.tcb_configure(t, 0, sys.ipc_buffer_va(idx), CN, VS, ib)
+    inv.tcb_set_priority(t, server.S_TCB, 100, 100)
+    inv.tcb_set_affinity(t, core)
+    inv.tcb_write_registers5(t, false, entry, st - 8, arg0, arg1)
+    let sc = new_from(ut, kura_abi.OBJ_SCHED_CONTEXT, 0)
+    inv.sc_configure(sc, server.S_SCHED_CONTROLS + core, 5_000_000, 10_000_000)
+    inv.sc_bind(sc, t)
+    inv.tcb_resume(t)
+    t
+}
+
+fn page(va: u64) -> u64 {
+    let f = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(f, va, kura_abi.MAP_RW)
+    f
+}
+
 fn fnaddr1(f: extern "C" fn(u64)) -> u64 {
     // SAFETY: 関数ポインタを整数として扱うだけ
     unsafe { intrinsics.transmute[extern "C" fn(u64), u64](f) }
@@ -327,6 +385,8 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts("\n")
     result("T-10", good, "20000 Call/ReplyRecv round trips correct")
 
+    smp_tests()
+
     // SAFETY: 単一スレッド
     let fails = unsafe { FAILS }
     if fails == 0 {
@@ -337,4 +397,143 @@ extern "C" fn _start(info: u64) -> ! {
     io.dec(fails)
     io.puts(")\n")
     sys.halt(1)
+}
+
+/// SMP の試験（FR-10、詳細設計書 10.3 の T-13 に相当する範囲）
+fn smp_tests() {
+    let cores = server.info().cores
+    io.puts("KTEST: SMP: ")
+    io.dec(cores)
+    io.puts(" core(s), ktest runs on APIC ")
+    io.dec(sys.apic_id())
+    io.puts("\n")
+    if cores < 2 {
+        io.puts("KTEST: SMP SKIP only one core is online (run QEMU with -smp 2 or more)\n")
+        return
+    }
+    let base: u64 = 0x0000_6300_0000_0000
+    // S-1：各コアのスレッドが同時に動く（自分は core 0 で計算を続けたまま、他のコアのカウンタが進む）
+    let mut ok = true
+    let mut k: u64 = 1
+    let mut ids: [64]u64 = [0; 64]
+    ids[0] = sys.apic_id()
+    let mut tcbs: [64]u64 = [0; 64]
+    while k < cores && k < 8 {
+        page(base + k * 0x1000)
+        tcbs[k as usize] = start_on(UT, k, fnaddr1(worker), base + k * 0x1000, 0, 2 + k)
+        k += 1
+    }
+    busy_ns(50_000_000)
+    k = 1
+    while k < cores && k < 8 {
+        let n = rd(base + k * 0x1000)
+        ids[k as usize] = rd(base + k * 0x1000 + 8)
+        io.puts("KTEST: S-1 core ")
+        io.dec(k)
+        io.puts(": APIC ")
+        io.dec(ids[k as usize])
+        io.puts(", ")
+        io.dec(n)
+        io.puts(" iterations\n")
+        if n == 0 { ok = false }
+        let mut j: u64 = 0
+        while j < k { if ids[j as usize] == ids[k as usize] { ok = false }; j += 1 }
+        k += 1
+    }
+    result("S-1", ok, "threads run in parallel on every core (distinct APIC IDs)")
+
+    // S-2：別のコアのスレッドを止める → カウンタが止まる。再開すると進む
+    let c1 = base + 0x1000
+    inv.tcb_suspend(tcbs[1])
+    busy_ns(5_000_000)
+    let a = rd(c1)
+    busy_ns(20_000_000)
+    let b = rd(c1)
+    inv.tcb_resume(tcbs[1])
+    busy_ns(20_000_000)
+    let c = rd(c1)
+    result("S-2", a == b && c > b, "suspending a thread running on another core stops it at once")
+
+    // S-3：アフィニティの変更で別のコアへ移る（APIC ID が変わる）
+    let before = rd(c1 + 8)
+    let target = if cores > 2 { 2 } else { 0 }
+    inv.tcb_set_affinity(tcbs[1], target)
+    busy_ns(20_000_000)
+    let after = rd(c1 + 8)
+    let n1 = rd(c1)
+    busy_ns(20_000_000)
+    result("S-3", after != before && after == ids[target as usize] && rd(c1) > n1, "migration to another core")
+    k = 1
+    while k < cores && k < 8 { inv.tcb_suspend(tcbs[k as usize]); k += 1 }
+
+    // S-4：別のコアとの IPC（Call / ReplyRecv が 2000 往復とも正しい）
+    let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let rp = new_obj(kura_abi.OBJ_REPLY, 0)
+    start_on(UT, 1, fnaddr2(echo), ep, rp, 12)
+    let mut good = true
+    let mut i: u64 = 0
+    let t0 = sys.time_ns()
+    while i < 2000 {
+        let q = sys.call(ep, 1, 2, [i, 0, 0, 0])
+        if q.mr(0) != i + 1 { good = false }
+        i += 1
+    }
+    io.puts("KTEST: S-4 cross-core round trip ")
+    io.dec((sys.time_ns() - t0) / 2000)
+    io.puts(" ns\n")
+    result("S-4", good, "2000 cross-core Call/ReplyRecv round trips correct")
+
+    // S-5：TLB シュートダウン：別のコアで読み続けているページの Unmap 後は、そのスレッドは読めない（フォールトで止まる）
+    let src = base + 0x10_0000
+    let out = base + 0x20_0000
+    let fs = page(src)
+    wr(src, 77)
+    page(out)
+    start_on(UT, 1, fnaddr2(reader), src, out, 13)
+    busy_ns(20_000_000)
+    let r0 = rd(out)
+    let e = inv.frame_unmap(fs)
+    busy_ns(10_000_000)
+    let r1 = rd(out)
+    busy_ns(30_000_000)
+    let r2 = rd(out)
+    io.puts("KTEST: S-5 reads before unmap ")
+    io.dec(r0)
+    io.puts(", after ")
+    io.dec(r1)
+    io.puts(" -> ")
+    io.dec(r2)
+    io.puts("\n")
+    result("S-5", e == kura_abi.OK && r0 > 0 && r1 == r2 && rd(out + 8) == 77, "unmap is visible on the other core at once (TLB shootdown)")
+
+    // S-6：別のコアで動いている最中のスレッドを、その Untyped ごと消す → メモリを再利用しても書き込まれない
+    let u = slot()
+    inv.retype(UT, kura_abi.OBJ_UNTYPED, 16, CN, u, 1)
+    let wp = base + 0x30_0000
+    let wf = slot()
+    inv.retype(u, kura_abi.OBJ_FRAME, 12, CN, wf, 1)
+    map(wf, wp, kura_abi.MAP_RW)
+    start_on(u, 1, fnaddr1(worker), wp, 0, 14)
+    busy_ns(20_000_000)
+    let w0 = rd(wp)
+    let ev = inv.revoke(CN, u)
+    let nf = slot()
+    // 16 個続けて使う
+    // SAFETY: 単一スレッド
+    unsafe { NEXT += 15 }
+    let er = inv.retype(u, kura_abi.OBJ_FRAME, 12, CN, nf, 16)
+    let check_va = base + 0x40_0000
+    let mut clean = true
+    let mut f: u64 = 0
+    while f < 16 {
+        map(nf + f, check_va + f * 0x1000, kura_abi.MAP_RW)
+        f += 1
+    }
+    busy_ns(30_000_000)
+    f = 0
+    while f < 16 * 512 {
+        if rd(check_va + f * 8) != 0 { clean = false }
+        f += 1
+    }
+    result("S-6", w0 > 0 && ev == kura_abi.OK && er == kura_abi.OK && clean, "destroying a thread running on another core (eviction) leaves no stale writes")
 }
