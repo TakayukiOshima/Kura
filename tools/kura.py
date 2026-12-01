@@ -1,18 +1,31 @@
 #!/usr/bin/env python3
 """Kura のビルド・イメージ作成・QEMU 実行（tools/kura.py）
 
-  python3 kura/tools/kura.py build            # 全パッケージをビルドし、署名付きの起動イメージ（build/esp）を作る
-  python3 kura/tools/kura.py run              # QEMU（OVMF）で起動し、シリアル出力を表示する
-  python3 kura/tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
-  python3 kura/tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
+  python3 tools/kura.py build            # 全パッケージをビルドし、署名付きの起動イメージ（build/esp）を作る
+  python3 tools/kura.py run              # QEMU（OVMF）で起動し、シリアル出力を表示する
+  python3 tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
+  python3 tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
 
-署名鍵（開発用）は kura/keys/dev_ed25519.pem に作る（リポジトリには入れない）。公開鍵はブートローダに埋め込む。
+署名鍵（開発用）は keys/dev_ed25519.pem に作る（リポジトリには入れない）。公開鍵はブートローダに埋め込む。
 """
 import hashlib, os, struct, subprocess, sys, shutil, time
 
 KURA = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(KURA)
-TSR = os.environ.get("TSR", os.path.join(ROOT, "target", "release", "tsr"))
+def find_tsr():
+    """Tsurugi コンパイラ：環境変数 TSR、PATH の tsr、隣に置いた tsurugi のビルド結果の順に探す"""
+    if os.environ.get("TSR"):
+        return os.environ["TSR"]
+    p = shutil.which("tsr")
+    if p:
+        return p
+    for c in [os.path.join(ROOT, "tsurugi", "target", "release", "tsr"), os.path.join(ROOT, "target", "release", "tsr")]:
+        if os.path.exists(c):
+            return c
+    sys.exit("kura: Tsurugi compiler (tsr) not found; set TSR=/path/to/tsurugi/target/release/tsr")
+
+
+TSR = find_tsr()
 BUILD = os.path.join(KURA, "build")
 KEY = os.path.join(KURA, "keys", "dev_ed25519.pem")
 IMAGE_VERSION = 1

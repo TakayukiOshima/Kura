@@ -3,9 +3,9 @@
 Tsurugi のコードから検証用の表現を出力する機能（LR-12）ができるまでは、対象の関数を手作業で写し、下の対応表で管理します。
 コードを変えたら、対応する記述も更新してください。
 
-## Z3（自動検証）：`python3 kura/verify/z3/check.py`
+## Z3（自動検証）：`python3 verify/z3/check.py`
 
-| 検証項目 | 対象（kura/kernel/src） | 性質 | 結果 |
+| 検証項目 | 対象（kernel/src） | 性質 | 結果 |
 |---|---|---|---|
 | retype_bounds | `object/untyped.tsr` の `plan` | 切り出し範囲が親の範囲内・ウォーターマーク以降・整列 | 証明 |
 | map_wx / map_rx_needs_x | `mm/vspace.tsr` の `pte_flags`・`map_frame` | W と X を同時に持つエントリを作らない。実行可能には Execute 権が要る | 証明 |

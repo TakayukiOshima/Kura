@@ -1,0 +1,6 @@
+target/
+build/
+keys/
+boot/src/pubkey.tsr
+*.o
+Tsurugi.lock

@@ -13,30 +13,37 @@ UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W
 
 ## ビルドと実行
 
-必要なもの：Rust（Tsurugi コンパイラのビルド）、clang・ld.lld・lld-link（LLVM 16 以降）、qemu-system-x86_64、OVMF、Python 3 と `cryptography`（署名）。
+必要なもの：[Tsurugi](https://github.com/TakayukiOshima/tsurugi) のコンパイラ（ブランチ `claude/kura` 以降。`static`・`asm`・`std = "core"` などカーネル向けの機能を含む）、
+clang・ld.lld・lld-link（LLVM 16 以降）、qemu-system-x86_64、OVMF、Python 3 と `cryptography`（署名）。
+
+Tsurugi をこのリポジトリと同じ階層に置いてビルドする（別の場所なら環境変数 `TSR` でコンパイラを指定する）。
 
 ```bash
-cargo build --release
+git clone -b claude/kura https://github.com/TakayukiOshima/tsurugi ../tsurugi
 ```
 
 ```bash
-python3 kura/tools/kura.py run
+(cd ../tsurugi && cargo build --release)
 ```
 
 ```bash
-python3 kura/tools/kura.py test
+python3 tools/kura.py run
 ```
 
 ```bash
-python3 kura/tools/kura.py test-unsigned
+python3 tools/kura.py test
+```
+
+```bash
+python3 tools/kura.py test-unsigned
 ```
 
 `build` は全パッケージをビルドし、initrd（サーバの ELF・policy.toml・/srv/www）を作り、カーネルと initrd のハッシュに開発用の鍵で
-Ed25519 署名した `boot.sig` を付けて `kura/build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `kura/keys/` に作られ、
+Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `keys/` に作られ、
 公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
 
-単体テスト：各パッケージのディレクトリで `../target/release/tsr test`（例：`kura/kernel`、`kura/crypto`、`kura/abi`）。
-形式検証：`python3 kura/verify/z3/check.py`、TLA+ は `kura/verify/README.md` を参照。
+単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
+形式検証：`python3 verify/z3/check.py`、TLA+ は `verify/README.md` を参照。
 
 ## 構成
 
@@ -140,3 +147,8 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 
 SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、virtio-net / virtio-blk のドライバと TCP/IP スタック、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
+
+## 履歴
+
+v0.1 は [TakayukiOshima/tsurugi](https://github.com/TakayukiOshima/tsurugi) のブランチ `claude/kura` の `kura/` で開発し、履歴ごとこのリポジトリに移した。
+言語側の変更（Tsurugi の `static`・インラインアセンブリ・アトミック操作・`std = "core"`・`[target]`）は tsurugi リポジトリにある。

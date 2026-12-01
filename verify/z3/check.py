@@ -5,7 +5,7 @@ Tsurugi のコードから検証用の表現を出力する機能（LR-12）が�
 対応表（verify/README.md）で管理する。各項目は「どの入力でも性質が成り立つ」ことを、否定が充足不能（unsat）で示す。
 上限を置く項目は、その上限と理由を併記する。
 
-  python3 kura/verify/z3/check.py
+  python3 verify/z3/check.py
 """
 import sys
 from z3 import *
