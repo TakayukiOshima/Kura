@@ -13,6 +13,7 @@ use kura_kernel.ipc.ipc
 use kura_kernel.sched.sched
 use kura_kernel.audit
 use kura_abi
+use kura_kernel.arch.iommu
 
 /// 操作に必要な権限と、引数ワード数・追加ケイパビリティ数
 fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
@@ -45,6 +46,8 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_ACK) => (w, 0, 0)
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_MAP_DMA) => (w, 2, 1)
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_UNMAP_DMA) => (w, 1, 0)
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_ASSIGN) => (w, 1, 1)
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_FAULTS) => (kura_abi.R_READ, 0, 0)
         _ => return None
     })
 }
@@ -65,6 +68,7 @@ fn extra_type(typ: u64, label: u64, i: u64) -> u64 {
         (kura_abi.OBJ_PAGE_TABLE, _, _) => kura_abi.OBJ_VSPACE
         (kura_abi.OBJ_IRQ_CONTROL, _, _) => kura_abi.OBJ_CNODE
         (kura_abi.OBJ_IRQ_HANDLER, _, _) => kura_abi.OBJ_NOTIFICATION
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_ASSIGN, _) => kura_abi.OBJ_IO_SPACE
         (kura_abi.OBJ_IO_SPACE, _, _) => kura_abi.OBJ_FRAME
         _ => 0
     }
@@ -328,7 +332,65 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             kura_abi.OK
         }
         (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_ACK) => kura_abi.OK
-        // IOMMU（VT-d）はこの試作版では未対応：DMA 範囲の設定は拒否する
+        // IOMMU（VT-d、SR-03）
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_ASSIGN) => {
+            if c.w1 & kura_abi.IOS_CONTROL == 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            let tgt = extra[0]
+            let tc = cte(tgt).cap.dup()
+            // 未割当ての IOSpace の元のケイパビリティ（Untyped の子）だけ。割当ては 1 回きり
+            if tc.obj() == 0 || tc.w1 != 0 || cdt.parent_of(tgt) == 0 || cte(cdt.parent_of(tgt)).cap.typ() != kura_abi.OBJ_UNTYPED { return kura_abi.E_INVALID_ARGUMENT }
+            if a0 > 255 { return kura_abi.E_RANGE }
+            match iommu.assign(tc.obj(), a0) {
+                Some(idx) => {
+                    cte(tgt).cap.w1 = kura_abi.IOS_BOUND | (idx << 8) | a0
+                    kura_abi.OK
+                }
+                None => kura_abi.E_ILLEGAL_OPERATION
+            }
+        }
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_FAULTS) => {
+            if c.w1 & kura_abi.IOS_CONTROL == 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            iommu.collect_faults()
+            // SAFETY: ビッグカーネルロックの内側
+            unsafe {
+                ipc.set_mr(t, 0, iommu.FAULTS)
+                ipc.set_mr(t, 1, iommu.LAST_FAULT_INFO)
+                ipc.set_mr(t, 2, iommu.LAST_FAULT_ADDR)
+            }
+            t.ctx[ipc.RSI] = kura_abi.tag(0, 3, 0)
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_MAP_DMA) => {
+            if c.w1 & kura_abi.IOS_BOUND == 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            let fs = extra[0]
+            let f = cte(fs).cap.dup()
+            if f.size_bits() != 12 { return kura_abi.E_INVALID_ARGUMENT }
+            if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            // デバイスの領域（他のデバイスの MMIO）へのマップは許さない
+            if vspace.is_device_pa(f.obj()) { return kura_abi.E_INVALID_ARGUMENT }
+            if a0 & 0xFFF != 0 { return kura_abi.E_ALIGNMENT }
+            if a0 >= kura_abi.IOS_WINDOW { return kura_abi.E_RANGE }
+            if a1 > 1 { return kura_abi.E_INVALID_ARGUMENT }
+            if !f.has(kura_abi.R_READ) || (a1 == 1 && !f.has(kura_abi.R_WRITE)) { return kura_abi.E_PERMISSION_DENIED }
+            let idx = (c.w1 >> 8) & 0xFF
+            let page = a0 >> 12
+            let e = iommu.map(idx, page, f.obj(), a1 == 1)
+            if e == kura_abi.OK {
+                // Frame のマップ情報：ASID 欄 0xFFF が IOSpace の印。20:12 ページ、24:21 番号、上位に世代
+                cte(fs).cap.w1 = 0xFFF | (page << 12) | (idx << 21) | (iommu.gen(idx) << 25)
+            }
+            e
+        }
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_UNMAP_DMA) => {
+            if c.w1 & kura_abi.IOS_BOUND == 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            if a0 >= kura_abi.IOS_WINDOW { return kura_abi.E_RANGE }
+            let idx = (c.w1 >> 8) & 0xFF
+            // ページに入っている物理アドレスを外す（Frame の側のマップ情報は Frame の Unmap で消える）
+            let sp = c.obj()
+            let e = phys.rd64(sp + 12288 + (a0 >> 12) * 8)
+            if e & 3 != 0 { iommu.unmap(idx, iommu.gen(idx), a0 >> 12, e & 0x000F_FFFF_FFFF_F000) }
+            kura_abi.OK
+        }
         (kura_abi.OBJ_IO_SPACE, _) => kura_abi.E_ILLEGAL_OPERATION
         _ => kura_abi.E_ILLEGAL_OPERATION
     }

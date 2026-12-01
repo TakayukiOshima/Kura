@@ -219,6 +219,12 @@ pub fn init(h: &Handoff) {
     }
     bi.root_cnode_bits = ROOT_CNODE_BITS as u8
     // PCI の構成空間（MCFG の最初の項目：+44 ベースアドレス、+54 開始バス、+55 終了バス）
+    // IOMMU：有効にできたら、IOSpace の割当て権（制御用の IOSpace）を root に渡す（SR-03）
+    if kura_kernel.arch.iommu.init(h) {
+        let ios = cx.slot(kura_abi.SLOT_IO_SPACE)
+        cte(ios).cap = Cap.new(kura_abi.OBJ_IO_SPACE, kura_abi.R_ALL, 0, 0, kura_abi.IOS_CONTROL)
+        cdt.init_root(ios)
+    }
     let mcfg = kura_kernel.arch.acpi.find(h.rsdp_phys, "MCFG")
     if mcfg != 0 && kura_kernel.arch.acpi.rd32(mcfg + 4) >= 60 {
         bi.pci_ecam = kura_kernel.arch.acpi.rd64(mcfg + 44)

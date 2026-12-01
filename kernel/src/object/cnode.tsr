@@ -11,6 +11,7 @@ use kura_kernel.object.untyped
 use kura_kernel.ipc.ipc
 use kura_kernel.sched.sched
 use kura_abi
+use kura_kernel.arch.iommu
 use kura_kernel.arch.smp
 
 /// 割込み番号 → Notification（物理アドレス）と badge（IRQHandler、6.2）
@@ -92,6 +93,11 @@ fn finalize(slot: u64) {
             clear_embedded(types.cte_pa(&t.fault_handler))
         }
         kura_abi.OBJ_ENDPOINT => ipc.cancel_all(obj, now())
+        kura_abi.OBJ_IO_SPACE => {
+            // 割り当てたデバイスのコンテキストを消す（以後そのデバイスの DMA は拒否される）
+            let w = cte(slot).cap.w1
+            if w & kura_abi.IOS_BOUND != 0 { iommu.unassign((w >> 8) & 0xFF, w & 0xFF) }
+        }
         kura_abi.OBJ_NOTIFICATION => {
             ipc.cancel_all(obj, now())
             let n = types.notification(obj)

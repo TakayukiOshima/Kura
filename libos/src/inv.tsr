@@ -60,6 +60,17 @@ pub fn frame_address(frame: u64) -> u64 {
 }
 pub fn frame_unmap(frame: u64) -> u64 { sys.call(frame, kura_abi.L_FRAME_UNMAP, 0, [0, 0, 0, 0]).err() }
 pub fn pt_map(pt: u64, vspace: u64, va: u64) -> u64 { sys.call_caps(pt, kura_abi.L_PT_MAP, 1, [va, 0, 0, 0], &[vspace]).err() }
+/// IOSpace（IOMMU）：割当て（制御用の IOSpace で）、DMA のマップ（rw = 1 で読み書き）、フォールトの数と最後の情報
+pub fn io_assign(control: u64, iospace: u64, devfn: u64) -> u64 {
+    sys.call_caps(control, kura_abi.L_IO_ASSIGN, 1, [devfn, 0, 0, 0], &[iospace]).err()
+}
+pub fn io_map(iospace: u64, frame: u64, iova: u64, rw: u64) -> u64 {
+    sys.call_caps(iospace, kura_abi.L_IO_MAP_DMA, 2, [iova, rw, 0, 0], &[frame]).err()
+}
+pub fn io_faults(control: u64) -> (u64, u64, u64, u64) {
+    let r = sys.call(control, kura_abi.L_IO_FAULTS, 0, [0, 0, 0, 0])
+    (r.err(), r.mr(0), r.mr(1), r.mr(2))
+}
 pub fn irq_get(irq_control: u64, vector: u64, cnode: u64, slot: u64) -> u64 {
     sys.call_caps(irq_control, kura_abi.L_IRQ_GET, 2, [vector, slot, 0, 0], &[cnode]).err()
 }

@@ -12,6 +12,7 @@ use kura_kernel.object.untyped
 use kura_kernel.ipc.ipc
 use kura_kernel.sched.sched
 use kura_abi
+use kura_kernel.arch.iommu
 
 @align(4096)
 static mut ARENA: [4194304]u8 = [0; 4194304]
@@ -194,4 +195,39 @@ fn notification_signal_and_wait() {
     assert(tcb(a).state == kura_abi.TS_BLOCKED_NOTIF)
     ipc.signal(n, 2, 0)
     assert(tcb(a).state == kura_abi.TS_READY && tcb(a).ctx[ipc.RDI] == 2)
+}
+
+@test
+fn iospace_assign_map_unmap() {
+    let cn = setup()
+    iommu.enable_for_test()
+    // IOSpace は 16 KiB（表 4 枚）、未割当て
+    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, &cn, 1, 1) == kura_abi.OK)
+    let sp = cte(s(1)).cap.obj()
+    assert(sp & 0x3FFF == 0 && cte(s(1)).cap.w1 == 0)
+    // バス 0 の devfn 16 に割り当てる。同じデバイスへの 2 回目は失敗
+    let idx = match iommu.assign(sp, 16) { Some(i) => i, None => 999 }
+    assert(idx == 0)
+    assert(iommu.assign(sp, 16).is_none())
+    // 3 段：表 1 → 表 2 → 表 3（最後の段）
+    assert(phys.rd64(sp + 4096) == (sp + 8192) | 3 && phys.rd64(sp + 8192) == (sp + 12288) | 3)
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, &cn, 2, 1) == kura_abi.OK)
+    let fp = cte(s(2)).cap.obj()
+    assert(iommu.map(idx, 1, fp, true) == kura_abi.OK)
+    assert(phys.rd64(sp + 12288 + 8) == fp | 3)
+    // 重ねてのマップ・窓の外は拒む
+    assert(iommu.map(idx, 1, fp, false) == kura_abi.E_DELETE_FIRST)
+    assert(iommu.map(idx, 512, fp, false) == kura_abi.E_RANGE)
+    // 世代が古い・物理アドレスが違う Unmap は何もしない。正しい Unmap でデバイスから見えなくなる
+    let g = iommu.gen(idx)
+    iommu.unmap(idx, g + 1, 1, fp)
+    iommu.unmap(idx, g, 1, fp + 4096)
+    assert(phys.rd64(sp + 12288 + 8) == fp | 3)
+    iommu.unmap(idx, g, 1, fp)
+    assert(phys.rd64(sp + 12288 + 8) == 0)
+    // 割当てを外すと世代が進み、その番号へのマップはできない
+    iommu.unassign(idx, 16)
+    assert(iommu.gen(idx) == g + 1)
+    assert(iommu.map(idx, 1, fp, true) == kura_abi.E_INVALID_CAPABILITY)
+    assert(iommu.assign(sp, 16).is_some())
 }

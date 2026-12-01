@@ -71,7 +71,7 @@ pub fn retype(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_in
     let u = &cte(untyped_slot).cap
     let device = is_device(u)
     // 引数の範囲
-    if t == kura_abi.OBJ_NULL || t > kura_abi.OBJ_FRAME { return kura_abi.E_INVALID_ARGUMENT }
+    if t == kura_abi.OBJ_NULL || (t > kura_abi.OBJ_FRAME && t != kura_abi.OBJ_IO_SPACE) { return kura_abi.E_INVALID_ARGUMENT }
     if t == kura_abi.OBJ_UNTYPED && (size_bits < 4 || size_bits >= u.size_bits()) { return kura_abi.E_RANGE }
     if t == kura_abi.OBJ_CNODE && (size_bits < 1 || size_bits > 24) { return kura_abi.E_RANGE }
     if t == kura_abi.OBJ_FRAME && size_bits != 12 && size_bits != 21 { return kura_abi.E_INVALID_ARGUMENT }

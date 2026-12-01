@@ -174,7 +174,7 @@ pub fn expire(now: u64) {
     unsafe {
         let mut p: usize = 0
         while p < NPEND {
-            if PEND_LEN[p] != 0 && now - PEND_T[p] > 2_000_000_000 { PEND_LEN[p] = 0; TX_DROPS += 1 }
+            if PEND_LEN[p] != 0 && now > PEND_T[p] && now - PEND_T[p] > 2_000_000_000 { PEND_LEN[p] = 0; TX_DROPS += 1 }
             p += 1
         }
     }

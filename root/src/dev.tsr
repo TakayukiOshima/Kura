@@ -197,13 +197,15 @@ pub struct Grant {
     pub bar_va: [6]u64
     pub bar_size: [6]u64
     pub cfg: [256]u8
+    /// IOMMU で DMA を閉じ込めたか（dma_pa はデバイスから見たアドレス = IOVA）
+    pub iommu: bool
     pub ndma: u64
     pub dma_slot: [64]u64
     pub dma_pa: [64]u64
 }
 
 pub fn empty_grant() -> Grant {
-    Grant { found: false, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 64], page_va: [0; 64], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64] }
+    Grant { found: false, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 64], page_va: [0; 64], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], iommu: false, ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64] }
 }
 
 /// BAR を渡す仮想アドレス（BAR ごとに 1 MiB）
@@ -315,6 +317,30 @@ fn take_device(dev: u64, func: u64, vector: u64, g: &mut Grant) -> bool {
         g.cfg[(i + 3) as usize] = ((w >> 24) & 0xFF) as u8
         i += 4
     }
+    true
+}
+
+/// IOSpace を作ってデバイスに割り当て、DMA 用メモリのページを IOVA 0x1000 から順にマップする（SR-03）。
+/// 0 番地は使わない（virtio はリングのアドレス 0 を「未設定」とみなす）。
+/// IOMMU がなければ false（デバイスは物理アドレスで DMA する）
+pub fn confine(g: &mut Grant) -> bool {
+    if !g.found || g.ndma == 0 { return false }
+    let ios = take()
+    if alloc_normal(kura_abi.OBJ_IO_SPACE, 0, ios) != kura_abi.OK { return false }
+    if inv.io_assign(kura_abi.SLOT_IO_SPACE, ios, g.dev * 8 + g.func) != kura_abi.OK {
+        inv.delete(ROOT_CN, ios)
+        return false
+    }
+    let mut k: u64 = 0
+    while k < g.ndma {
+        // マップ用の複製（元の Frame はサーバの空間へのマップに使う）
+        let c = take()
+        ok(inv.copy(ROOT_CN, c, ROOT_CN, g.dma_slot[k as usize], kura_abi.R_READ | kura_abi.R_WRITE), "copy dma frame")
+        ok(inv.io_map(ios, c, (k + 1) * 4096, 1), "map dma page into the IOSpace")
+        g.dma_pa[k as usize] = (k + 1) * 4096
+        k += 1
+    }
+    g.iommu = true
     true
 }
 
