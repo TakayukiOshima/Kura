@@ -150,7 +150,8 @@ HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
 def net_args():
     """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する"""
     return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % HTTP_PORT,
-            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]
+            "-device", "intel-iommu,intremap=off",
+            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on"]
 
 
 ECHO_TCP, ECHO_UDP = 17007, 17008
@@ -284,7 +285,8 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
             if not b:
                 break
             out += b
-            if not started and b"HTTPD: listening" in out:
+            # ネットワークの試験（I-1 で一度デバイスを壊し、N-7 で直す）が終わってから要求を送る
+            if not started and b"HTTPD: listening" in out and b"KTEST: N-7" in out:
                 started = True
                 import threading
                 threading.Thread(target=host_http_test, args=(report,), daemon=True).start()

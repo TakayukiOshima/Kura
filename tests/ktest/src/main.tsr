@@ -34,6 +34,7 @@ const CAP_NET_OUT: u64 = server.S_POLICY_CAPS + 8
 /// ネットドライバ（vnet）の Notification（badge 4 で異常終了させる）と、root task から見た vnet の番号（policy.toml の順）
 const CAP_VNET_CRASH: u64 = server.S_POLICY_CAPS + 9
 const VNET_ID: u64 = 5
+const CAP_VNET_ROGUE: u64 = server.S_POLICY_CAPS + 10
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
 const HOST: u64 = 0x0A00_0202
 const ECHO_TCP: u64 = 17007
@@ -551,6 +552,27 @@ fn net_tests() {
     }
     sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [us, 0, 0, 0]);
     result("N-6", ok6, "UDP datagram echoed by the host")
+
+    // I-1（SR-03）：ドライバに DMA 用メモリの外を DMA させる → IOMMU が拒み、フォールトが記録される（その後 N-7 の再起動で直る）
+    let i0 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
+    let f0 = i0.mr(2)
+    sys.signal(CAP_VNET_ROGUE);
+    let ti = sys.time_ns()
+    let mut i1 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
+    while i1.mr(2) == f0 && sys.time_ns() - ti < 3_000_000_000 {
+        busy_ns(5_000_000)
+        i1 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
+    }
+    io.puts("KTEST: I-1 IOMMU ")
+    io.puts(if i0.mr(1) == 1 { "on" } else { "off" })
+    io.puts(", DMA faults ")
+    io.dec(f0)
+    io.puts(" -> ")
+    io.dec(i1.mr(2))
+    io.puts(", last fault address ")
+    io.hex(i1.mr(3))
+    io.puts("\n")
+    result("I-1", i0.mr(1) == 1 && i1.mr(2) > f0 && i1.mr(3) == 0x1000_0000, "SR-03: the IOMMU blocks a device DMA outside the driver's IOSpace")
 
     // N-7（T-05 の NIC 版）：ネットドライバを強制終了 → root task が 1 秒以内に再起動し、TCP の通信が再開する
     let r0 = sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [VNET_ID, 0, 0, 0]).mr(1)

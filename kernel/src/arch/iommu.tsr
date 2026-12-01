@@ -1,0 +1,261 @@
+//! IOMMU（Intel VT-d）の DMA の再マップ（SR-03、詳細設計書 3.1 の IOSpace）。
+//! 起動時に ACPI の DMAR から再マップ装置を見つけ、ルート表とバス 0 のコンテキスト表を作って変換を有効にする。
+//! この時点ではどのデバイスにもコンテキストがないので、すべてのデバイスの DMA は拒否される（既定で全拒否）。
+//! IOSpace をデバイス（バス・デバイス・機能番号）に割り当てると、そのデバイスのコンテキストが IOSpace の第 2 段の
+//! ページテーブルを指す。IOSpace のアドレス空間（IOVA）は先頭 2 MiB（4 KiB のページ 512 枚）。
+
+use kura_kernel.mm.phys
+use kura_kernel.arch.acpi
+use kura_kernel.console
+use kura_abi.boot.Handoff
+
+/// IOSpace の DMA 窓の大きさ（ページ数）
+pub const WINDOW_PAGES: u64 = 512
+pub const MAX_SPACES: usize = 16
+
+// 再マップ装置のレジスタ
+const R_CAP: u64 = 0x08
+const R_ECAP: u64 = 0x10
+const R_GCMD: u64 = 0x18
+const R_GSTS: u64 = 0x1C
+const R_RTADDR: u64 = 0x20
+const R_CCMD: u64 = 0x28
+const R_FSTS: u64 = 0x34
+const GCMD_TE: u64 = 1 << 31
+const GCMD_SRTP: u64 = 1 << 30
+const GCMD_WBF: u64 = 1 << 27
+
+static mut ON: bool = false
+/// ホスト上の単体テスト：レジスタに触らず、表の操作だけを確かめる
+static mut SIMULATED: bool = false
+static mut REG: u64 = 0
+static mut CAPV: u64 = 0
+static mut ECAPV: u64 = 0
+/// 第 2 段のページテーブルの段数（3 なら 39 ビット、4 なら 48 ビット）
+static mut LEVELS: u64 = 3
+static mut KPHYS: u64 = 0
+static mut KVIRT: u64 = 0
+
+/// ルート表（バスごとに 16 バイト）とバス 0 のコンテキスト表（デバイス・機能ごとに 16 バイト）
+@align(4096)
+static mut ROOT_TBL: [512]u64 = [0; 512]
+@align(4096)
+static mut CTX0: [512]u64 = [0; 512]
+
+/// 割り当て済みの IOSpace（物理アドレス、0 なら空き）と世代（Frame のマップ情報が古くないかを確かめる）
+static mut SPACE_PA: [16]u64 = [0; 16]
+static mut SPACE_GEN: [16]u64 = [0; 16]
+
+/// 記録した DMA のフォールト（数、最後のアドレス、最後の情報：下位 16 ビット 送信元、23:16 理由、bit 24 読込み）
+pub static mut FAULTS: u64 = 0
+pub static mut LAST_FAULT_ADDR: u64 = 0
+pub static mut LAST_FAULT_INFO: u64 = 0
+
+pub fn on() -> bool {
+    // SAFETY: 起動時に一度だけ書かれ、以後はビッグカーネルロックの内側で読む（この module の static mut はすべて同じ）
+    unsafe { ON }
+}
+
+// SAFETY: REG は DMAR が示す再マップ装置のレジスタで、物理メモリの写像から読み書きする
+fn r32(off: u64) -> u64 { unsafe { std.intrinsics.volatile_load(phys.va(REG + off) as *const u32) as u64 } }
+// SAFETY: REG は DMAR が示す再マップ装置のレジスタで、物理メモリの写像から読み書きする
+fn w32(off: u64, v: u64) { unsafe { std.intrinsics.volatile_store(phys.va(REG + off) as *mut u32, v as u32) } }
+// SAFETY: REG は DMAR が示す再マップ装置のレジスタで、物理メモリの写像から読み書きする
+fn r64(off: u64) -> u64 { unsafe { std.intrinsics.volatile_load(phys.va(REG + off) as *const u64) } }
+// SAFETY: REG は DMAR が示す再マップ装置のレジスタで、物理メモリの写像から読み書きする
+fn w64(off: u64, v: u64) { unsafe { std.intrinsics.volatile_store(phys.va(REG + off) as *mut u64, v) } }
+
+/// カーネルイメージの中の静的な領域の物理アドレス（イメージは物理的に連続して置かれている）
+// SAFETY: KVIRT・KPHYS は起動時に一度だけ書かれる
+fn kpa(va: u64) -> u64 { unsafe { va - KVIRT + KPHYS } }
+
+fn wait_sts(bit: u64, set: bool) -> bool {
+    let mut i = 0
+    while i < 10_000_000 {
+        if (r32(R_GSTS) & bit != 0) == set { return true }
+        i += 1
+    }
+    false
+}
+
+/// コマンドを出す（GCMD は一度に 1 つ。有効になっている他のビットは保つ）
+fn command(bit: u64) -> bool {
+    let keep = r32(R_GSTS) & (GCMD_TE)
+    w32(R_GCMD, keep | bit)
+    if bit == GCMD_SRTP || bit == GCMD_WBF { return wait_sts(bit, bit == GCMD_SRTP) }
+    wait_sts(bit, true)
+}
+
+/// コンテキストのキャッシュと IOTLB をすべて無効にする
+fn invalidate_all() {
+    // SAFETY: 単体テストの設定でだけ書かれる
+    if unsafe { SIMULATED } { return }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
+        // 書込みバッファの掃き出しが要る装置（CAP.RWBF）
+        if CAPV & (1 << 4) != 0 {
+            w32(R_GCMD, (r32(R_GSTS) & GCMD_TE) | GCMD_WBF)
+            wait_sts(GCMD_WBF, false);
+        }
+    }
+    w64(R_CCMD, (1u64 << 63) | (1u64 << 61))
+    let mut i = 0
+    while i < 10_000_000 && r64(R_CCMD) & (1u64 << 63) != 0 { i += 1 }
+    // IOTLB のレジスタは ECAP.IRO × 16 の位置（+8 が IOTLB）
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    let iro = unsafe { ((ECAPV >> 8) & 0x3FF) * 16 }
+    w64(iro + 8, (1u64 << 63) | (1u64 << 60))
+    i = 0
+    while i < 10_000_000 && r64(iro + 8) & (1u64 << 63) != 0 { i += 1 }
+}
+
+/// DMAR を読んで再マップ装置を有効にする。装置がなければ false（DMA は制限されない）
+pub fn init(h: &Handoff) -> bool {
+    let t = acpi.find(h.rsdp_phys, "DMAR")
+    if t == 0 { return false }
+    let len = acpi.rd32(t + 4)
+    let mut off: u64 = 48
+    let mut base: u64 = 0
+    while off + 16 <= len {
+        let typ = (acpi.rd32(t + off) & 0xFFFF)
+        let l = (acpi.rd32(t + off) >> 16) & 0xFFFF
+        if l < 4 { break }
+        // DRHD（再マップ装置）。最初のものを使う（QEMU は INCLUDE_PCI_ALL の 1 台）
+        if typ == 0 && base == 0 { base = acpi.rd64(t + off + 8) }
+        off += l
+    }
+    if base == 0 { return false }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
+        REG = base
+        KPHYS = h.kernel_phys
+        KVIRT = h.kernel_virt
+        CAPV = r64(R_CAP)
+        ECAPV = r64(R_ECAP)
+        let sagaw = (CAPV >> 8) & 0x1F
+        if sagaw & 2 != 0 { LEVELS = 3 } else if sagaw & 4 != 0 { LEVELS = 4 } else { return false }
+        // ルート表：バス 0 だけがコンテキスト表を持つ（他のバスのデバイスの DMA はすべて拒否）
+        ROOT_TBL[0] = kpa(&CTX0 as *const [512]u64 as u64) | 1
+        ROOT_TBL[1] = 0
+    }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    w64(R_RTADDR, kpa(unsafe { &ROOT_TBL } as *const [512]u64 as u64))
+    if !command(GCMD_SRTP) { return false }
+    invalidate_all()
+    if !command(GCMD_TE) { return false }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe { ON = true }
+    console.puts("kura: IOMMU (VT-d) at ")
+    console.hex(base)
+    console.puts(": DMA remapping on, ")
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    console.dec(unsafe { LEVELS })
+    console.puts("-level tables, all devices blocked until assigned")
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    if unsafe { ECAPV } & 1 == 0 { console.puts(" (non-coherent walks: table updates need cache flushes)") }
+    console.puts("\n")
+    true
+}
+
+/// IOSpace（物理アドレス sp、16 KiB：4 枚の表）をバス 0 のデバイス devfn に割り当てる。戻り値は番号（失敗なら None）
+pub fn assign(sp: u64, devfn: u64) -> Option[u64] {
+    if !on() || devfn > 255 { return None }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
+        if CTX0[(devfn * 2) as usize] & 1 != 0 { return None }
+        let mut idx: usize = 0
+        while idx < MAX_SPACES && SPACE_PA[idx] != 0 { idx += 1 }
+        if idx == MAX_SPACES { return None }
+        // 表をつなぐ：4 段なら 0 → 1 → 2 → 3、3 段なら 1 → 2 → 3。窓は先頭 2 MiB（表 3 の 512 項目）
+        let top = if LEVELS == 4 { sp } else { sp + 4096 }
+        if LEVELS == 4 { phys.wr64(sp, (sp + 4096) | 3) }
+        phys.wr64(sp + 4096, (sp + 8192) | 3)
+        phys.wr64(sp + 8192, (sp + 12288) | 3)
+        SPACE_PA[idx] = sp
+        // コンテキスト：上位 64 ビットに番地幅（1 = 39 ビット、2 = 48 ビット）とドメイン番号（idx + 1）、下位に表と有効の印
+        let aw: u64 = if LEVELS == 4 { 2 } else { 1 }
+        CTX0[(devfn * 2 + 1) as usize] = aw | (((idx as u64) + 1) << 8)
+        CTX0[(devfn * 2) as usize] = top | 1
+        invalidate_all()
+        Some(idx as u64)
+    }
+}
+
+/// 割当てを外す（IOSpace の破棄）。デバイスの DMA は再び拒否される
+pub fn unassign(idx: u64, devfn: u64) {
+    if !on() || idx as usize >= MAX_SPACES { return }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
+        CTX0[(devfn * 2) as usize] = 0
+        CTX0[(devfn * 2 + 1) as usize] = 0
+        SPACE_PA[idx as usize] = 0
+        SPACE_GEN[idx as usize] = (SPACE_GEN[idx as usize] + 1) & 0x7FF_FFFF
+    }
+    invalidate_all()
+}
+
+/// 単体テスト用：装置なしで有効にする（3 段の表）
+pub fn enable_for_test() {
+    // SAFETY: テストは 1 件ずつ別プロセスで動く
+    unsafe {
+        ON = true
+        SIMULATED = true
+        LEVELS = 3
+    }
+}
+
+// SAFETY: ビッグカーネルロックの内側
+pub fn gen(idx: u64) -> u64 { unsafe { SPACE_GEN[(idx as usize) % MAX_SPACES] } }
+
+/// IOSpace idx の page 番目（IOVA = page × 4 KiB）に物理ページ pa をマップする
+pub fn map(idx: u64, page: u64, pa: u64, write: bool) -> u64 {
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    let sp = unsafe { SPACE_PA[(idx as usize) % MAX_SPACES] }
+    if sp == 0 { return kura_abi.E_INVALID_CAPABILITY }
+    if page >= WINDOW_PAGES { return kura_abi.E_RANGE }
+    let e = sp + 12288 + page * 8
+    if phys.rd64(e) & 3 != 0 { return kura_abi.E_DELETE_FIRST }
+    phys.wr64(e, pa | 1 | if write { 2 } else { 0 })
+    invalidate_all()
+    kura_abi.OK
+}
+
+/// マップを外す（世代が古い・別のページが入っているなら何もしない）
+pub fn unmap(idx: u64, g: u64, page: u64, pa: u64) {
+    let i = (idx as usize) % MAX_SPACES
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    let sp = unsafe { SPACE_PA[i] }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    if sp == 0 || unsafe { SPACE_GEN[i] } != g || page >= WINDOW_PAGES { return }
+    let e = sp + 12288 + page * 8
+    if phys.rd64(e) & 0x000F_FFFF_FFFF_F000 == pa {
+        phys.wr64(e, 0)
+        invalidate_all()
+    }
+}
+
+/// フォールト記録レジスタを読んで数え、消す
+pub fn collect_faults() {
+    if !on() { return }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
+        let fro = ((CAPV >> 24) & 0x3FF) * 16
+        let nfr = ((CAPV >> 40) & 0xFF) + 1
+        let mut k: u64 = 0
+        while k < nfr {
+            let hi = r64(fro + k * 16 + 8)
+            if hi & (1u64 << 63) != 0 {
+                FAULTS += 1
+                LAST_FAULT_ADDR = r64(fro + k * 16) & !0xFFF
+                LAST_FAULT_INFO = (hi & 0xFFFF) | (((hi >> 32) & 0xFF) << 16) | (((hi >> 62) & 1) << 24)
+                // F ビットに 1 を書いて消す
+                w32(fro + k * 16 + 12, 1u64 << 31)
+            }
+            k += 1
+        }
+        // 主フォールトのあふれ（PFO）を消す
+        w32(R_FSTS, r32(R_FSTS) & 1)
+    }
+}
+
+use kura_abi

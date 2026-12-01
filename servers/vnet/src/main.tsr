@@ -157,8 +157,9 @@ extern "C" fn _start(info: u64) -> ! {
     if feat_hi & 1 == 0 || feat_lo & (1 << 5) == 0 { fail("device lacks VERSION_1 or MAC") }
     w32(common + 0x08, 0)
     w32(common + 0x0C, 1 << 5)
+    // VIRTIO_F_ACCESS_PLATFORM（bit 33）：デバイスの DMA は IOMMU を通る（DMA 用メモリのアドレスは IOVA）。出されていれば受ける
     w32(common + 0x08, 1)
-    w32(common + 0x0C, 1)
+    w32(common + 0x0C, 1 | (feat_hi & 2))
     w8(common + 0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK)
     if r8(common + 0x14) & ST_FEATURES_OK == 0 { fail("features not accepted") }
     // MSI-X の表の 0 番：このコアの Local APIC へ、root task が割り当てたベクタで届ける
@@ -279,6 +280,17 @@ extern "C" fn _start(info: u64) -> ! {
         // 割込み（badge 1）か、ネットワークサーバからの送信の知らせ（badge 2）を待つ
         let (_, bits) = sys.wait(server.S_NTFN)
         if bits & 2 != 0 { pending = 1 }
+        if bits & 8 != 0 && tx_free != 0 {
+            // 結合テスト（SR-03）：DMA 用メモリの外（IOVA 0x1000_0000、IOMMU がなければ物理メモリの 256 MiB の位置）を読む送信をデバイスに
+            // 渡す。IOMMU が読みを拒み、フォールトが記録される（デバイスは壊れた状態になり、再起動で直す）
+            let mut slot: u64 = 0
+            while tx_free & (1u64 << slot) == 0 { slot += 1 }
+            qs[1].set_desc(slot, 0x1000_0000, 64, 0)
+            qs[1].push(slot)
+            tx_free &= !(1u64 << slot)
+            qs[1].kick()
+            io.puts("vnet: test: gave the device a DMA descriptor outside its IOSpace\n")
+        }
         if bits & 4 != 0 {
             // 結合テスト（T-05）：異常終了して root task に再起動させる（policy で ktest だけが badge 4 で signal できる）
             io.puts("vnet: crashing on request (null pointer write)\n")

@@ -46,10 +46,10 @@ Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動デ�
 結合テストでは、Linux の静的な実行ファイル（`tests/linux/hello.c` を clang でビルドしたもの）を Linux 互換レイヤの上で動かし、`LINUX-TEST: done, 0 failure(s)` で終わることも確かめる。
 同じ実行ファイルは Linux の上でもそのまま動く（`/srv/www/index.html` を用意して実行する）。
 
-ネットワークは QEMU のユーザネットワーク（10.0.2.0/24）と virtio-net（`disable-legacy=on`）で、ホストの 127.0.0.1:18080（環境変数 `KURA_HTTP_PORT`）を
+ネットワークは QEMU のユーザネットワーク（10.0.2.0/24）と virtio-net（`disable-legacy=on,iommu_platform=on`）、IOMMU は QEMU の `intel-iommu`（VT-d）で、ホストの 127.0.0.1:18080（環境変数 `KURA_HTTP_PORT`）を
 ゲストの 80 番へ転送する。結合テストでは Linux の HTTP サーバ（`tests/linux/httpd.c`）が 80 番で待ち、`tools/kura.py` がホストから
 `index.html`・256 KiB の `big.bin`・4 本の同時要求・存在しないファイルを要求して内容を確かめる（`HOST-HTTP: PASS`）。
-ポリシーの、デバイスに関わるキー：`pci = "1af4:1041"`（そのサーバに PCI デバイスを渡す）、`dma_kib`（DMA 用メモリ。物理アドレスは ServerInfo で渡す）、
+ポリシーの、デバイスに関わるキー：`pci = "1af4:1041"`（そのサーバに PCI デバイスを渡す）、`dma_kib`（DMA 用メモリ。IOMMU があれば root task がそのデバイス専用の IOSpace にマップし、デバイスから見たアドレス（IOVA）を ServerInfo で渡す）、
 caps の `kind = "notification"`（相手のサーバの Notification への signal 権、badge 付き）と `kind = "shared"`（相手のサーバの DMA 用メモリを自分の空間にもマップする）。
 ゲストからの外向きの試験の相手として、`tools/kura.py` はホストの 17007 番（TCP）・17008 番（UDP）でエコーサーバを動かす。
 
@@ -63,13 +63,13 @@ QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`p
 | ディレクトリ | 内容 | 行数（Tsurugi） |
 |---|---|---|
 | `abi/` | syscall 番号・エラーコード・ラベル・BootInfo・initrd と署名の形式・ELF 読み取り（カーネルとユーザ空間で共有、LR-09） | 550 |
-| `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 4,452（うちテスト 260）＋ asm 769 |
+| `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 4,832（うちテスト 233）＋ asm 769 |
 | `boot/` | UEFI ブートローダ | 586 |
 | `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 検証（カーネルには入れない、SR-09） | 735 |
 | `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力） | 530 |
 | `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動・PCI デバイスの割当て `root/src/dev.tsr`） | 1,210 |
 | `servers/net` | TCP/IP スタック：Ethernet・ARP・IPv4・ICMP・UDP・TCP・DHCP クライアント、ソケットの権限検査、ループバック | 1,597 |
-| `servers/vnet` | virtio-net ドライバ（virtio 1.0 の PCI、MSI-X、DMA 用メモリの共有でゼロコピー） | 289 |
+| `servers/vnet` | virtio-net ドライバ（virtio 1.0 の PCI、MSI-X、VIRTIO_F_ACCESS_PLATFORM、DMA 用メモリの共有でゼロコピー） | 300 |
 | `servers/` の他 | audit・fs・keys・drv | 397 |
 | `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する） | 1,785 |
 | `tests/ktest` | 結合テスト | 751 |
@@ -77,7 +77,7 @@ QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`p
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
 | `tools/kura.py` | ビルド・イメージ作成・署名・QEMU 実行・テスト判定 | — |
 
-カーネルの特権コードは約 4,200 行（目標 15,000 行以下）。unsafe は 143 箇所すべてに `// SAFETY:` の根拠があり（`tsr audit`）、
+カーネルの特権コードは約 4,600 行（目標 15,000 行以下）。unsafe は 166 箇所すべてに `// SAFETY:` の根拠があり（`tsr audit`）、
 `arch/`・`mm/phys` などハードウェアとアセンブリの境界に閉じ込めています（LR-02）。
 
 ## 結合テストの結果（詳細設計書 10.3）
@@ -121,10 +121,11 @@ SMP の試験（FR-10）：
 | N-4 | 待受のないポートへの接続 | 合格（RST で拒まれ、ERR になる） |
 | N-5 | 外への接続を許されていない送信権での接続 | 合格（PermissionDenied、監査に記録） |
 | N-6 | UDP（一時ポートから送り、ホストのエコーを受ける） | 合格 |
+| I-1 | ドライバにわざと DMA 用メモリの外（IOVA 0x1000_0000）を読む送信を渡させる（SR-03） | 合格（IOMMU が拒んでフォールトを記録。アドレスと数を root task 経由で確認。壊れたデバイスは N-7 の再起動で直る） |
 | N-7 | virtio-net ドライバの強制終了（T-05 の NIC 版） | 合格（root task が DMA を止めて再起動し、ドライバはデバイスを初期化し直す。TCP は再送で回復） |
 | T-12-HTTP | ホストからゲストの HTTP サーバへ（ポート転送） | 合格（`HOST-HTTP: PASS`） |
 
-カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification など 10 件が合格。
+カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification・IOSpace（割当て・マップ・世代による古い Unmap の無視）など 11 件が合格。
 
 ## 要件の実装状況
 
@@ -152,7 +153,7 @@ SMP の試験（FR-10）：
 | FR-27 | △ | 監査ログの収集のみ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
 | SR-02 | ○ | 各サーバは別アドレス空間・別 CSpace。ドライバの異常終了は他に波及しない（T-05） |
-| SR-03 | × | IOMMU（IOSpace の MapDMA は IllegalOperation を返す）。代わりに、ドライバが DMA に使えるのは root task が渡したページだけという約束と、ドライバを止めるときに root task がバスマスタを切ることで、解放したメモリへの DMA を防ぐ（悪意あるデバイス・ドライバは防げない） |
+| SR-03 | △ | Intel VT-d（`kernel/src/arch/iommu.tsr`）。カーネルは起動時に DMA の再マップを有効にし、割り当てのないデバイスの DMA はすべて拒否する。IOSpace（デバイス 1 台分の DMA 空間、IOVA 0〜2 MiB）を root task がデバイスに割り当て、ドライバの DMA 用メモリだけをマップする（I-1 で確認）。ドライバを止める間はバスマスタも切る。AMD-Vi・SMMU、割込みの再マップ、バス 0 以外のデバイス、ページテーブルのキャッシュの掃き出し（非コヒーレントな装置）は未対応 |
 | SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
 | SR-05 | × | CET（言語側のコード生成オプションが必要） |
 | SR-06 | △ | ユーザへ戻る前の verw（CPU バッファの消去）。KPTI・IBRS は未実装 |
@@ -177,7 +178,9 @@ SMP の試験（FR-10）：
 | Linux の syscall の捕捉 | 互換レイヤが syscall 命令を捕捉する | カーネルはスレッドごとの「外部 ABI」の印（TCB の SetForeignAbi）を見て、その syscall を解釈せずに全引数付きのフォールト（L_FAULT_SYSCALL）として同じアドレス空間の互換レイヤのスレッドへ送り、返信の MR0 を戻り値にする | カーネルに Linux 固有のコードを置かずに捕捉できる |
 | ソケットのデータ | 共有リング | アプリとネットワークサーバの間は IPC バッファ（1 回 928 バイトまで）。ドライバとネットワークサーバの間は、ドライバの DMA 用メモリを共有し、IPC では番号と長さだけを渡す | アプリ側の共有リングは今後 |
 | ドライバとネットワークサーバ | ネットドライバへの Endpoint | 呼ぶのはいつもドライバ（受信の受け渡し・送信の引取り）。ネットワークサーバは送るものができたらドライバの Notification を signal するだけで、ドライバを待たない | 互いに Call しあう行き詰まりを作らない |
-| DMA | IOMMU の IOSpace に MapDMA | Frame の物理アドレス（Frame の GetAddress）を使う。root task がドライバの DMA 用メモリを持ち続け、再起動のたびに同じページを渡す | QEMU の既定の構成に IOMMU がないため。SR-03 は未達 |
+| DMA | IOSpace に MapDMA（ドライバが DMA 範囲を設定する） | root task が IOSpace を作ってデバイスに割り当て（IOSpace の Assign、制御用の IOSpace で）、ドライバの DMA 用メモリを MapDMA してから IOVA をドライバに渡す。ドライバ自身は IOSpace を持たない。IOMMU がなければ物理アドレス（Frame の GetAddress）に戻し、警告を出す | ドライバが DMA の範囲を広げられないようにする（権限を最小にする）。DMA 用メモリは root task が持ち続け、再起動しても同じマップのまま |
+| IOSpace の大きさ | （記載なし） | 16 KiB（第 2 段の表 4 枚）。IOVA は 0〜2 MiB（4 KiB のページ 512 枚）、0 番地は使わない | 表の割当てを IOSpace の retype だけで済ませる（カーネルは動的に確保しない）。virtio はリングのアドレス 0 を「未設定」とみなす |
+| IOSpace の割当て | ケイパビリティの word1 が PCI の番号 | 未割当ての IOSpace を Untyped から retype し、制御用の IOSpace（root の SLOT_IO_SPACE）の Assign でバス 0 の devfn に結び付ける。元のケイパビリティを消すとコンテキストを消し、そのデバイスの DMA は再び拒否される | 番号を決める権限を root task だけに置く |
 | PCI の構成空間 | （記載なし） | root task だけが ECAM を触り、BAR の大きさを測ってその範囲のデバイス Untyped から Frame を切り出す。ドライバには構成空間の写しを渡す | ドライバが BAR を通常メモリに向けて DMA の制限を破ることを防ぐ |
 | デバイス領域の Untyped | PCI の MMIO 窓 | メモリマップの RAM 以外の物理アドレス全体（4 GiB 未満の窓と、64 ビットの窓）。デバイス Untyped はより小さいデバイス Untyped に分けられる | 64 ビットの BAR（OVMF は virtio の BAR を 0xC0_0000_0000 に置く）を扱うため |
 | SMP の同期 | （記載なし） | 他のコアへの TLB の消去・スレッドからの退避の要求は、相手がロック待ちの間にも処理し、要求元はロックを持ったまま完了を待つ | ロックを持ったまま他のコアを待っても行き詰まらない（TLA+ の KuraSmpSync で検査） |
@@ -194,7 +197,7 @@ SMP の試験（FR-10）：
 
 ## 今後の作業
 
-性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、KPTI と PCID、IOMMU（VT-d）による DMA の制限、
+性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、KPTI と PCID、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
 virtio-blk、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
 Linux 互換（nginx の実測による syscall の確定、UDP ソケット、glibc / musl の動的リンク、シグナルの配送）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
 

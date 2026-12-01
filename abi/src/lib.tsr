@@ -90,6 +90,7 @@ pub fn object_size_bits(t: u64, size_bits: u64) -> u64 {
         OBJ_VSPACE => 12
         OBJ_PAGE_TABLE => 12
         OBJ_FRAME => size_bits
+        OBJ_IO_SPACE => 14
         _ => 0
     }
 }
@@ -134,6 +135,15 @@ pub const L_IRQ_SET_NOTIFICATION: u64 = 0x51
 pub const L_IRQ_ACK: u64 = 0x52
 pub const L_IO_MAP_DMA: u64 = 0x60
 pub const L_IO_UNMAP_DMA: u64 = 0x61
+/// IOSpace の割当て（制御用の IOSpace、root task の SLOT_IO_SPACE だけが持つ）：caps0 未割当ての IOSpace、MR0 デバイス（バス 0 の devfn = デバイス × 8 + 機能）
+pub const L_IO_ASSIGN: u64 = 0x62
+/// DMA のフォールト（制御用の IOSpace）→ MR0 数、MR1 最後の情報（下位 16 ビット 送信元、23:16 理由、bit 24 読込み）、MR2 最後のアドレス
+pub const L_IO_FAULTS: u64 = 0x63
+/// IOSpace のケイパビリティの word1：割当て済みの印、制御用の印（下位 8 ビットは devfn、15:8 は番号）
+pub const IOS_BOUND: u64 = 1 << 32
+pub const IOS_CONTROL: u64 = 1 << 33
+/// IOSpace の DMA 窓（IOVA 0 から 2 MiB）
+pub const IOS_WINDOW: u64 = 0x20_0000
 
 /// Frame Map の権限（6.3）
 pub const MAP_R: u64 = 0
@@ -325,6 +335,8 @@ pub const BLK_WRITE: u64 = 0x501
 pub const ROOT_EXIT: u64 = 0x600
 /// root task への問い合わせ：サーバの再起動回数（結合テスト T-05 用）
 pub const ROOT_STATUS: u64 = 0x601
+/// root task への問い合わせ：IOMMU の状態 → MR1 有効なら 1、MR2 DMA のフォールトの数、MR3 最後のフォールトのアドレス
+pub const ROOT_IOMMU_STATUS: u64 = 0x602
 
 /// 監査イベント種別
 pub const AUD_PERMISSION_DENIED: u64 = 1

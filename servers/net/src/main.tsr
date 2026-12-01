@@ -16,7 +16,12 @@ use kura_net.sock.s
 use kura_net.tcp
 
 @panic_handler
-fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+fn on_panic(msg: &str, loc: &str) -> ! {
+    io.puts("net: panic at ")
+    io.puts(loc)
+    io.puts("\n")
+    rt.die(msg)
+}
 
 fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 

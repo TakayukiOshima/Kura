@@ -532,6 +532,19 @@ extern "C" fn _start(bootinfo: u64) -> ! {
                 io.puts(" (MSI-X vector ")
                 io.hex(0x40 + i)
                 io.puts(")\n")
+                if dev.confine(g) {
+                    io.puts("root: IOMMU: ")
+                    io.put_bytes(sp.name)
+                    io.puts("'s device can reach only its ")
+                    io.dec(g.ndma)
+                    io.puts(" DMA pages (IOVA 0x1000-")
+                    io.hex((g.ndma + 1) * 4096)
+                    io.puts(")\n")
+                } else if g.ndma > 0 {
+                    io.puts("root: warning: no IOMMU; ")
+                    io.put_bytes(sp.name)
+                    io.puts("'s device can DMA anywhere (SR-03 not met)\n")
+                }
             } else {
                 io.puts("root: PCI device for ")
                 io.put_bytes(sp.name)
@@ -603,9 +616,12 @@ extern "C" fn _start(bootinfo: u64) -> ! {
         if label == kura_abi.ROOT_STATUS {
             let id = r.mr(0)
             if id >= 1 && id <= n as u64 { out = [kura_abi.OK, restarts[(id - 1) as usize], 0, 0] }
+        } else if label == kura_abi.ROOT_IOMMU_STATUS {
+            let (e, n2, _, addr) = inv.io_faults(kura_abi.SLOT_IO_SPACE)
+            out = [kura_abi.OK, if e == kura_abi.OK { 1 } else { 0 }, n2, addr]
         } else if label == kura_abi.ROOT_EXIT {
             out = [kura_abi.OK, 0, 0, 0]
         }
-        r = sys.reply_recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY, 0, 2, out)
+        r = sys.reply_recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY, 0, 4, out)
     }
 }
