@@ -253,6 +253,13 @@ pub fn rdtsc() -> u64 {
     unsafe { asm("rdtsc\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},~{rdx}") }
 }
 
+/// このスレッドが動いているコアの Local APIC ID（CPUID 1 の EBX 31:24。ユーザモードでも読める）
+pub fn apic_id() -> u64 {
+    // SAFETY: cpuid は副作用のない命令。RBX は退避して使う
+    let b = unsafe { asm("movq %rbx, %rsi\n cpuid\n xchgq %rbx, %rsi", "={rsi},{rax},{rcx},~{rdx}", 1u64, 0u64) }
+    (b >> 24) & 0xFF
+}
+
 pub fn halt(code: u64) -> ! {
     let mut r = Regs.new(kura_abi.SYS_DEBUG_HALT, code, 0)
     loop { syscall(&mut r) }

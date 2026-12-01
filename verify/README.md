@@ -27,6 +27,7 @@ java -cp tla2tools.jar tlc2.TLC -workers 4 KuraCap
 | 仕様 | 性質 | 結果（TLC） |
 |---|---|---|
 | `tla/KuraCap.tla` | Mint・Delete・Revoke を任意の順で：権限が増えない、親は生きている、Revoke 後に子孫なし | 8,779 状態、違反なし |
+| `tla/KuraSmpSync.tla` | ビッグカーネルロックとスレッドの退避の要求：行き詰まらない、解放した TCB をどのコアも使わない、ロックは 1 コアだけ（3 コア・2 スレッド） | 728 状態、違反なし。要求元が待たずに解放する誤った版では NoUseAfterFree の違反を検出する |
 | `tla/KuraIpcTimeout.tla` | 期限切れのスレッドだけが Timeout で起き、待ち行列とタイムアウト待ちの両方から外れる | 2,474 状態、違反なし |
 
 ## 未着手

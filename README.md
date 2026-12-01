@@ -42,6 +42,8 @@ python3 tools/kura.py test-unsigned
 Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `keys/` に作られ、
 公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
 
+QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。サーバを動かすコアは `policy.toml` の `core` で指定する。
+
 単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
 形式検証：`python3 verify/z3/check.py`、TLA+ は `verify/README.md` を参照。
 
@@ -65,7 +67,7 @@ Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動デ�
 
 ## 結合テストの結果（詳細設計書 10.3）
 
-QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して全件合格。
+QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件合格（1・2・8 コアでも合格。1 コアでは SMP の試験を飛ばす）。
 
 | ID | 内容 | 結果 |
 |---|---|---|
@@ -81,7 +83,18 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
 | T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤが未実装） |
-| T-13 | 64 コア・2 NUMA ノード | 未実施（SMP が未実装） |
+| T-13 | 64 コア・2 NUMA ノード | 一部（下の S-1〜S-6 で 8 コアまでを確認。NUMA は未対応） |
+
+SMP の試験（FR-10）：
+
+| ID | 内容 | 結果 |
+|---|---|---|
+| S-1 | 各コアに置いたスレッドが同時に動く | 合格（コアごとに別の APIC ID、ktest は core 0 で計算を続けたまま） |
+| S-2 | 別のコアで動いているスレッドを Suspend | 合格（直ちに止まり、Resume で再開） |
+| S-3 | 動いているスレッドの SetAffinity | 合格（別のコアへ移り、APIC ID が変わる） |
+| S-4 | コアをまたぐ Call / ReplyRecv | 合格（2,000 往復とも正しい） |
+| S-5 | 別のコアで読み続けているページの Unmap | 合格（TLB シュートダウンにより直ちに読めなくなる） |
+| S-6 | 別のコアで動いている最中のスレッドを Untyped ごと消し、メモリを再利用 | 合格（退避の要求により、解放後のメモリに書き込まれない） |
 
 カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification など 10 件が合格。
 
@@ -93,14 +106,14 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 |---|---|---|
 | FR-01 | △ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。UEFI Secure Boot でのローダ自身の検証と TPM は未対応 |
 | FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
-| FR-03 | △ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）。複数コアは未対応 |
+| FR-03 | ○ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）、CPU アフィニティの指定（policy.toml の core、TCB の SetAffinity） |
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
 | FR-05 | ○ | 4 KiB / 2 MiB ページ、ページテーブル操作、Frame の受け渡しによる共有メモリ、ページフォールトの fault_handler への転送 |
 | FR-06 | ○ | カーネルは起動後に動的確保をしない（オブジェクトはすべて Untyped から retype）。言語側で `std = "core"` によりヒープを禁止 |
 | FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成できるが、サーバ間の大きなデータは現状 IPC バッファで運ぶ |
 | FR-08 | △ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。実デバイスのドライバはない |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
-| FR-10 | × | コアごとのデータ構造（最大 64）は用意済み。AP の起動と NUMA は未実装 |
+| FR-10 | △ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA を考慮した配置は未実装 |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | × | virtio・NVMe ドライバ |
@@ -133,6 +146,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 
 | 項目 | 設計書 | この実装 | 理由 |
 |---|---|---|---|
+| SMP の同期 | （記載なし） | 他のコアへの TLB の消去・スレッドからの退避の要求は、相手がロック待ちの間にも処理し、要求元はロックを持ったまま完了を待つ | ロックを持ったまま他のコアを待っても行き詰まらない（TLA+ の KuraSmpSync で検査） |
 | CDT の下位ビット | prev の bit0 revocable、next の bit0 first_badged | prev・next の下位 5 ビットずつに CDT 上の深さ（10 ビット） | 深さがあれば子孫の範囲が「直後の、深さが大きい並び」で決まり、revoke と検証（cdt_insert_remove）が単純になる。追加メモリなしは同じ |
 | 子孫のある Delete | （記載なし） | RevokeFirst を返す | 「最後の参照」の判定を局所的にし、ゾンビ状態を作らない |
 | Frame Map の権限 | すべて Write | R は Read、RW は Write、RX は Execute | 読取専用で渡した Frame を受け手がマップできるようにする（基本設計書 5.4） |
@@ -145,7 +159,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 
 ## 今後の作業
 
-SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、virtio-net / virtio-blk のドライバと TCP/IP スタック、
+NUMA を考慮したメモリ配置、性能測定に応じたロックの細分化（PR-10）、KPTI と PCID、IOMMU、virtio-net / virtio-blk のドライバと TCP/IP スタック、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
 
 ## 履歴

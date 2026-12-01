@@ -11,6 +11,7 @@ use kura_kernel.sched.sched
 use kura_kernel.arch.cpu
 use kura_kernel.arch.apic
 use kura_kernel.arch.gdt
+use kura_kernel.arch.smp
 use kura_kernel.invoke
 use kura_kernel.audit
 use kura_kernel.console
@@ -27,8 +28,8 @@ pub static mut CLEAN_FPU: [64]u64 = [0; 64]
 /// デバッグ用 syscall を使えるか（リリースでは無効にできる、FR-11）
 pub static mut DEBUG_SYSCALLS: bool = true
 
-/// このコアの番号（現在は1コアで動かす。SMP では GS のコア番号を読む）
-pub fn this_core() -> u64 { 0 }
+/// このコアの番号（GS のコアごとの領域から読む）
+pub fn this_core() -> u64 { smp.this_core() }
 
 /// カーネルに入った時刻で、現在のスレッドの予算を消費する（7.2）
 fn enter(ci: u64) -> u64 {
@@ -71,6 +72,8 @@ fn fastpath_target(ci: u64, tp: u64, ep: u64, now: u64) -> u64 {
 /// syscall の処理（entry.S から呼ばれる。レジスタは現在の TCB に保存済み）
 @export
 extern "C" fn kura_syscall() {
+    // ビッグカーネルロック（kura_prepare_return がユーザへ戻る直前に放す）
+    smp.lock()
     let ci = this_core()
     let now = enter(ci)
     let tp = sched.core(ci).current
@@ -226,6 +229,12 @@ fn device_irq(v: u64, now: u64) {
 /// ユーザ空間で起きた割込み・例外
 @export
 extern "C" fn kura_user_trap(vec: u64, err: u64, cr2: u64) {
+    // 同期の要求（TLB の消去・スレッドからの退避）はロックを取る前に処理する（要求元はロックを持ったまま待っている）
+    if vec == smp.SYNC_VECTOR {
+        smp.service()
+        apic.eoi()
+    }
+    smp.lock()
     let ci = this_core()
     let now = enter(ci)
     let tp = sched.core(ci).current
@@ -256,13 +265,27 @@ extern "C" fn kura_user_trap(vec: u64, err: u64, cr2: u64) {
 /// カーネル内での割込み・例外（アイドル中の割込みは処理して戻る。それ以外は不変条件の破れとして停止する）
 @export
 extern "C" fn kura_kernel_trap(vec: u64, err: u64, frame: u64, cr2: u64) {
+    // 他のコアのパニックで送られた NMI：止まる
+    if vec == 2 && smp.panicking() { cpu.hlt_forever() }
+    if vec == smp.SYNC_VECTOR {
+        smp.service()
+        apic.eoi()
+        return
+    }
     if vec >= 32 {
-        let now = cpu.rdtsc()
-        if vec >= 0x30 && vec <= 0xEF { device_irq(vec, now) }
+        // アイドル中（ロックを放して待っている間）の割込み
+        if vec >= 0x30 && vec <= 0xEF {
+            smp.lock()
+            device_irq(vec, cpu.rdtsc())
+            smp.send_kicks()
+            smp.unlock()
+        }
         if vec != apic.SPURIOUS_VECTOR { apic.eoi() }
         return
     }
+    smp.stop_others()
     console.puts("\nKURA PANIC: exception in kernel mode\n")
+    console.kv("core", this_core())
     console.kv("vector", vec)
     console.kv("error", err)
     console.kv("cr2", cr2)
@@ -284,7 +307,7 @@ extern "C" fn kura_kernel_trap(vec: u64, err: u64, frame: u64, cr2: u64) {
 fn switch_fpu(ci: u64, next: u64) {
     let c = sched.core(ci)
     if c.fpu_owner == next { return }
-    if c.fpu_owner != 0 { cpu.fxsave(phys.va(c.fpu_owner + types.TCB_FPU_OFFSET)) }
+    save_fpu(ci)
     let t = tcb(next)
     if t.fpu_valid == 0 {
         // SAFETY: CLEAN_FPU は起動時に書いた 512 バイトの領域
@@ -294,6 +317,16 @@ fn switch_fpu(ci: u64, next: u64) {
     }
     cpu.fxrstor(phys.va(next + types.TCB_FPU_OFFSET))
     c.fpu_owner = next
+}
+
+/// このコアの FPU の内容を持ち主の TCB へ退避する。スレッドが別のコアへ移っても最新の状態を復元できるよう、
+/// スレッドがこのコアから離れるたびに退避する
+fn save_fpu(ci: u64) {
+    let c = sched.core(ci)
+    if c.fpu_owner != 0 {
+        cpu.fxsave(phys.va(c.fpu_owner + types.TCB_FPU_OFFSET))
+        c.fpu_owner = 0
+    }
 }
 
 /// ユーザへ戻る直前：期限切れ・補充を処理し、次に動かすスレッドを決め、アドレス空間を切り替える。戻り値は TCB の仮想アドレス
@@ -307,6 +340,12 @@ extern "C" fn kura_prepare_return() -> u64 {
         ipc.expire_timeouts(ci, now)
         sched.release_due(ci, now)
         let c = sched.core(ci)
+        let cur = c.current
+        if cur != 0 && tcb(cur).affinity as u64 != ci {
+            // 別のコアへ移すよう設定された（SetAffinity）：そのコアのキューへ入れる
+            c.current = 0
+            if tcb(cur).state == kura_abi.TS_READY { sched.make_ready(cur, now) }
+        }
         let cur = c.current
         if cur != 0 {
             let t = tcb(cur)
@@ -330,12 +369,21 @@ extern "C" fn kura_prepare_return() -> u64 {
                 nxt = sched.pick_next(ci)
             }
             if nxt == 0 {
-                // アイドル：次の時刻にタイマを掛けて割込みを待つ
+                // アイドル：FPU を退避し、カーネルの表に切り替えて（VSpace の解放に備える）、ロックを放して割込みを待つ
+                save_fpu(ci)
+                if smp.cur_vs() != 0 {
+                    // SAFETY: KERNEL_CR3 は有効な最上位ページテーブル
+                    cpu.write_cr3(unsafe { smp.KERNEL_CR3 })
+                    smp.set_cur_vs(0)
+                }
                 apic.set_deadline(sched.next_deadline(ci, now))
+                smp.send_kicks()
+                smp.unlock()
                 let t0 = cpu.rdtsc()
                 // SAFETY: entry.S の kura_idle_wait は sti; hlt; cli だけを行う
                 unsafe { kura_idle_wait() }
-                c.idle_ticks += cpu.rdtsc() - t0
+                smp.lock()
+                sched.core(ci).idle_ticks += cpu.rdtsc() - t0
                 continue
             }
             c.current = nxt
@@ -350,18 +398,17 @@ extern "C" fn kura_prepare_return() -> u64 {
             continue
         }
         let pml4 = vs.obj()
-        // SAFETY: ビッグカーネルロックの内側
-        unsafe {
-            if vspace.CURRENT_VSPACE != pml4 {
-                cpu.write_cr3(pml4)
-                vspace.CURRENT_VSPACE = pml4
-            }
+        if smp.cur_vs() != pml4 {
+            cpu.write_cr3(pml4)
+            smp.set_cur_vs(pml4)
         }
         switch_fpu(ci, tp)
         gdt.percpu(ci).current_tcb = phys.va(tp)
         let n2 = cpu.rdtsc()
         apic.set_deadline(sched.next_deadline(ci, n2))
         c.last_entry = n2
+        smp.send_kicks()
+        smp.unlock()
         return phys.va(tp)
     }
 }

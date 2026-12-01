@@ -30,15 +30,22 @@ pub static mut KSTACKS: [1048576]u8 = [0; 1048576]
 @align(4096)
 static mut IST_STACKS: [262144]u8 = [0; 262144]
 
-static mut GDT: [7]u64 = [0; 7]
-static mut TSS: [26]u32 = [0; 26]
+/// コアごとの GDT（7 項目）と TSS（104 バイト）
+static mut GDT: [448]u64 = [0; 448]
+static mut TSS: [1664]u32 = [0; 1664]
 @align(16)
 static mut IDT: [512]u64 = [0; 512]
 static mut DESC: [2]u64 = [0; 2]
 
-fn addr_of_gdt() -> u64 {
+fn addr_of_gdt(i: u64) -> u64 {
     // SAFETY: アドレスを取るだけ
-    unsafe { &GDT as *const [7]u64 as u64 }
+    unsafe { &GDT[((i & 63) * 7) as usize] as *const u64 as u64 }
+}
+
+/// コア i のカーネルスタックの先頭（AP の起動に使う）
+pub fn kstack_top(i: u64) -> u64 {
+    // SAFETY: アドレスを取るだけ
+    unsafe { &KSTACKS as *const [1048576]u8 as u64 + ((i & 63) + 1) * KSTACK_SIZE }
 }
 
 pub fn percpu(i: u64) -> &'static mut PerCpu {
@@ -58,21 +65,23 @@ pub fn init_core(i: u64) {
         p.kstack_top = kstack_top
         p.core_id = i
         // TSS：rsp0 = カーネルスタック、IST1 = 別スタック
-        TSS[1] = kstack_top as u32
-        TSS[2] = (kstack_top >> 32) as u32
-        TSS[9] = ist_top as u32
-        TSS[10] = (ist_top >> 32) as u32
-        TSS[25] = 104 << 16
-        let tss = &TSS as *const [26]u32 as u64
-        GDT[0] = 0
-        GDT[1] = 0x00AF_9A00_0000_FFFF
-        GDT[2] = 0x00CF_9200_0000_FFFF
-        GDT[3] = 0x00CF_F200_0000_FFFF
-        GDT[4] = 0x00AF_FA00_0000_FFFF
-        GDT[5] = 103 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56)
-        GDT[6] = tss >> 32
-        DESC[0] = (7 * 8 - 1) | (addr_of_gdt() << 16)
-        DESC[1] = addr_of_gdt() >> 48
+        let t0 = ((i & 63) * 26) as usize
+        TSS[t0 + 1] = kstack_top as u32
+        TSS[t0 + 2] = (kstack_top >> 32) as u32
+        TSS[t0 + 9] = ist_top as u32
+        TSS[t0 + 10] = (ist_top >> 32) as u32
+        TSS[t0 + 25] = 104 << 16
+        let tss = &TSS[t0] as *const u32 as u64
+        let g = ((i & 63) * 7) as usize
+        GDT[g] = 0
+        GDT[g + 1] = 0x00AF_9A00_0000_FFFF
+        GDT[g + 2] = 0x00CF_9200_0000_FFFF
+        GDT[g + 3] = 0x00CF_F200_0000_FFFF
+        GDT[g + 4] = 0x00AF_FA00_0000_FFFF
+        GDT[g + 5] = 103 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56)
+        GDT[g + 6] = tss >> 32
+        DESC[0] = (7 * 8 - 1) | (addr_of_gdt(i) << 16)
+        DESC[1] = addr_of_gdt(i) >> 48
         kura_load_gdt(&DESC as *const [2]u64 as u64)
         // IDT：割込みゲート（DPL 0）。2（NMI）・8（二重フォールト）・18（マシンチェック）は IST1
         let mut v: u64 = 0

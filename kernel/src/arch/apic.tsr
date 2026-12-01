@@ -25,6 +25,50 @@ pub fn id() -> u64 { (rd(0x20) >> 24) as u64 }
 
 pub fn eoi() { wr(0xB0, 0) }
 
+fn icr_wait() {
+    let mut n = 0
+    while rd(0x300) & (1 << 12) != 0 && n < 10_000_000 { cpu.pause(); n += 1 }
+}
+
+/// IPI（固定の配送、ベクタ v）を APIC ID dest に送る
+pub fn send_ipi(dest: u64, v: u64) {
+    icr_wait()
+    wr(0x310, (dest as u32) << 24)
+    wr(0x300, (v & 0xFF) as u32)
+}
+
+/// AP の起動：INIT と STARTUP（開始アドレス page << 12）
+pub fn send_init(dest: u64) {
+    icr_wait()
+    wr(0x310, (dest as u32) << 24)
+    wr(0x300, 0x4500)
+}
+pub fn send_sipi(dest: u64, page: u64) {
+    icr_wait()
+    wr(0x310, (dest as u32) << 24)
+    wr(0x300, 0x4600 | (page & 0xFF) as u32)
+}
+
+/// 自分以外のすべてのコアに NMI を送る
+pub fn nmi_others() {
+    icr_wait()
+    wr(0x300, (3 << 18) | (4 << 8))
+}
+
+/// AP の Local APIC を有効にし、BSP で測ったタイマの設定を使う
+pub fn init_ap() {
+    cpu.wrmsr(0x1B, cpu.rdmsr(0x1B) | (1 << 11))
+    wr(0xF0, (SPURIOUS_VECTOR as u32) | 0x100)
+    wr(0x80, 0)
+    // SAFETY: BSP が書き終えた値を読むだけ
+    if unsafe { DEADLINE_MODE } {
+        wr(0x320, (TIMER_VECTOR as u32) | (2 << 17))
+    } else {
+        wr(0x3E0, 0xB)
+        wr(0x320, TIMER_VECTOR as u32)
+    }
+}
+
 pub fn init() {
     // 旧来の PIC（8259）は使わないので全部マスクする
     cpu.outb(0x21, 0xFF)

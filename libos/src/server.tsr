@@ -13,6 +13,8 @@ pub const S_TCB: u64 = 5
 pub const S_VSPACE: u64 = 6
 pub const S_UNTYPED: u64 = 7
 pub const S_SCHED_CONTROL: u64 = 9
+/// test_privileges のサーバだけ：コア k の SchedControl（S_SCHED_CONTROLS + k）
+pub const S_SCHED_CONTROLS: u64 = 32
 /// ポリシーの caps に書いたケイパビリティが、ここから順に並ぶ
 pub const S_POLICY_CAPS: u64 = 16
 /// 空きスロットの先頭（サーバが自由に使う）
@@ -37,6 +39,10 @@ pub struct ServerInfo {
     pub untyped_bits: u64
     /// 各 caps の宛先サーバ名の先頭4文字（デバッグ用）
     pub cap_tags: [32]u64
+    /// 起動しているコアの数
+    pub cores: u64
+    /// このサーバを動かすコア
+    pub core: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

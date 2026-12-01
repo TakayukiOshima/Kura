@@ -11,6 +11,7 @@ use kura_kernel.object.untyped
 use kura_kernel.ipc.ipc
 use kura_kernel.sched.sched
 use kura_abi
+use kura_kernel.arch.smp
 
 /// 割込み番号 → Notification（物理アドレス）と badge（IRQHandler、6.2）
 pub static mut IRQ_NTFN: [256]u64 = [0; 256]
@@ -49,8 +50,14 @@ pub fn suspend(tp: u64) {
     ipc.cancel_ipc(tp)
     sched.dequeue(tp)
     t.state = kura_abi.TS_INACTIVE
-    let c = sched.core(t.affinity as u64)
-    if c.current == tp { c.current = 0 }
+    // 他のコアで動いていれば、そのコアにスレッドから離れてもらう（TCB を書き換え・解放する前に、そのコアが入口で書き込むのを止める）
+    match sched.running_on(tp) {
+        Some(ci) => {
+            sched.core(ci).current = 0
+            smp.remote_sync(ci, smp.REQ_EVICT)
+        }
+        None => {}
+    }
 }
 
 /// TCB の破棄時：FPU の持ち主の記録を消す（解放後のメモリに退避しないように）
@@ -117,6 +124,13 @@ fn finalize(slot: u64) {
             s.tcb = 0
         }
         kura_abi.OBJ_VSPACE => {
+            // この VSpace を CR3 に載せているコアがあれば、カーネルの表に切り替えさせてから解放する
+            smp.sync_vspace(obj, smp.REQ_EVICT)
+            if smp.cur_vs() == obj {
+                // SAFETY: KERNEL_CR3 は有効な最上位ページテーブル
+                kura_kernel.arch.cpu.write_cr3(unsafe { smp.KERNEL_CR3 })
+                smp.set_cur_vs(0)
+            }
             vspace.asid_free(cte(slot).cap.w1 & 0xFFF)
         }
         kura_abi.OBJ_CNODE => {

@@ -346,7 +346,8 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     h.random_seed = random()
     h.verified = 3
     h.image_version = version
-    efi.guid(gp, 0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x34])
+    efi.guid(gp, 0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81])
+    // EFI_ACPI_20_TABLE_GUID（RSDP、MADT からコアの一覧を得るのに使う）
     h.rsdp_phys = e.config_table(gp)
     let t0 = rdtsc()
     e.stall(20000)
