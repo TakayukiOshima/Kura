@@ -7,8 +7,9 @@
 UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W^X のページテーブル）
         └▶ kernel（特権モード：ケイパビリティ・IPC・スケジューラ・メモリ管理・割込み転送）
              └▶ root task ─ policy.toml に従って配布・起動・監視・再起動
-                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（読取専用 /srv/www）  ├ net（待受権の管理）
-                  ├ keys（鍵の代行処理・乱数）     ├ drv（再起動の試験用）    └ ktest（結合テスト）
+                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（読取専用 /srv/www）  ├ net（待受権の管理・ループバック）
+                  ├ keys（鍵の代行処理・乱数）     ├ drv（再起動の試験用）    ├ linux（Linux 互換レイヤ＋Linux の実行ファイル）
+                  └ ktest（結合テスト）
 ```
 
 ## ビルドと実行
@@ -42,6 +43,9 @@ python3 tools/kura.py test-unsigned
 Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `keys/` に作られ、
 公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
 
+結合テストでは、Linux の静的な実行ファイル（`tests/linux/hello.c` を clang でビルドしたもの）を Linux 互換レイヤの上で動かし、`LINUX-TEST: done, 0 failure(s)` で終わることも確かめる。
+同じ実行ファイルは Linux の上でもそのまま動く（`/srv/www/index.html` を用意して実行する）。
+
 QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`python3 tools/kura.py test-numa` は 4 コア・2 NUMA ノード（各 512 MiB）で起動して T-13 を確かめる。サーバを動かすコアは `policy.toml` の `core` で指定する。
 
 単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
@@ -58,7 +62,9 @@ QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`p
 | `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力） | 455 |
 | `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動） | 659 |
 | `servers/` | audit・fs・net・keys・drv | 413 |
+| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する） | 約 1,300 |
 | `tests/ktest` | 結合テスト | 340 |
+| `tests/linux` | 互換レイヤの試験用の Linux 実行ファイル（C、libc なし。Linux 上と Kura 上で同じ結果になる） | — |
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
 | `tools/kura.py` | ビルド・イメージ作成・署名・QEMU 実行・テスト判定 | — |
 
@@ -82,7 +88,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
-| T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤが未実装） |
+| T-12 | io_uring を使う nginx | 一部合格（nginx の代わりに、静的ファイルをループバックの HTTP で返す Linux の静的実行ファイル `tests/linux/hello.c` で確認：ファイル・ソケット・epoll・sendfile・io_uring の読取り・clone と futex。対象外の io_uring の操作は -ENOSYS となり監査に記録される） |
 | T-13 | 64 コア・2 NUMA ノード | 一部合格（4 コア・2 ノードで `test-numa`：全コアでスレッドが動き、各コアのカーネルデータとサーバのメモリがそのコアのノードにある。コア数は 8 まで確認） |
 
 SMP の試験（FR-10）：
@@ -119,7 +125,7 @@ SMP の試験（FR-10）：
 | FR-22 | × | virtio・NVMe ドライバ |
 | FR-23 | × | TCP/IP スタック（net サーバは待受権の管理のみ） |
 | FR-24 | △ | 改ざん検知付きの読取専用ルート FS（署名済み initrd）。書込み領域・tmpfs はない |
-| FR-25 | × | Linux 互換レイヤ |
+| FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 80 の syscall（ファイル・ソケット・epoll・io_uring のサブセット・mmap/brk/mprotect・clone（スレッド）・futex・時刻・乱数など）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。要件の約 150 には未達で、対応一覧は nginx の実測で確定する予定（9.3） |
 | FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
 | FR-27 | △ | 監査ログの収集のみ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
@@ -146,6 +152,8 @@ SMP の試験（FR-10）：
 
 | 項目 | 設計書 | この実装 | 理由 |
 |---|---|---|---|
+| Linux の syscall の捕捉 | 互換レイヤが syscall 命令を捕捉する | カーネルはスレッドごとの「外部 ABI」の印（TCB の SetForeignAbi）を見て、その syscall を解釈せずに全引数付きのフォールト（L_FAULT_SYSCALL）として同じアドレス空間の互換レイヤのスレッドへ送り、返信の MR0 を戻り値にする | カーネルに Linux 固有のコードを置かずに捕捉できる |
+| ソケットのデータ | 共有リング | ネットワークサーバのループバックのストリーム（各 4 KiB）を IPC バッファで運ぶ | NIC ドライバと TCP/IP スタックができるまでの代わり |
 | SMP の同期 | （記載なし） | 他のコアへの TLB の消去・スレッドからの退避の要求は、相手がロック待ちの間にも処理し、要求元はロックを持ったまま完了を待つ | ロックを持ったまま他のコアを待っても行き詰まらない（TLA+ の KuraSmpSync で検査） |
 | CDT の下位ビット | prev の bit0 revocable、next の bit0 first_badged | prev・next の下位 5 ビットずつに CDT 上の深さ（10 ビット） | 深さがあれば子孫の範囲が「直後の、深さが大きい並び」で決まり、revoke と検証（cdt_insert_remove）が単純になる。追加メモリなしは同じ |
 | 子孫のある Delete | （記載なし） | RevokeFirst を返す | 「最後の参照」の判定を局所的にし、ゾンビ状態を作らない |
@@ -160,7 +168,7 @@ SMP の試験（FR-10）：
 ## 今後の作業
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、KPTI と PCID、IOMMU、virtio-net / virtio-blk のドライバと TCP/IP スタック、
-Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
+TCP/IP スタックと実際の NIC での Linux 互換（nginx の実測による syscall の確定、glibc / musl の動的リンク、シグナルの配送）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
 
 ## 履歴
 

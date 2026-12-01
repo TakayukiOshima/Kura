@@ -37,7 +37,7 @@ fn enter(ci: u64) -> u64 {
     let c = sched.core(ci)
     if c.current != 0 {
         let sc = tcb(c.current).sched_context
-        if sc != 0 && now > c.last_entry { sched.sc_charge(sc, now - c.last_entry) }
+        if sc != 0 && now > c.last_entry { sched.sc_charge(sc, now - c.last_entry, now) }
     }
     // SAFETY: ビッグカーネルロックの内側
     unsafe { cnode.NOW = now }

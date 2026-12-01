@@ -160,7 +160,7 @@ fn scheduler_picks_highest_and_enforces_budget() {
     assert(sched.highest_priority(0) == Some(200))
     assert(sched.pick_next(0) == hi)
     // hi が予算（10）を使い切ると補充（時刻 100）まで動けない
-    sched.sc_charge(sc_hi, 10)
+    sched.sc_charge(sc_hi, 10, 10)
     assert(!sched.runnable(hi, 50))
     sched.release_insert(0, sc_hi)
     assert(sched.pick_next(0) == lo)
@@ -169,11 +169,15 @@ fn scheduler_picks_highest_and_enforces_budget() {
     // 補充エントリの合計は常に予算に等しい
     let sc = types.sched_context(sc_lo)
     let mut k = 0
-    while k < 20 { sched.sc_charge(sc_lo, 1); k += 1 }
+    while k < 20 { sched.sc_charge(sc_lo, 1, 200 + k * 7); k += 1 }
     let mut total: u64 = 0
     let mut i: u64 = 0
     while i < sc.refill_count { total += sc.refill_amount[((sc.refill_head + i) % 8) as usize]; i += 1 }
     assert(total == 10 && sc.refill_count <= 8)
+    // ずっと前に来ていた補充を今使い切ったら、戻るのは今から1周期後（古い補充時刻 + 周期ではない）
+    sched.sc_configure(sc_hi, 10, 100, 0)
+    sched.sc_charge(sc_hi, 10, 1000)
+    assert(!sched.runnable(hi, 1050) && sched.runnable(hi, 1090))
 }
 
 @test

@@ -228,16 +228,19 @@ pub fn sc_next_release(scp: u64) -> u64 {
     s.refill_time[s.refill_head as usize]
 }
 
-/// used だけ予算を消費する。消費した分は「その補充の開始時刻 + 周期」に戻す（予算の合計は常に budget）
-pub fn sc_charge(scp: u64, used: u64) {
+/// 時刻 now までの used だけ予算を消費する。消費した分は「実際に使い始めた時刻 + 周期」に戻す（予算の合計は常に budget）。
+/// 補充の時刻がずっと前でも、使い始めたのが今なら戻るのは今から1周期後（古い時刻を使うと、すぐ戻って予算が尽きなくなる）
+pub fn sc_charge(scp: u64, used: u64, now: u64) {
     let s = sched_context(scp)
     s.consumed = s.consumed.wrapping_add(used)
+    let mut cursor = if now > used { now - used } else { 0 }
     let mut rest = used
     let mut guard = 0
     while rest > 0 && s.refill_count > 0 && guard < 64 {
         let h = s.refill_head as usize
         let take = if rest < s.refill_amount[h] { rest } else { s.refill_amount[h] }
-        let start = s.refill_time[h]
+        let start = if s.refill_time[h] > cursor { s.refill_time[h] } else { cursor }
+        cursor = start + take
         s.refill_amount[h] -= take
         rest -= take
         if s.refill_amount[h] == 0 {
@@ -245,7 +248,7 @@ pub fn sc_charge(scp: u64, used: u64) {
             s.refill_count -= 1
         } else {
             // 一部だけ使った補充は、使った分だけ開始時刻を進める
-            s.refill_time[h] = start + take
+            s.refill_time[h] = cursor
         }
         let per = s.period
         push_refill(s, start + per, take)
