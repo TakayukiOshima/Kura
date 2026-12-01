@@ -1,0 +1,184 @@
+//! マルチコア（基本設計書 6.3、FR-10）の基盤：コア番号、ビッグカーネルロック、コア間の要求（IPI）。
+//!
+//! カーネル内の排他はカーネル全体で1つのロックで行う。カーネルに入ったら（syscall・ユーザ空間での割込み・アイドル中の割込み）
+//! ロックを取り、ユーザへ戻る直前とアイドルで待つ間だけ放す。
+//!
+//! 他のコアに「TLB を消す」「いま動かしているスレッドから離れる」ことを頼むときは、要求のビットを立てて IPI を送り、
+//! 相手が処理し終えるまで待つ。相手がロック待ちで回っている間も要求を処理するため（service）、ロックを持ったまま待っても行き詰まらない。
+
+use kura_kernel.arch.cpu
+use kura_kernel.arch.apic
+use kura_kernel.arch.gdt
+use kura_kernel.mm.phys
+use std.intrinsics
+
+pub const MAX_CORES: u64 = 64
+/// 再スケジュールの依頼（受けたコアは次に動かすスレッドを選び直す）
+pub const RESCHED_VECTOR: u64 = 0xF0
+/// 同期の要求（TLB の消去・スレッドからの退避）
+pub const SYNC_VECTOR: u64 = 0xF1
+/// 要求のビット
+pub const REQ_FLUSH: u64 = 1
+pub const REQ_EVICT: u64 = 2
+
+/// AP を起動し、GS のコア番号が使えるようになったら true
+pub static mut ACTIVE: bool = false
+pub static mut NCORES: u64 = 1
+/// コア番号 → Local APIC ID
+pub static mut APIC_IDS: [64]u64 = [0; 64]
+/// コアが起動を終えたか
+pub static mut ONLINE: [64]u64 = [0; 64]
+/// コアごとに CR3 に載っている VSpace（0 はカーネルの表）
+pub static mut CUR_VS: [64]u64 = [0; 64]
+/// カーネルの最上位ページテーブル
+pub static mut KERNEL_CR3: u64 = 0
+
+static mut BKL: u64 = 0
+static mut REQ: [64]u64 = [0; 64]
+static mut KICK: [64]u64 = [0; 64]
+/// 退避先の context（スレッドから離れた直後の入口が、レジスタをここへ書く）
+static mut DUMMY: [64][32]u64 = [[0; 32]; 64]
+
+pub fn active() -> bool {
+    // SAFETY: 起動時に一度だけ書かれる
+    unsafe { ACTIVE }
+}
+
+/// このコアの番号（GS のコアごとの領域から読む）
+pub fn this_core() -> u64 {
+    if !active() { return 0 }
+    // SAFETY: ACTIVE のとき GS ベースはこのコアの PerCpu を指し、32 バイト目がコア番号
+    unsafe { asm("movq %gs:32, $0", "=r") }
+}
+
+fn bkl() -> *mut u64 {
+    // SAFETY: アドレスを取るだけ
+    unsafe { &BKL as *const u64 as *mut u64 }
+}
+fn req(c: u64) -> *mut u64 {
+    // SAFETY: c < 64
+    unsafe { &REQ[(c & 63) as usize] as *const u64 as *mut u64 }
+}
+
+/// ビッグカーネルロックを取る。待つ間も自分への同期の要求を処理する
+pub fn lock() {
+    if !active() { return }
+    loop {
+        // SAFETY: BKL はアトミック命令でのみ読み書きする
+        if unsafe { intrinsics.atomic_swap[u64, 2](bkl(), 1) } == 0 { return }
+        // SAFETY: 同上
+        while unsafe { intrinsics.atomic_load[u64, 0](bkl() as *const u64) } != 0 {
+            service()
+            cpu.pause()
+        }
+    }
+}
+
+pub fn unlock() {
+    if !active() { return }
+    // SAFETY: 同上
+    unsafe { intrinsics.atomic_store[u64, 1](bkl(), 0) }
+}
+
+/// 自分への同期の要求を処理する（ロックを持たずに行えることだけ）
+pub fn service() {
+    if !active() { return }
+    let me = this_core()
+    // SAFETY: REQ はアトミック命令でのみ読み書きする
+    let bits = unsafe { intrinsics.atomic_load[u64, 2](req(me) as *const u64) }
+    if bits == 0 { return }
+    if bits & REQ_EVICT != 0 {
+        // いま動かしていたスレッドから離れる：以後の入口のレジスタは退避先へ書き、カーネルの表に切り替える
+        // SAFETY: DUMMY はこのコアだけが使う。KERNEL_CR3 は有効な最上位ページテーブル
+        unsafe {
+            gdt.percpu(me).current_tcb = &DUMMY[(me & 63) as usize] as *const [32]u64 as u64
+            cpu.write_cr3(KERNEL_CR3)
+            CUR_VS[(me & 63) as usize] = 0
+        }
+    } else if bits & REQ_FLUSH != 0 {
+        cpu.write_cr3(cpu.read_cr3())
+    }
+    // SAFETY: 同上（処理したビットだけを下ろす）
+    unsafe { intrinsics.atomic_fetch_and[u64, 3](req(me), !bits) }
+}
+
+pub fn online(c: u64) -> bool {
+    // SAFETY: 他のコアが書くため、アトミックに読む
+    c < MAX_CORES && unsafe { intrinsics.atomic_load[u64, 2](&ONLINE[c as usize] as *const u64) } != 0
+}
+
+/// コア c に要求を送り、処理し終えるまで待つ（自分自身・未起動のコアには何もしない）
+pub fn remote_sync(c: u64, bits: u64) {
+    if !active() || c == this_core() || !online(c) { return }
+    // SAFETY: REQ はアトミック命令でのみ読み書きする。APIC_IDS は起動時に書かれる
+    unsafe {
+        intrinsics.atomic_fetch_or[u64, 3](req(c), bits)
+        apic.send_ipi(APIC_IDS[c as usize], SYNC_VECTOR)
+        let mut n: u64 = 0
+        while intrinsics.atomic_load[u64, 2](req(c) as *const u64) & bits != 0 {
+            cpu.pause()
+            n += 1
+            if n > 4_000_000_000 { panic("remote core does not answer the synchronization request") }
+        }
+    }
+}
+
+/// VSpace pml4 を CR3 に載せている他のコアに要求を送る
+pub fn sync_vspace(pml4: u64, bits: u64) {
+    if !active() { return }
+    let me = this_core()
+    let mut c: u64 = 0
+    // SAFETY: 読むだけ
+    let n = unsafe { NCORES }
+    while c < n {
+        // SAFETY: 同上
+        if c != me && unsafe { CUR_VS[c as usize] } == pml4 { remote_sync(c, bits) }
+        c += 1
+    }
+}
+
+pub fn set_cur_vs(pml4: u64) {
+    // SAFETY: コアごとの欄を自分だけが書く
+    unsafe { CUR_VS[(this_core() & 63) as usize] = pml4 }
+}
+pub fn cur_vs() -> u64 {
+    // SAFETY: 同上
+    unsafe { CUR_VS[(this_core() & 63) as usize] }
+}
+
+/// コア c に再スケジュールを頼む印を付ける（実際の IPI はロックを放す前に send_kicks でまとめて送る）
+pub fn kick(c: u64) {
+    if !active() || c == this_core() || c >= MAX_CORES { return }
+    // SAFETY: ロックの内側
+    unsafe { KICK[c as usize] = 1 }
+}
+
+pub fn send_kicks() {
+    if !active() { return }
+    let mut c: u64 = 0
+    // SAFETY: ロックの内側。APIC_IDS は起動時に書かれる
+    unsafe {
+        while c < NCORES {
+            if KICK[c as usize] != 0 {
+                KICK[c as usize] = 0
+                if ONLINE[c as usize] != 0 { apic.send_ipi(APIC_IDS[c as usize], RESCHED_VECTOR) }
+            }
+            c += 1
+        }
+    }
+}
+
+/// パニック時：他のコアを NMI で止める（詳細設計書 10.1）
+pub static mut PANICKING: bool = false
+pub fn stop_others() {
+    // SAFETY: 一度だけ立てる
+    unsafe { PANICKING = true }
+    if active() { apic.nmi_others() }
+}
+
+pub fn panicking() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { PANICKING }
+}
+
+pub fn phys_unused() -> u64 { phys.offset() }

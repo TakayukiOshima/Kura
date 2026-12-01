@@ -114,9 +114,10 @@ pub fn init(h: &Handoff) {
         vspace.KERNEL_PML4 = h.pml4_phys
         vspace.ON_HW = true
         sched.TSC_HZ = h.tsc_hz
-        sched.CORE_COUNT = 1
     }
     sched.core(0).online = 1
+    // SAFETY: 起動時に書かれた値を読む
+    let ncores = unsafe { sched.CORE_COUNT }
     // 恒等写像（ブートローダの名残り）を外す。ユーザ空間の半分は VSpace ごとに作る
     phys.wr64(h.pml4_phys, 0)
     // SAFETY: アドレスを取るだけ（BOOT_SLOTS はカーネルだけが使う起動用のスロット）
@@ -172,7 +173,7 @@ pub fn init(h: &Handoff) {
     // SAFETY: bip は消去済みの 4 KiB の Frame で、BootInfo は 4096 バイト以下
     let bi = unsafe { phys.at[BootInfo](bip) }
     bi.version = kura_abi.BOOTINFO_VERSION
-    bi.core_count = 1
+    bi.core_count = ncores as u16
     bi.root_cnode_bits = ROOT_CNODE_BITS as u8
     bi.fixed_caps[0] = kura_abi.SLOT_TCB
     bi.fixed_caps[1] = kura_abi.SLOT_CNODE
@@ -190,9 +191,14 @@ pub fn init(h: &Handoff) {
     // SchedControl（コアごと）
     cx.next = kura_abi.FIRST_FREE_SLOT
     bi.sched_control_start = cx.next
-    let sc0 = cx.take()
-    cte(cx.slot(sc0)).cap = Cap.new(kura_abi.OBJ_SCHED_CONTROL, kura_abi.R_ALL, 0, 0, 0)
-    cdt.init_root(cx.slot(sc0))
+    // コアごとの SchedControl（word1 = コア番号）
+    let mut ci: u64 = 0
+    while ci < ncores {
+        let sc0 = cx.take()
+        cte(cx.slot(sc0)).cap = Cap.new(kura_abi.OBJ_SCHED_CONTROL, kura_abi.R_ALL, 0, 0, ci)
+        cdt.init_root(cx.slot(sc0))
+        ci += 1
+    }
     bi.sched_control_end = cx.next
     cx.next = 64
 

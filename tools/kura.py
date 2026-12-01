@@ -6,6 +6,8 @@
   python3 tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
   python3 tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
 
+QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
+
 署名鍵（開発用）は keys/dev_ed25519.pem に作る（リポジトリには入れない）。公開鍵はブートローダに埋め込む。
 """
 import hashlib, os, struct, subprocess, sys, shutil, time
@@ -122,7 +124,7 @@ def build(tamper=False):
 def qemu(timeout=120, extra=()):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
-    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "512", "-nographic", "-no-reboot",
+    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "512", "-smp", os.environ.get("KURA_SMP", "4"), "-nographic", "-no-reboot",
            "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),

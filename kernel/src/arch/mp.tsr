@@ -1,0 +1,172 @@
+//! AP（BSP 以外のコア）の起動（基本設計書 6.3、FR-10）。
+//! ACPI の MADT から Local APIC の一覧を読み、低位メモリ（物理 0x8000）に置いたトランポリンを INIT・STARTUP の IPI で
+//! 実行させる。AP は一時的なページテーブル（0x8000 の恒等写像＋カーネルの上半分）でロングモードに入り、カーネルへ移る。
+
+use kura_kernel.arch.cpu
+use kura_kernel.arch.apic
+use kura_kernel.arch.smp
+use kura_kernel.arch.gdt
+use kura_kernel.mm.phys
+use kura_kernel.mm.vspace
+use kura_kernel.sched.sched
+use kura_kernel.console
+use kura_abi.boot
+use kura_abi.boot.Handoff
+use std.intrinsics
+
+extern "C" {
+    fn kura_tramp_addr() -> u64
+    fn kura_tramp_len() -> u64
+    fn kura_ap_entry_addr() -> u64
+}
+
+const TRAMP: u64 = 0x8000
+const AP_PML4: u64 = 0x9000
+const AP_PDPT: u64 = 0xA000
+const AP_PD: u64 = 0xB000
+const PARAMS: u64 = 0x8F00
+
+fn sig(pa: u64, s: &str) -> bool {
+    let b = s.as_bytes()
+    let mut i = 0
+    while i < b.len() {
+        if phys.rd8(pa + i as u64) != b[i] { return false }
+        i += 1
+    }
+    true
+}
+fn rd32(pa: u64) -> u64 { (phys.rd64(pa) & 0xFFFF_FFFF) }
+
+/// MADT の Local APIC ID（有効なもの）を out に並べ、個数を返す
+pub fn madt_apic_ids(rsdp: u64, out: &mut [64]u64) -> u64 {
+    if rsdp == 0 || !sig(rsdp, "RSD PTR ") { return 0 }
+    let rev = phys.rd8(rsdp + 15)
+    let (root, wide) = if rev >= 2 { (phys.rd64(rsdp + 24), true) } else { (rd32(rsdp + 16), false) }
+    if root == 0 { return 0 }
+    let len = rd32(root + 4)
+    let esz: u64 = if wide { 8 } else { 4 }
+    let mut n: u64 = 0
+    let mut off: u64 = 36
+    while off + esz <= len {
+        let t = if wide { phys.rd64(root + off) } else { rd32(root + off) }
+        if t != 0 && sig(t, "APIC") {
+            let tl = rd32(t + 4)
+            let mut e: u64 = 44
+            while e + 2 <= tl {
+                let ty = phys.rd8(t + e)
+                let el = phys.rd8(t + e + 1) as u64
+                if el < 2 { break }
+                // 種別 0：プロセッサの Local APIC（フラグ bit0 = 有効）、種別 9：x2APIC
+                if ty == 0 && el >= 8 && rd32(t + e + 4) & 1 == 1 && n < 64 {
+                    out[n as usize] = phys.rd8(t + e + 3) as u64
+                    n += 1
+                }
+                if ty == 9 && el >= 16 && rd32(t + e + 8) & 1 == 1 && n < 64 {
+                    out[n as usize] = rd32(t + e + 4)
+                    n += 1
+                }
+                e += el
+            }
+        }
+        off += esz
+    }
+    n
+}
+
+fn delay_us(us: u64) {
+    let t0 = cpu.rdtsc()
+    let ticks = sched.ns_to_ticks(us * 1000)
+    while cpu.rdtsc() - t0 < ticks { cpu.pause() }
+}
+
+fn low_memory_usable(h: &Handoff) -> bool {
+    let mut i: usize = 0
+    while i < h.mem_count as usize {
+        let r = h.mem[i]
+        if r.kind == boot.MEM_USABLE && r.base <= TRAMP && r.base + r.len >= AP_PD + 4096 { return true }
+        i += 1
+    }
+    false
+}
+
+/// AP を起動する。戻り値は起動したコアの総数（BSP を含む）
+pub fn start_aps(h: &Handoff) -> u64 {
+    let bsp = apic.id()
+    // SAFETY: 起動処理（BSP だけが動いている）
+    unsafe {
+        smp.APIC_IDS[0] = bsp
+        smp.ONLINE[0] = 1
+    }
+    let mut ids: [64]u64 = [0; 64]
+    let n = madt_apic_ids(h.rsdp_phys, &mut ids)
+    if n <= 1 { return 1 }
+    if !low_memory_usable(h) {
+        console.puts("kura: SMP: low memory for the AP trampoline is not available; using 1 core\n")
+        return 1
+    }
+    // トランポリンを写す
+    // SAFETY: kura_tramp_addr / len は entry.S のトランポリンの位置と長さ
+    let (src, len) = unsafe { (kura_tramp_addr(), kura_tramp_len()) }
+    let mut b: u64 = 0
+    while b < len {
+        // SAFETY: src..src+len はカーネルのコード（読取専用で写像されている）
+        phys.wr8(TRAMP + b, unsafe { *((src + b) as *const u8) })
+        b += 1
+    }
+    // 一時的なページテーブル：0〜2 MiB の恒等写像と、カーネルの上半分
+    phys.zero(AP_PML4, 3 * 4096)
+    // SAFETY: 起動時に一度だけ書かれる値を読む
+    let k = unsafe { vspace.KERNEL_PML4 }
+    let mut i: u64 = 256
+    while i < 512 {
+        phys.wr64(AP_PML4 + i * 8, phys.rd64(k + i * 8))
+        i += 1
+    }
+    phys.wr64(AP_PML4, AP_PDPT | 3)
+    phys.wr64(AP_PDPT, AP_PD | 3)
+    phys.wr64(AP_PD, 0x83)
+    // SAFETY: アドレスを得るだけ
+    let entry = unsafe { kura_ap_entry_addr() }
+    let mut core: u64 = 1
+    let mut j: u64 = 0
+    while j < n && core < 64 {
+        let id = ids[j as usize]
+        j += 1
+        if id == bsp { continue }
+        phys.wr64(PARAMS, AP_PML4)
+        phys.wr64(PARAMS + 8, gdt.kstack_top(core))
+        phys.wr64(PARAMS + 16, core)
+        phys.wr64(PARAMS + 24, entry)
+        // SAFETY: 起動処理
+        unsafe { smp.APIC_IDS[core as usize] = id }
+        apic.send_init(id)
+        delay_us(10_000)
+        apic.send_sipi(id, TRAMP >> 12)
+        delay_us(200)
+        if !smp.online(core) {
+            apic.send_sipi(id, TRAMP >> 12)
+        }
+        let mut waited: u64 = 0
+        while !smp.online(core) && waited < 200_000 {
+            delay_us(100)
+            waited += 100
+        }
+        if smp.online(core) {
+            sched.core(core).online = 1
+            core += 1
+        } else {
+            console.puts("kura: SMP: APIC ")
+            console.dec(id)
+            console.puts(" did not start\n")
+        }
+    }
+    // SAFETY: 起動処理
+    unsafe { smp.NCORES = core }
+    core
+}
+
+/// AP 側：起動を知らせる
+pub fn mark_online(core: u64) {
+    // SAFETY: コアごとの欄をアトミックに書く
+    unsafe { intrinsics.atomic_store[u64, 1](&smp.ONLINE[(core & 63) as usize] as *const u64 as *mut u64, 1) }
+}

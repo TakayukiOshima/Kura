@@ -5,6 +5,7 @@
 use kura_kernel.object.types
 use kura_kernel.object.types.{Tcb, tcb, SchedContext, sched_context}
 use kura_abi
+use kura_kernel.arch.smp
 
 pub const MAX_CORES: usize = 64
 
@@ -89,6 +90,20 @@ pub fn enqueue(tp: u64) {
     c.ready_tail[p] = tp
     c.ready_bitmap[p >> 6] |= 1u64 << ((p & 63) as u64)
     t.in_ready = 1
+    // 他のコアのキューに入れたら、そのコアに選び直しを頼む（アイドルなら起こす）
+    smp.kick(t.affinity as u64)
+}
+
+/// スレッド tp を動かしているコア（どこでも動いていなければ None）
+pub fn running_on(tp: u64) -> Option[u64] {
+    let mut i: u64 = 0
+    // SAFETY: 起動時に書かれる
+    let n = unsafe { CORE_COUNT }
+    while i < n {
+        if core(i).current == tp { return Some(i) }
+        i += 1
+    }
+    None
 }
 
 /// 実行可能キューの先頭に入れる（割込みで止められたスレッドを元の順番に戻す）
@@ -235,6 +250,8 @@ pub fn sc_charge(scp: u64, used: u64) {
 pub fn release_insert(ci: u64, scp: u64) {
     let s = sched_context(scp)
     if s.in_release != 0 { return }
+    // 補充待ちのキューの所属コアを SchedContext に記録する（release_remove が同じコアを見る）
+    s.core = ci
     s.release_at = sc_next_release(scp)
     let c = core(ci)
     let mut prev: u64 = 0

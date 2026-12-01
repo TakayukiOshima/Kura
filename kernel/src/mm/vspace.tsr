@@ -4,6 +4,7 @@
 use kura_kernel.mm.phys
 use kura_kernel.object.types.{Cap, cte}
 use kura_kernel.arch.cpu
+use kura_kernel.arch.smp
 use kura_abi
 
 pub const PTE_P: u64 = 1
@@ -19,8 +20,6 @@ pub static mut ASIDS: [4096]u64 = [0; 4096]
 pub static mut KERNEL_PML4: u64 = 0
 /// 実機で動いているか（ホスト上の単体テストでは TLB 操作をしない）
 pub static mut ON_HW: bool = false
-/// 現在 CR3 に載っている VSpace
-pub static mut CURRENT_VSPACE: u64 = 0
 
 pub fn asid_alloc(vs: u64) -> u64 {
     let mut i: usize = 1
@@ -73,12 +72,13 @@ fn next(table: u64, va: u64, level: u64) -> u64 {
     e & ADDR_MASK
 }
 
-/// va の TLB を無効化する（現在の VSpace のときだけ。他の VSpace は CR3 の切替えで消える）
+/// va の TLB を無効化する。自分のコアで載っていれば invlpg、他のコアで載っていれば TLB の消去を頼んで完了を待つ（シュートダウン）。
+/// 載っていない VSpace の TLB は CR3 の切替えで消える
 pub fn flush(pml4: u64, va: u64) {
-    // SAFETY: ビッグカーネルロックの内側
-    unsafe {
-        if ON_HW && CURRENT_VSPACE == pml4 { cpu.invlpg(va) }
-    }
+    // SAFETY: 起動時に書かれる
+    if !unsafe { ON_HW } { return }
+    if smp.cur_vs() == pml4 { cpu.invlpg(va) }
+    smp.sync_vspace(pml4, smp.REQ_FLUSH)
 }
 
 /// ページテーブルエントリの権限ビット：R → P+U+NX、RW → P+U+W+NX、RX → P+U（W なし）

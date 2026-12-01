@@ -173,10 +173,26 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             if a0 >= unsafe { sched.CORE_COUNT } { return kura_abi.E_RANGE }
             let tg = c.obj()
             let was = tcb(tg).in_ready != 0
+            let tmo = tcb(tg).in_timeout != 0
+            let deadline = tcb(tg).timeout_at
             sched.dequeue(tg)
+            if tmo { sched.timeout_remove(tg) }
+            let scp = tcb(tg).sched_context
+            let in_rel = scp != 0 && types.sched_context(scp).in_release != 0
+            if in_rel { sched.release_remove(types.sched_context(scp).core, scp) }
             tcb(tg).affinity = a0 as u16
-            if tcb(tg).sched_context != 0 { types.sched_context(tcb(tg).sched_context).core = a0 }
+            if scp != 0 { types.sched_context(scp).core = a0 }
+            if tmo {
+                tcb(tg).timeout_at = deadline
+                sched.timeout_insert(tg)
+            }
+            if in_rel { sched.release_insert(a0, scp) }
             if was { sched.enqueue(tg) }
+            // 他のコアで動いている最中なら、そのコアが次に入ったとき移す（prepare_return）。すぐに気付くよう再スケジュールを頼む
+            match sched.running_on(tg) {
+                Some(ci) => kura_kernel.arch.smp.kick(ci)
+                None => {}
+            }
             kura_abi.OK
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_REGISTERS) => {
@@ -241,7 +257,9 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             let tg = cte(extra[0]).cap.obj()
             if a0 == 0 {
                 if s.tcb != 0 || tcb(tg).sched_context != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+                sched.release_remove(s.core, scp)
                 s.tcb = tg
+                s.core = tcb(tg).affinity as u64
                 tcb(tg).sched_context = scp
                 if tcb(tg).state == kura_abi.TS_READY { sched.make_ready(tg, now) }
             } else {

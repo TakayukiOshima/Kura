@@ -767,3 +767,86 @@ kura_load_gdt:
 kura_load_idt:
     lidt (%rdi)
     ret
+
+/* ---------------- AP の起動（基本設計書 6.3） ----------------
+ * kura_tramp_start〜kura_tramp_end を物理 0x8000 に写して STARTUP IPI で実行させる。
+ * 実アドレスモード → 保護モード → ロングモードへ移り、パラメータ（0x8F00〜）のスタックでカーネルの kura_ap_entry へ飛ぶ。
+ * パラメータ：0x8F00 CR3（4 GiB 未満、0x8000 を恒等写像した一時的な表） 0x8F08 スタックの先頭 0x8F10 コア番号 0x8F18 入口
+ */
+    .set TRAMP, 0x8000
+    .text
+    .code16
+    .globl kura_tramp_start
+kura_tramp_start:
+    cli
+    cld
+    xorw %ax, %ax
+    movw %ax, %ds
+    lgdtl (tramp_gdtr - kura_tramp_start + TRAMP)
+    movl %cr0, %eax
+    orl $1, %eax
+    movl %eax, %cr0
+    ljmpl $0x08, $(tramp32 - kura_tramp_start + TRAMP)
+    .code32
+tramp32:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %cr4, %eax
+    orl $0x20, %eax
+    movl %eax, %cr4
+    movl (TRAMP + 0xF00), %eax
+    movl %eax, %cr3
+    movl $0xC0000080, %ecx
+    rdmsr
+    orl $0x900, %eax
+    wrmsr
+    movl %cr0, %eax
+    orl $0x80010001, %eax
+    movl %eax, %cr0
+    ljmpl $0x18, $(tramp64 - kura_tramp_start + TRAMP)
+    .code64
+tramp64:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movq (TRAMP + 0xF08), %rsp
+    movq (TRAMP + 0xF10), %rdi
+    movq (TRAMP + 0xF18), %rax
+    jmpq *%rax
+    .p2align 3
+tramp_gdt:
+    .quad 0
+    .quad 0x00CF9A000000FFFF
+    .quad 0x00CF92000000FFFF
+    .quad 0x00AF9A000000FFFF
+tramp_gdtr:
+    .word 4 * 8 - 1
+    .long tramp_gdt - kura_tramp_start + TRAMP
+    .globl kura_tramp_end
+kura_tramp_end:
+
+    .text
+    .globl kura_tramp_addr
+kura_tramp_addr:
+    leaq kura_tramp_start(%rip), %rax
+    ret
+    .globl kura_tramp_len
+kura_tramp_len:
+    leaq kura_tramp_end(%rip), %rax
+    leaq kura_tramp_start(%rip), %rdx
+    subq %rdx, %rax
+    ret
+    .globl kura_ap_entry_addr
+kura_ap_entry_addr:
+    leaq kura_ap_entry(%rip), %rax
+    ret
+/* AP の 64 ビットの入口：RSP は AP のカーネルスタック、RDI はコア番号 */
+kura_ap_entry:
+    xorq %rbp, %rbp
+    call kura_ap_main
+1:  cli
+    hlt
+    jmp 1b
