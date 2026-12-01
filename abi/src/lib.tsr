@@ -228,6 +228,9 @@ pub struct BootInfo {
     pub bootinfo_vaddr: u64
     /// 起動時の乱数（ブートローダが RDRAND から得た値。libos の配置ランダム化に使う）
     pub random_seed: u64
+    /// NUMA ノードの数（SRAT がなければ 1）と、コアごとのノード
+    pub numa_nodes: u64
+    pub core_node: [64]u8
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------

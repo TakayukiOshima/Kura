@@ -52,9 +52,16 @@ pub static mut CORE_COUNT: u64 = 1
 /// TSC の周波数（Hz）
 pub static mut TSC_HZ: u64 = 1_000_000_000
 
+/// コアごとの状態の置き場所（仮想アドレス）。起動時に、そのコアの NUMA ノードのメモリへ移す（0 なら静的領域を使う）
+pub static mut CORE_PTR: [64]u64 = [0; 64]
+
 pub fn core(i: u64) -> &'static mut Core {
-    // SAFETY: カーネル全体のロック（ビッグカーネルロック、基本設計書 6.3）の内側でのみ呼ばれる。i は 64 未満
-    unsafe { &mut CORES[(i as usize) & 63] }
+    // SAFETY: カーネル全体のロック（ビッグカーネルロック、基本設計書 6.3）の内側でのみ呼ばれる。i は 64 未満。
+    // CORE_PTR はゼロ初期化した Core の大きさ以上の領域を指す
+    unsafe {
+        let p = CORE_PTR[(i as usize) & 63]
+        if p != 0 { &mut *(p as *mut Core) } else { &mut CORES[(i as usize) & 63] }
+    }
 }
 
 pub fn ns_to_ticks(ns: u64) -> u64 {
