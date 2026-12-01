@@ -1,0 +1,24 @@
+//! サーバ共通の小物：パニック時の出力と停止、名前の表示
+
+use kura_libos.io
+use kura_libos.sys
+use kura_libos.server
+
+pub fn name() -> &'static []u8 {
+    let i = server.info()
+    let mut n = 0
+    while n < 32 && i.name[n] != 0 { n += 1 }
+    &i.name[0..n]
+}
+
+/// サーバのパニック：プロセスを止める（LR-06）。不正命令でフォールトを起こし、root task が再起動する
+pub fn die(msg: &str) -> ! {
+    io.put_bytes(name())
+    io.puts(": panic: ")
+    io.puts(msg)
+    io.puts("\n")
+    loop {
+        // SAFETY: 意図的に不正命令（ud2）を実行してフォールトを起こす
+        unsafe { asm("ud2", "") }
+    }
+}

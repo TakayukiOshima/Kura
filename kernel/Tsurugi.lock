@@ -1,0 +1,9 @@
+# このファイルは tsr が自動生成する。手で編集しないこと。
+version = 1
+
+[[package]]
+name = "kura_abi"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/kernel/../abi"
+sha256 = "cf76f33f3b2f7f7b84a1f36b7e84d97481545e5fd1ed9111b8d751cb2ca20274"
+dependencies = []

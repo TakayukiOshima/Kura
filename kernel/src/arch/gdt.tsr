@@ -1,0 +1,115 @@
+//! GDT・TSS・IDT・コアごとの領域・syscall の設定と、CPU の保護機能の有効化（SR-04、SR-06）
+
+use kura_kernel.arch.cpu
+use kura_kernel.console
+
+extern "C" {
+    fn kura_isr_addr(i: u64) -> u64
+    fn kura_syscall_addr() -> u64
+    fn kura_load_gdt(desc: u64)
+    fn kura_load_idt(desc: u64)
+}
+
+/// コアごとの領域（GS ベース）。並びは entry.S と一致させる
+@repr(C)
+@derive(Clone, Copy)
+pub struct PerCpu {
+    pub self_ptr: u64
+    pub kstack_top: u64
+    pub current_tcb: u64
+    pub scratch: u64
+    pub core_id: u64
+}
+
+pub static mut PERCPU: [64]PerCpu = [PerCpu { self_ptr: 0, kstack_top: 0, current_tcb: 0, scratch: 0, core_id: 0 }; 64]
+
+pub const KSTACK_SIZE: u64 = 16384
+@align(4096)
+pub static mut KSTACKS: [1048576]u8 = [0; 1048576]
+/// 二重フォールト・NMI 用の別スタック（IST1）
+@align(4096)
+static mut IST_STACKS: [262144]u8 = [0; 262144]
+
+static mut GDT: [7]u64 = [0; 7]
+static mut TSS: [26]u32 = [0; 26]
+@align(16)
+static mut IDT: [512]u64 = [0; 512]
+static mut DESC: [2]u64 = [0; 2]
+
+fn addr_of_gdt() -> u64 {
+    // SAFETY: アドレスを取るだけ
+    unsafe { &GDT as *const [7]u64 as u64 }
+}
+
+pub fn percpu(i: u64) -> &'static mut PerCpu {
+    // SAFETY: i は 64 未満。各コアは自分の領域だけを書く
+    unsafe { &mut PERCPU[(i & 63) as usize] }
+}
+
+/// コア i の GDT・TSS・IDT・syscall・保護機能を設定する
+pub fn init_core(i: u64) {
+    // SAFETY: 起動処理（割込み禁止・単一コア）の中で一度だけ行う。各値は Intel SDM の形式どおり
+    unsafe {
+        let kstack_top = &KSTACKS as *const [1048576]u8 as u64 + (i + 1) * KSTACK_SIZE
+        let ist_top = &IST_STACKS as *const [262144]u8 as u64 + (i + 1) * 4096
+        let self_ptr = &PERCPU[(i & 63) as usize] as *const PerCpu as u64
+        let p = percpu(i)
+        p.self_ptr = self_ptr
+        p.kstack_top = kstack_top
+        p.core_id = i
+        // TSS：rsp0 = カーネルスタック、IST1 = 別スタック
+        TSS[1] = kstack_top as u32
+        TSS[2] = (kstack_top >> 32) as u32
+        TSS[9] = ist_top as u32
+        TSS[10] = (ist_top >> 32) as u32
+        TSS[25] = 104 << 16
+        let tss = &TSS as *const [26]u32 as u64
+        GDT[0] = 0
+        GDT[1] = 0x00AF_9A00_0000_FFFF
+        GDT[2] = 0x00CF_9200_0000_FFFF
+        GDT[3] = 0x00CF_F200_0000_FFFF
+        GDT[4] = 0x00AF_FA00_0000_FFFF
+        GDT[5] = 103 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56)
+        GDT[6] = tss >> 32
+        DESC[0] = (7 * 8 - 1) | (addr_of_gdt() << 16)
+        DESC[1] = addr_of_gdt() >> 48
+        kura_load_gdt(&DESC as *const [2]u64 as u64)
+        // IDT：割込みゲート（DPL 0）。2（NMI）・8（二重フォールト）・18（マシンチェック）は IST1
+        let mut v: u64 = 0
+        while v < 256 {
+            let h = kura_isr_addr(v)
+            let ist: u64 = if v == 2 || v == 8 || v == 18 { 1 } else { 0 }
+            IDT[(2 * v) as usize] = (h & 0xFFFF) | (0x08u64 << 16) | (ist << 32) | (0x8Eu64 << 40) | (((h >> 16) & 0xFFFF) << 48)
+            IDT[(2 * v + 1) as usize] = h >> 32
+            v += 1
+        }
+        DESC[0] = (256 * 16 - 1) | ((&IDT as *const [512]u64 as u64) << 16)
+        DESC[1] = (&IDT as *const [512]u64 as u64) >> 48
+        kura_load_idt(&DESC as *const [2]u64 as u64)
+        // GS：カーネル実行中はコアごとの領域、ユーザへ戻るとき swapgs で入れ替える
+        cpu.wrmsr(0xC000_0101, self_ptr)
+        cpu.wrmsr(0xC000_0102, 0)
+        // syscall：EFER.SCE | NXE、STAR（カーネル 0x08、ユーザ 0x1B/0x23）、LSTAR、SFMASK（IF・TF・DF・AC を落とす）
+        cpu.wrmsr(0xC000_0080, cpu.rdmsr(0xC000_0080) | 1 | (1 << 11))
+        cpu.wrmsr(0xC000_0081, (0x10u64 << 48) | (0x08u64 << 32))
+        cpu.wrmsr(0xC000_0082, kura_syscall_addr())
+        cpu.wrmsr(0xC000_0084, 0x4_7700)
+    }
+    enable_protections()
+}
+
+/// CR0.WP、CR4 の SMEP・SMAP・UMIP・PGE・OSFXSR（SR-04）。CPU が持たない機能は飛ばして報告する
+fn enable_protections() {
+    cpu.write_cr0((cpu.read_cr0() | (1 << 16) | (1 << 1) | (1 << 5)) & !(1u64 << 2) & !(1u64 << 3))
+    let mut cr4 = cpu.read_cr4() | (1 << 9) | (1 << 10) | (1 << 7)
+    let (_, b7, c7, _) = cpu.cpuid(7, 0)
+    if (b7 >> 7) & 1 == 1 { cr4 |= 1 << 20 } else { console.puts("kura: warning: SMEP not available\n") }
+    if (b7 >> 20) & 1 == 1 { cr4 |= 1 << 21 } else { console.puts("kura: warning: SMAP not available\n") }
+    if (c7 >> 2) & 1 == 1 { cr4 |= 1 << 11 }
+    cpu.write_cr4(cr4)
+}
+
+pub fn smep_smap_enabled() -> (bool, bool) {
+    let c = cpu.read_cr4()
+    ((c >> 20) & 1 == 1, (c >> 21) & 1 == 1)
+}

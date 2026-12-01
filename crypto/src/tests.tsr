@@ -1,0 +1,79 @@
+//! 公開テストベクタ
+
+use kura_crypto.sha256
+use kura_crypto.sha512
+use kura_crypto.ed25519
+
+fn hex(s: &str) -> [64]u8 {
+    let b = s.as_bytes()
+    let mut out: [64]u8 = [0; 64]
+    let mut i = 0
+    while i * 2 + 1 < b.len() && i < 64 {
+        out[i] = (nib(b[2 * i]) << 4) | nib(b[2 * i + 1])
+        i += 1
+    }
+    out
+}
+fn nib(c: u8) -> u8 { if c >= 97 { c - 87 } else { c - 48 } }
+
+fn eq(a: &[]u8, b: &[]u8) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+@test
+fn sha256_abc() {
+    let d = sha256.hash("abc".as_bytes())
+    let e = hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(eq(&d, &e[0..32]))
+    let d2 = sha256.hash("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_bytes())
+    let e2 = hex("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    assert(eq(&d2, &e2[0..32]))
+}
+
+@test
+fn hmac_rfc4231_case2() {
+    let d = sha256.hmac("Jefe".as_bytes(), "what do ya want for nothing?".as_bytes())
+    let e = hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert(eq(&d, &e[0..32]))
+}
+
+@test
+fn sha512_abc() {
+    let d = sha512.hash("abc".as_bytes())
+    let e = hex("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+    assert(eq(&d, &e))
+}
+
+@test
+fn ed25519_rfc8032_test1() {
+    // RFC 8032 7.1 TEST 1（空のメッセージ）
+    let pk = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    let sig = hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    let mut p: [32]u8 = [0; 32]
+    let mut i = 0
+    while i < 32 { p[i] = pk[i]; i += 1 }
+    assert(ed25519.verify(&p, "".as_bytes(), &sig))
+    // 1ビット変えた署名は拒否する
+    let mut bad = sig
+    bad[5] ^= 1
+    assert(!ed25519.verify(&p, "".as_bytes(), &bad))
+}
+
+@test
+fn ed25519_rfc8032_test2() {
+    let pk = hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    let sig = hex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+    let mut p: [32]u8 = [0; 32]
+    let mut i = 0
+    while i < 32 { p[i] = pk[i]; i += 1 }
+    let m: [1]u8 = [0x72]
+    assert(ed25519.verify(&p, &m, &sig))
+    let m2: [1]u8 = [0x73]
+    assert(!ed25519.verify(&p, &m2, &sig))
+}

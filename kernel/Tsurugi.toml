@@ -1,0 +1,19 @@
+[package]
+name = "kura_kernel"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+# カーネルは標準ライブラリなし・ヒープなしでビルドする（LR-01、LR-07、FR-06）
+std = "core"
+
+[target]
+kind = "kernel"
+linker-script = "kernel.ld"
+asm = ["src/arch/entry.S"]
+entry = "_start"
+
+[dependencies]
+kura_abi = { path = "../abi" }
+
+[profile.release]
+overflow = "trap"

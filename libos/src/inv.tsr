@@ -1,0 +1,63 @@
+//! invocation の包み（詳細設計書 4.1）。戻り値はエラーコード
+
+use kura_libos.sys
+use kura_libos.sys.Regs
+use kura_abi
+
+pub fn retype(untyped: u64, typ: u64, size_bits: u64, cnode: u64, slot: u64, count: u64) -> u64 {
+    sys.call_caps(untyped, kura_abi.L_UNTYPED_RETYPE, 4, [typ, size_bits, slot, count], &[cnode]).err()
+}
+pub fn copy(cnode: u64, dst: u64, src_cnode: u64, src: u64, rights: u64) -> u64 {
+    sys.call_caps(cnode, kura_abi.L_CNODE_COPY, 3, [dst, src, rights, 0], &[src_cnode]).err()
+}
+pub fn mint(cnode: u64, dst: u64, src_cnode: u64, src: u64, rights: u64, badge: u64) -> u64 {
+    sys.call_caps(cnode, kura_abi.L_CNODE_MINT, 4, [dst, src, rights, badge], &[src_cnode]).err()
+}
+pub fn move_cap(cnode: u64, dst: u64, src_cnode: u64, src: u64) -> u64 {
+    sys.call_caps(cnode, kura_abi.L_CNODE_MOVE, 2, [dst, src, 0, 0], &[src_cnode]).err()
+}
+pub fn delete(cnode: u64, slot: u64) -> u64 {
+    sys.call(cnode, kura_abi.L_CNODE_DELETE, 1, [slot, 0, 0, 0]).err()
+}
+/// Revoke（Preempted なら完了まで繰り返す）
+pub fn revoke(cnode: u64, slot: u64) -> u64 {
+    loop {
+        let e = sys.call(cnode, kura_abi.L_CNODE_REVOKE, 1, [slot, 0, 0, 0]).err()
+        if e != kura_abi.E_PREEMPTED { return e }
+    }
+}
+pub fn tcb_configure(tcb: u64, fault_ep: u64, ipcbuf_va: u64, cspace: u64, vspace: u64, ipcbuf_frame: u64) -> u64 {
+    sys.call_caps(tcb, kura_abi.L_TCB_CONFIGURE, 2, [fault_ep, ipcbuf_va, 0, 0], &[cspace, vspace, ipcbuf_frame]).err()
+}
+pub fn tcb_set_priority(tcb: u64, authority: u64, prio: u64, mcp: u64) -> u64 {
+    sys.call_caps(tcb, kura_abi.L_TCB_SET_PRIORITY, 2, [prio, mcp, 0, 0], &[authority]).err()
+}
+/// 実行開始の位置とスタック、最初の引数（rdi、rsi）を設定する
+pub fn tcb_write_registers(tcb: u64, resume: bool, rip: u64, rsp: u64, rdi: u64, rsi: u64) -> u64 {
+    sys.call(tcb, kura_abi.L_TCB_WRITE_REGISTERS, 5, [if resume { 1 } else { 0 }, rip, rsp, rdi]).err()
+}
+pub fn tcb_write_registers5(tcb: u64, resume: bool, rip: u64, rsp: u64, rdi: u64, rsi: u64) -> u64 {
+    sys.crate_ipcbuf_set(4, rsi)
+    sys.call(tcb, kura_abi.L_TCB_WRITE_REGISTERS, 5, [if resume { 1 } else { 0 }, rip, rsp, rdi]).err()
+}
+pub fn tcb_resume(tcb: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_RESUME_SUSPEND, 1, [0, 0, 0, 0]).err() }
+pub fn tcb_suspend(tcb: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_RESUME_SUSPEND, 1, [1, 0, 0, 0]).err() }
+pub fn tcb_bind_notification(tcb: u64, ntfn: u64) -> u64 {
+    sys.call_caps(tcb, kura_abi.L_TCB_BIND_NOTIFICATION, 0, [0, 0, 0, 0], &[ntfn]).err()
+}
+pub fn sc_configure(sc: u64, sched_control: u64, budget_ns: u64, period_ns: u64) -> u64 {
+    sys.call_caps(sc, kura_abi.L_SC_CONFIGURE, 3, [budget_ns, period_ns, 8, 0], &[sched_control]).err()
+}
+pub fn sc_bind(sc: u64, tcb: u64) -> u64 { sys.call_caps(sc, kura_abi.L_SC_BIND, 1, [0, 0, 0, 0], &[tcb]).err() }
+pub fn frame_map(frame: u64, vspace: u64, va: u64, perm: u64) -> u64 {
+    sys.call_caps(frame, kura_abi.L_FRAME_MAP, 2, [va, perm, 0, 0], &[vspace]).err()
+}
+pub fn frame_unmap(frame: u64) -> u64 { sys.call(frame, kura_abi.L_FRAME_UNMAP, 0, [0, 0, 0, 0]).err() }
+pub fn pt_map(pt: u64, vspace: u64, va: u64) -> u64 { sys.call_caps(pt, kura_abi.L_PT_MAP, 1, [va, 0, 0, 0], &[vspace]).err() }
+pub fn irq_get(irq_control: u64, vector: u64, cnode: u64, slot: u64) -> u64 {
+    sys.call_caps(irq_control, kura_abi.L_IRQ_GET, 2, [vector, slot, 0, 0], &[cnode]).err()
+}
+pub fn irq_set_notification(handler: u64, ntfn: u64) -> u64 {
+    sys.call_caps(handler, kura_abi.L_IRQ_SET_NOTIFICATION, 0, [0, 0, 0, 0], &[ntfn]).err()
+}
+pub fn irq_ack(handler: u64) -> u64 { sys.call(handler, kura_abi.L_IRQ_ACK, 0, [0, 0, 0, 0]).err() }

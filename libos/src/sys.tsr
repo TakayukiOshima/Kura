@@ -1,0 +1,259 @@
+//! syscall の呼出し（詳細設計書 2.1 のレジスタ割当）
+
+use kura_abi
+
+/// syscall の入出力レジスタ（RAX、RDI、RSI、RDX、R8、R9、R10、R12、R13 の順）
+@repr(C)
+@derive(Clone, Copy)
+pub struct Regs {
+    pub rax: u64
+    pub rdi: u64
+    pub rsi: u64
+    pub rdx: u64
+    pub r8: u64
+    pub r9: u64
+    pub r10: u64
+    pub r12: u64
+    pub r13: u64
+}
+
+impl Regs {
+    pub fn new(num: u64, cptr: u64, tag: u64) -> Regs {
+        Regs { rax: num, rdi: cptr, rsi: tag, rdx: 0, r8: 0, r9: 0, r10: 0, r12: 0, r13: 0 }
+    }
+    pub fn mr(&self, i: u64) -> u64 {
+        match i {
+            0 => self.rdx
+            1 => self.r8
+            2 => self.r9
+            3 => self.r10
+            _ => crate_ipcbuf_get(i)
+        }
+    }
+    pub fn set_mr(&mut self, i: u64, v: u64) {
+        match i {
+            0 => self.rdx = v
+            1 => self.r8 = v
+            2 => self.r9 = v
+            3 => self.r10 = v
+            _ => crate_ipcbuf_set(i, v)
+        }
+    }
+    pub fn err(&self) -> u64 { self.rax }
+    pub fn badge(&self) -> u64 { self.rdi }
+    pub fn label(&self) -> u64 { kura_abi.tag_label(self.rsi) }
+    pub fn len(&self) -> u64 { kura_abi.tag_length(self.rsi) }
+}
+
+/// syscall 命令を実行する。r の内容を入力とし、戻りの RAX〜R10 を r に書き戻す
+pub fn syscall(r: &mut Regs) {
+    let p = r as *mut Regs as u64
+    // SAFETY: p は有効な Regs を指す。syscall は RCX・R11 を壊し、R12・R13 は入力として使う
+    unsafe {
+        asm("movq 0($0), %rax\n movq 8($0), %rdi\n movq 16($0), %rsi\n movq 24($0), %rdx\n movq 32($0), %r8\n movq 40($0), %r9\n movq 48($0), %r10\n movq 56($0), %r12\n movq 64($0), %r13\n syscall\n movq %rax, 0($0)\n movq %rdi, 8($0)\n movq %rsi, 16($0)\n movq %rdx, 24($0)\n movq %r8, 32($0)\n movq %r9, 40($0)\n movq %r10, 48($0)", "{r15},~{rax},~{rdi},~{rsi},~{rdx},~{r8},~{r9},~{r10},~{r12},~{r13},~{rcx},~{r11},~{memory}", p)
+    }
+}
+
+/// IPC バッファの仮想アドレス（すべてのスレッドで同じ位置。カーネルの boot.IPC_BUFFER_VA と同じ）
+pub const IPC_BUFFER_VA: u64 = 0x0000_7FFF_1000_0000
+/// 追加のスレッドの IPC バッファ（i 番目のスレッドは IPC_BUFFER_VA + 0x10000 * i）
+pub fn ipc_buffer_va(thread: u64) -> u64 { IPC_BUFFER_VA + 0x10000 * thread }
+
+static mut MY_IPCBUF: u64 = IPC_BUFFER_VA
+
+/// このスレッドの IPC バッファの位置を設定する（追加スレッドの最初に呼ぶ）
+pub fn set_ipc_buffer(va: u64) {
+    // SAFETY: スレッドごとに一度書く（v0.1 のユーザ空間はスレッドを持つプログラムでも同じ位置を共有しない）
+    unsafe { MY_IPCBUF = va }
+}
+
+pub fn ipcbuf() -> u64 {
+    // SAFETY: 読むだけ
+    unsafe { MY_IPCBUF }
+}
+
+pub fn crate_ipcbuf_get(i: u64) -> u64 {
+    if i >= kura_abi.MSG_MAX_LEN { return 0 }
+    // SAFETY: IPC バッファはマップ済みの 4 KiB で、i < 120
+    unsafe { std.intrinsics.volatile_load((ipcbuf() + 8 * i) as *const u64) }
+}
+pub fn crate_ipcbuf_set(i: u64, v: u64) {
+    if i >= kura_abi.MSG_MAX_LEN { return }
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_store((ipcbuf() + 8 * i) as *mut u64, v) }
+}
+pub fn ipcbuf_set_word(off: u64, v: u64) {
+    // SAFETY: off は IPC バッファの中のオフセット（5.1 の表）
+    unsafe { std.intrinsics.volatile_store((ipcbuf() + off) as *mut u64, v) }
+}
+pub fn ipcbuf_word(off: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_load((ipcbuf() + off) as *const u64) }
+}
+
+/// メッセージ中のバイト列：MR4 以降（IPC バッファの 0x20 から）に置く。最大 (120-4)*8 バイト
+pub const BYTES_MAX: u64 = 928
+pub fn put_bytes(b: &[]u8) -> u64 {
+    let n = if (b.len() as u64) > BYTES_MAX { BYTES_MAX } else { b.len() as u64 }
+    let mut i: u64 = 0
+    while i < n {
+        // SAFETY: IPC バッファの MR4 以降の範囲
+        unsafe { *((ipcbuf() + 32 + i) as *mut u8) = b[i as usize] }
+        i += 1
+    }
+    n
+}
+pub fn get_byte(i: u64) -> u8 {
+    if i >= BYTES_MAX { return 0 }
+    // SAFETY: 同上
+    unsafe { *((ipcbuf() + 32 + i) as *const u8) }
+}
+/// n バイトを運ぶのに必要なメッセージ長（ワード数）
+pub fn words_for(n: u64) -> u64 { 4 + (n + 7) / 8 }
+
+// ---------------- syscall ----------------
+
+pub fn call(cptr: u64, label: u64, len: u64, mr: [4]u64) -> Regs {
+    let mut r = Regs.new(kura_abi.SYS_CALL, cptr, kura_abi.tag(label, len, 0))
+    r.rdx = mr[0]
+    r.r8 = mr[1]
+    r.r9 = mr[2]
+    r.r10 = mr[3]
+    syscall(&mut r)
+    r
+}
+
+pub fn call_timeout(cptr: u64, label: u64, len: u64, mr: [4]u64, timeout_ns: u64) -> Regs {
+    let mut r = Regs.new(kura_abi.SYS_CALL, cptr, kura_abi.tag(label, len, 0))
+    r.rdx = mr[0]
+    r.r8 = mr[1]
+    r.r9 = mr[2]
+    r.r10 = mr[3]
+    r.r13 = timeout_ns
+    syscall(&mut r)
+    r
+}
+
+/// 追加ケイパビリティ付きの Call（invocation 用）
+pub fn call_caps(cptr: u64, label: u64, len: u64, mr: [4]u64, caps: &[]u64) -> Regs {
+    let mut i = 0
+    while i < caps.len() && i < 3 {
+        ipcbuf_set_word(kura_abi.IPCBUF_CAPS + 8 * (i as u64), caps[i])
+        i += 1
+    }
+    let mut r = Regs.new(kura_abi.SYS_CALL, cptr, kura_abi.tag(label, len, caps.len() as u64))
+    r.rdx = mr[0]
+    r.r8 = mr[1]
+    r.r9 = mr[2]
+    r.r10 = mr[3]
+    syscall(&mut r)
+    r
+}
+
+pub fn send(cptr: u64, label: u64, len: u64, mr: [4]u64) -> u64 {
+    let mut r = Regs.new(kura_abi.SYS_SEND, cptr, kura_abi.tag(label, len, 0))
+    r.rdx = mr[0]
+    r.r8 = mr[1]
+    r.r9 = mr[2]
+    r.r10 = mr[3]
+    syscall(&mut r)
+    r.rax
+}
+
+pub fn nbsend(cptr: u64, label: u64, len: u64, mr: [4]u64) -> u64 {
+    let mut r = Regs.new(kura_abi.SYS_NBSEND, cptr, kura_abi.tag(label, len, 0))
+    r.rdx = mr[0]
+    r.r8 = mr[1]
+    r.r9 = mr[2]
+    r.r10 = mr[3]
+    syscall(&mut r)
+    r.rax
+}
+
+/// Recv（reply は Reply の CPtr、0 なら返信を受け付けない）
+pub fn recv(ep: u64, reply: u64) -> Regs {
+    let mut r = Regs.new(kura_abi.SYS_RECV, ep, 0)
+    r.r12 = reply
+    syscall(&mut r)
+    r
+}
+
+pub fn recv_timeout(ep: u64, reply: u64, timeout_ns: u64) -> Regs {
+    let mut r = Regs.new(kura_abi.SYS_RECV, ep, 0)
+    r.r12 = reply
+    r.r13 = timeout_ns
+    syscall(&mut r)
+    r
+}
+
+pub fn nbrecv(ep: u64, reply: u64) -> Regs {
+    let mut r = Regs.new(kura_abi.SYS_NBRECV, ep, 0)
+    r.r12 = reply
+    syscall(&mut r)
+    r
+}
+
+pub fn reply(reply_cptr: u64, label: u64, len: u64, mr: [4]u64) -> u64 {
+    let mut r = Regs.new(kura_abi.SYS_REPLY, 0, kura_abi.tag(label, len, 0))
+    r.r12 = reply_cptr
+    r.rdx = mr[0]
+    r.r8 = mr[1]
+    r.r9 = mr[2]
+    r.r10 = mr[3]
+    syscall(&mut r)
+    r.rax
+}
+
+/// 返信して次を受け取る（サーバのループ用）
+pub fn reply_recv(ep: u64, reply_cptr: u64, label: u64, len: u64, mr: [4]u64) -> Regs {
+    let mut r = Regs.new(kura_abi.SYS_REPLY_RECV, ep, kura_abi.tag(label, len, 0))
+    r.r12 = reply_cptr
+    r.rdx = mr[0]
+    r.r8 = mr[1]
+    r.r9 = mr[2]
+    r.r10 = mr[3]
+    syscall(&mut r)
+    r
+}
+
+pub fn signal(ntfn: u64) -> u64 {
+    let mut r = Regs.new(kura_abi.SYS_SEND, ntfn, 0)
+    syscall(&mut r)
+    r.rax
+}
+
+/// Notification を待つ：戻り値は (エラー, 受け取ったビット)
+pub fn wait(ntfn: u64) -> (u64, u64) {
+    let mut r = Regs.new(kura_abi.SYS_RECV, ntfn, 0)
+    syscall(&mut r)
+    (r.rax, r.rdi)
+}
+
+pub fn yield_now() {
+    let mut r = Regs.new(kura_abi.SYS_YIELD, 0, 0)
+    syscall(&mut r)
+}
+
+// ---------------- デバッグ用 ----------------
+
+pub fn putc(c: u8) {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_PUTC, c as u64, 0)
+    syscall(&mut r)
+}
+
+/// 起動からの時刻（ナノ秒）
+pub fn time_ns() -> u64 {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_TIME, 0, 0)
+    syscall(&mut r)
+    r.rdx
+}
+
+pub fn rdtsc() -> u64 {
+    // SAFETY: ユーザモードでも TSC は読める
+    unsafe { asm("rdtsc\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},~{rdx}") }
+}
+
+pub fn halt(code: u64) -> ! {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_HALT, code, 0)
+    loop { syscall(&mut r) }
+}

@@ -1,0 +1,416 @@
+//! root task（基本設計書 7.1〜7.3）：起動時に全資源を受け取り、署名済みのポリシーファイルに書かれた分だけを
+//! 各サーバに配って起動する。以後はサーバの監視役として残り、異常終了を検知して再起動する（NR-01）。
+
+use kura_root.policy
+use kura_root.policy.{Server, eq}
+use kura_libos.io
+use kura_libos.sys
+use kura_libos.inv
+use kura_libos.server
+use kura_libos.server.ServerInfo
+use kura_abi
+use kura_abi.BootInfo
+use kura_abi.boot
+use kura_abi.elf
+
+const ROOT_CN: u64 = kura_abi.SLOT_CNODE
+const ROOT_VS: u64 = kura_abi.SLOT_VSPACE
+const AUDIT_RING_SLOT: u64 = 7
+/// root task 自身の Endpoint（フォールトとサーバからの要求を受ける）と Reply
+const SLOT_ROOT_EP: u64 = 900
+const SLOT_ROOT_REPLY: u64 = 901
+const SLOT_SCRATCH: u64 = 902
+/// サーバ i の Untyped（予算）とサービス Endpoint
+fn slot_untyped(i: u64) -> u64 { 920 + i }
+fn slot_service(i: u64) -> u64 { 940 + i }
+/// サーバ i のオブジェクトを置くスロットの範囲（256 個ずつ）
+fn slot_base(i: u64) -> u64 { 1024 + 256 * i }
+const SCRATCH_VA: u64 = 0x0000_5000_0000_0000
+const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
+const STACK_PAGES: u64 = 16
+/// フォールトの通知の badge（サーバ番号に足す）
+const FAULT_BADGE: u64 = 0x1000
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! {
+    io.puts("root: panic: ")
+    io.puts(msg)
+    io.puts(" at ")
+    io.puts(loc)
+    io.puts("\n")
+    sys.halt(2)
+}
+
+fn check(e: u64, what: &str) {
+    if e != kura_abi.OK {
+        io.puts("root: ")
+        io.puts(what)
+        io.puts(" failed: ")
+        io.puts(kura_abi.error_name(e))
+        io.puts("\n")
+        sys.halt(3)
+    }
+}
+
+fn bi() -> &'static BootInfo {
+    // SAFETY: カーネルが BOOTINFO_VA に読取専用でマップしている
+    unsafe { &*(server.INFO_VA as *const BootInfo) }
+}
+
+fn initrd() -> &'static []u8 {
+    let b = bi()
+    // SAFETY: カーネルが initrd を読取専用でマップしている
+    unsafe { std.intrinsics.slice_from_raw_parts(b.initrd_vaddr as *const u8, b.initrd_len as usize) }
+}
+
+// ---------------- メモリの割当て ----------------
+
+/// 汎用の Untyped からオブジェクトを1つ作る（bits は Untyped・CNode・Frame の大きさ）
+fn alloc_general(typ: u64, bits: u64, slot: u64) -> u64 {
+    let b = bi()
+    let mut u = b.untyped_start
+    while u < b.untyped_end {
+        let d = b.untyped_desc[(u - b.untyped_start) as usize]
+        if d.is_device == 0 {
+            let e = inv.retype(u, typ, bits, ROOT_CN, slot, 1)
+            if e == kura_abi.OK { return kura_abi.OK }
+            if e != kura_abi.E_NOT_ENOUGH_MEMORY && e != kura_abi.E_RANGE { return e }
+        }
+        u += 1
+    }
+    kura_abi.E_NOT_ENOUGH_MEMORY
+}
+
+/// サーバの構築中の状態
+struct Builder {
+    id: u64
+    ut: u64
+    next: u64
+    vs: u64
+}
+
+impl Builder {
+    fn take(&mut self) -> u64 {
+        let s = self.next
+        self.next += 1
+        if self.next > slot_base(self.id) + 256 { panic("server slot range exhausted") }
+        s
+    }
+    fn make(&mut self, typ: u64, bits: u64) -> u64 {
+        let s = self.take()
+        check(inv.retype(self.ut, typ, bits, ROOT_CN, s, 1), "retype for a server")
+        s
+    }
+    /// Frame をサーバの空間にマップする（途中の表がなければ作る）
+    fn map(&mut self, frame: u64, va: u64, perm: u64) {
+        let mut tries = 0
+        loop {
+            let e = inv.frame_map(frame, self.vs, va, perm)
+            if e == kura_abi.OK { return }
+            if e != kura_abi.E_FAILED_LOOKUP || tries > 3 {
+                io.puts("root: map at ")
+                io.hex(va)
+                io.puts(" perm ")
+                io.dec(perm)
+                io.puts("\n")
+                check(e, "map into a server")
+            }
+            let pt = self.make(kura_abi.OBJ_PAGE_TABLE, 0)
+            check(inv.pt_map(pt, self.vs, va), "page table map")
+            tries += 1
+        }
+    }
+    /// Frame の内容を書く：複製を root の空間に一時的にマップして写す
+    fn fill(&mut self, frame: u64, data: &[]u8, off_in_page: u64) {
+        check(inv.copy(ROOT_CN, SLOT_SCRATCH, ROOT_CN, frame, kura_abi.R_ALL), "copy frame")
+        let mut e = inv.frame_map(SLOT_SCRATCH, ROOT_VS, SCRATCH_VA, kura_abi.MAP_RW)
+        if e == kura_abi.E_FAILED_LOOKUP {
+            // root の空間に一時用の表を作る（初回のみ）
+            let mut k = 0
+            while e == kura_abi.E_FAILED_LOOKUP && k < 3 {
+                let pt = 903 + k
+                check(alloc_general(kura_abi.OBJ_PAGE_TABLE, 0, pt), "scratch page table")
+                inv.pt_map(pt, ROOT_VS, SCRATCH_VA)
+                e = inv.frame_map(SLOT_SCRATCH, ROOT_VS, SCRATCH_VA, kura_abi.MAP_RW)
+                k += 1
+            }
+        }
+        check(e, "scratch map")
+        let mut i: u64 = 0
+        while i < data.len() as u64 && off_in_page + i < 4096 {
+            // SAFETY: SCRATCH_VA に 4 KiB の Frame を読み書き可でマップした
+            unsafe { *((SCRATCH_VA + off_in_page + i) as *mut u8) = data[i as usize] }
+            i += 1
+        }
+        inv.frame_unmap(SLOT_SCRATCH)
+        inv.delete(ROOT_CN, SLOT_SCRATCH)
+    }
+}
+
+/// サーバの起動情報（ServerInfo）を作るための一時的なページ
+@align(4096)
+static mut INFO_PAGE: [4096]u8 = [0; 4096]
+
+fn find_server(ps: &[12]Server, n: usize, name: &[]u8) -> Option[u64] {
+    let mut i = 0
+    while i < n {
+        let a = ps[i].name
+        if a.len() == name.len() {
+            let mut same = true
+            let mut k = 0
+            while k < a.len() { if a[k] != name[k] { same = false }; k += 1 }
+            if same { return Some(i as u64) }
+        }
+        i += 1
+    }
+    None
+}
+
+/// サーバ i を起動する（初回・再起動の両方）
+fn spawn(ps: &[12]Server, n: usize, i: u64) {
+    let p = ps[i as usize]
+    let img_name = p.image
+    let img = initrd()
+    // initrd から ELF を探す
+    let mut found: Option[(usize, usize)] = None
+    let cnt = boot.initrd_count(img)
+    let mut k = 0
+    while k < cnt {
+        match boot.initrd_entry(img, k) {
+            Some((nl, off, len)) => {
+                let e = 16 + k * 64
+                if nl == img_name.len() {
+                    let mut same = true
+                    let mut j = 0
+                    while j < nl { if img[e + j] != img_name[j] { same = false }; j += 1 }
+                    if same { found = Some((off, len)) }
+                }
+            }
+            None => {}
+        }
+        k += 1
+    }
+    let (off, len) = match found { Some(x) => x, None => panic("server image not found in initrd") }
+    let elfimg = &img[off..off + len]
+    let el = match elf.parse(elfimg) { Some(x) => x, None => panic("server image is not an ELF") }
+    let mut b = Builder { id: i, ut: slot_untyped(i), next: slot_base(i), vs: 0 }
+    // ---- オブジェクト ----
+    let cn = b.make(kura_abi.OBJ_CNODE, server.SERVER_CNODE_BITS)
+    let cn_g = b.take()
+    // ガード（64 - 8 ビット）付きの CNode ケイパビリティ（CPtr = スロット番号）
+    check(inv.mint(ROOT_CN, cn_g, ROOT_CN, cn, kura_abi.R_ALL, (56u64 << 58)), "mint cnode guard")
+    b.vs = b.make(kura_abi.OBJ_VSPACE, 0)
+    let tcb = b.make(kura_abi.OBJ_TCB, 0)
+    let ipcbuf = b.make(kura_abi.OBJ_FRAME, 12)
+    let infof = b.make(kura_abi.OBJ_FRAME, 12)
+    let reply = b.make(kura_abi.OBJ_REPLY, 0)
+    // ---- ELF のセグメント ----
+    let mut ph_i: u64 = 0
+    while ph_i < el.phnum {
+        let ph = match elf.phdr(elfimg, &el, ph_i) { Some(x) => x, None => panic("bad phdr") }
+        if ph.kind == elf.PT_LOAD {
+            let w = ph.flags & elf.PF_W != 0
+            let x = ph.flags & elf.PF_X != 0
+            // 書込み可かつ実行可のセグメントは拒否する（W^X、SR-04）
+            if w && x { panic("server image has a W+X segment") }
+            let perm = if x { kura_abi.MAP_RX } else if w { kura_abi.MAP_RW } else { kura_abi.MAP_R }
+            let mut va = ph.vaddr & !4095
+            while va < ph.vaddr + ph.memsz {
+                let f = b.make(kura_abi.OBJ_FRAME, 12)
+                // このページに入るファイルの部分
+                let lo = if va > ph.vaddr { va } else { ph.vaddr }
+                let hi_file = ph.vaddr + ph.filesz
+                if lo < hi_file && lo < va + 4096 {
+                    let end = if hi_file < va + 4096 { hi_file } else { va + 4096 }
+                    let s = (ph.offset + lo - ph.vaddr) as usize
+                    b.fill(f, &elfimg[s..s + (end - lo) as usize], lo - va)
+                }
+                b.map(f, va, perm)
+                va += 4096
+            }
+        }
+        ph_i += 1
+    }
+    // ---- スタック・IPC バッファ・起動情報 ----
+    let mut s: u64 = 0
+    while s < STACK_PAGES {
+        let f = b.make(kura_abi.OBJ_FRAME, 12)
+        b.map(f, STACK_TOP - (s + 1) * 4096, kura_abi.MAP_RW)
+        s += 1
+    }
+    b.map(ipcbuf, sys.IPC_BUFFER_VA, kura_abi.MAP_RW)
+    // SAFETY: INFO_PAGE は root だけが使う一時領域
+    let info = unsafe { &mut *(&mut INFO_PAGE as *mut [4096]u8 as *mut ServerInfo) }
+    info.magic = server.INFO_MAGIC
+    info.id = i + 1
+    let mut c = 0
+    while c < 32 { info.name[c] = if c < p.name.len() { p.name[c] } else { 0 }; c += 1 }
+    info.policy_caps = p.ncaps as u64
+    info.initrd_len = if p.initrd { bi().initrd_len } else { 0 }
+    info.has_audit_ring = if p.audit_ring { 1 } else { 0 }
+    // SAFETY: 同上
+    b.fill(infof, unsafe { &INFO_PAGE }, 0)
+    b.map(infof, server.INFO_VA, kura_abi.MAP_R)
+    if p.initrd {
+        // initrd を読取専用で写す（ファイルサーバ）
+        let mut f = bi().initrd_frames_start
+        let mut va = server.INITRD_VA
+        while f < bi().initrd_frames_end {
+            let d = b.take()
+            check(inv.copy(ROOT_CN, d, ROOT_CN, f, kura_abi.R_READ), "copy initrd frame")
+            b.map(d, va, kura_abi.MAP_R)
+            va += 4096
+            f += 1
+        }
+    }
+    if p.audit_ring {
+        let d = b.take()
+        check(inv.copy(ROOT_CN, d, ROOT_CN, AUDIT_RING_SLOT, kura_abi.R_READ), "copy audit ring")
+        b.map(d, server.AUDIT_RING_VA, kura_abi.MAP_R)
+    }
+    // ---- サーバの CNode にケイパビリティを置く ----
+    check(inv.copy(cn, server.S_CNODE, ROOT_CN, cn_g, kura_abi.R_ALL), "copy own cnode")
+    check(inv.copy(cn, server.S_SERVICE, ROOT_CN, slot_service(i), kura_abi.R_READ), "copy service endpoint")
+    check(inv.move_cap(cn, server.S_REPLY, ROOT_CN, reply), "move reply")
+    match find_server(ps, n, "audit".as_bytes()) {
+        Some(a) => if a != i { check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, i + 1), "mint audit cap") }
+        None => {}
+    }
+    if p.test_privileges {
+        // 結合テスト用のプログラムには、自分の TCB・VSpace・Untyped・SchedControl を渡す
+        check(inv.copy(cn, server.S_TCB, ROOT_CN, tcb, kura_abi.R_ALL), "copy tcb")
+        check(inv.copy(cn, server.S_VSPACE, ROOT_CN, b.vs, kura_abi.R_ALL), "copy vspace")
+        let u = b.take()
+        check(inv.retype(b.ut, kura_abi.OBJ_UNTYPED, 22, ROOT_CN, u, 1), "test untyped")
+        check(inv.move_cap(cn, server.S_UNTYPED, ROOT_CN, u), "move test untyped")
+        check(inv.copy(cn, server.S_SCHED_CONTROL, ROOT_CN, bi().sched_control_start, kura_abi.R_ALL), "sched control")
+    }
+    let mut k2 = 0
+    while k2 < p.ncaps {
+        let cs = p.caps[k2]
+        let dst = server.S_POLICY_CAPS + k2 as u64
+        if eq(cs.kind, "endpoint") {
+            if eq(cs.to, "root") {
+                check(inv.mint(cn, dst, ROOT_CN, SLOT_ROOT_EP, cs.rights & kura_abi.R_WRITE, i + 1), "mint root cap")
+            } else {
+                match find_server(ps, n, cs.to) {
+                    Some(t) => check(inv.mint(cn, dst, ROOT_CN, slot_service(t), cs.rights, cs.badge), "mint policy cap")
+                    None => panic("policy cap refers to an unknown server")
+                }
+            }
+        } else {
+            panic("unknown cap kind in policy")
+        }
+        k2 += 1
+    }
+    // ---- スレッド ----
+    let fault = b.take()
+    check(inv.mint(ROOT_CN, fault, ROOT_CN, SLOT_ROOT_EP, kura_abi.R_WRITE, FAULT_BADGE + i), "mint fault ep")
+    check(inv.tcb_configure(tcb, fault, sys.IPC_BUFFER_VA, cn_g, b.vs, ipcbuf), "tcb configure")
+    check(inv.tcb_set_priority(tcb, kura_abi.SLOT_TCB, p.priority, if p.test_privileges { 254 } else { p.priority }), "set priority")
+    let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
+    check(inv.sc_configure(sc, bi().sched_control_start, p.budget_us * 1000, p.period_us * 1000), "sc configure")
+    check(inv.sc_bind(sc, tcb), "sc bind")
+    check(inv.tcb_write_registers5(tcb, true, el.entry, STACK_TOP - 8, server.INFO_VA, 0), "start thread")
+}
+
+/// サーバ i を止めて、そのオブジェクトをすべて消す（Untyped の revoke でメモリも戻る）
+fn destroy(i: u64) {
+    check(inv.revoke(ROOT_CN, slot_untyped(i)), "revoke server untyped")
+    let mut s = slot_base(i)
+    while s < slot_base(i) + 256 {
+        inv.delete(ROOT_CN, s)
+        s += 1
+    }
+}
+
+fn bits_for_mib(mib: u64) -> u64 {
+    let mut b: u64 = 20
+    while (1u64 << b) < mib * 1048576 && b < 40 { b += 1 }
+    b
+}
+
+@export
+extern "C" fn _start(bootinfo: u64) -> ! {
+    let b = bi()
+    if b.version != kura_abi.BOOTINFO_VERSION { panic("unknown BootInfo version") }
+    io.puts("root: started (")
+    io.dec(b.untyped_end - b.untyped_start)
+    io.puts(" untyped regions, ")
+    io.dec(b.core_count as u64)
+    io.puts(" core)\n")
+    if b.empty_start > 900 { panic("too many boot capabilities") }
+    // ポリシー（initrd 内、ブートローダが署名を検証済み）
+    let img = initrd()
+    let (poff, plen) = match boot.initrd_find(img, "policy.toml") { Some(x) => x, None => panic("policy.toml not found in initrd") }
+    let mut ps: [12]Server = [policy.empty_server(); 12]
+    let n = match policy.parse(&img[poff..poff + plen], &mut ps) {
+        Ok(n) => n
+        Err(line) => {
+            io.puts("root: policy.toml: error at line ")
+            io.dec(line)
+            io.puts(" (unknown key or bad value); refusing to start\n")
+            sys.halt(4)
+        }
+    }
+    check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, SLOT_ROOT_EP), "root endpoint")
+    check(alloc_general(kura_abi.OBJ_REPLY, 0, SLOT_ROOT_REPLY), "root reply")
+    let mut restarts: [12]u64 = [0; 12]
+    let mut i: u64 = 0
+    while i < n as u64 {
+        check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, slot_service(i)), "service endpoint")
+        check(alloc_general(kura_abi.OBJ_UNTYPED, bits_for_mib(ps[i as usize].memory_mib), slot_untyped(i)), "server untyped (memory_mib)")
+        i += 1
+    }
+    // 依存順（ポリシーに書いた順）に起動する
+    i = 0
+    while i < n as u64 {
+        spawn(&ps, n, i)
+        io.puts("root: started ")
+        io.put_bytes(ps[i as usize].name)
+        io.puts("\n")
+        i += 1
+    }
+    // 監視：フォールトを受けたら再起動する。サーバからの要求（状態の問い合わせ・終了の通知）にも答える
+    let mut r = sys.recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY)
+    loop {
+        let badge = r.badge()
+        let label = r.label()
+        if badge >= FAULT_BADGE && badge < FAULT_BADGE + 12 {
+            let id = badge - FAULT_BADGE
+            let p = ps[id as usize]
+            io.puts("root: fault in ")
+            io.put_bytes(p.name)
+            io.puts(" (label ")
+            io.hex(label)
+            io.puts(", addr ")
+            io.hex(r.mr(0))
+            io.puts(", rip ")
+            io.hex(r.mr(2))
+            io.puts(")\n")
+            if p.restart_always {
+                let t0 = sys.time_ns()
+                destroy(id)
+                spawn(&ps, n, id)
+                restarts[id as usize] += 1
+                io.puts("root: restarted ")
+                io.put_bytes(p.name)
+                io.puts(" in ")
+                io.dec((sys.time_ns() - t0) / 1000)
+                io.puts(" us\n")
+            } else {
+                destroy(id)
+            }
+            r = sys.recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY)
+            continue
+        }
+        let mut out: [4]u64 = [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
+        if label == kura_abi.ROOT_STATUS {
+            let id = r.mr(0)
+            if id >= 1 && id <= n as u64 { out = [kura_abi.OK, restarts[(id - 1) as usize], 0, 0] }
+        } else if label == kura_abi.ROOT_EXIT {
+            out = [kura_abi.OK, 0, 0, 0]
+        }
+        r = sys.reply_recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY, 0, 2, out)
+    }
+}

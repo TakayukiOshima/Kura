@@ -1,0 +1,144 @@
+//! ファイルサーバ（基本設計書 7.3、FR-24 の読取専用ルート FS）：initrd の www/ 以下を /srv/www として公開する。
+//! ディレクトリは Endpoint の badge で表し（下位12ビット：公開ディレクトリ番号、ビット12：読取、ビット13：書込、9.1）、
+//! パスを正規化した結果が badge の公開ディレクトリの外に出れば PermissionDenied を返す（T-07）。
+
+use kura_libos.{io, sys, server, rt}
+use kura_abi
+use kura_abi.boot
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+/// 公開ディレクトリ：番号 1 = /srv/www（initrd の "www/"）
+const DIR1_PATH: &str = "/srv/www"
+const DIR1_PREFIX: &str = "www/"
+
+@derive(Clone, Copy)
+struct File {
+    off: usize
+    len: usize
+    used: bool
+}
+
+fn initrd() -> &'static []u8 {
+    let n = server.info().initrd_len
+    // SAFETY: root task が initrd を読取専用でマップしている
+    unsafe { std.intrinsics.slice_from_raw_parts(server.INITRD_VA as *const u8, n as usize) }
+}
+
+/// パスを正規化する（"." と ".." と重複した "/" を処理）。ルートより上に出たら None。結果は out[0..n]
+fn normalize(p: &[]u8, out: &mut [256]u8) -> Option[usize] {
+    let mut n: usize = 0
+    let mut i: usize = 0
+    if p.len() == 0 || p[0] != 47 { return None }
+    while i < p.len() {
+        while i < p.len() && p[i] == 47 { i += 1 }
+        let st = i
+        while i < p.len() && p[i] != 47 { i += 1 }
+        let seg = &p[st..i]
+        if seg.len() == 0 || (seg.len() == 1 && seg[0] == 46) { continue }
+        if seg.len() == 2 && seg[0] == 46 && seg[1] == 46 {
+            if n == 0 { return None }
+            while n > 0 && out[n - 1] != 47 { n -= 1 }
+            if n > 0 { n -= 1 }
+            continue
+        }
+        if n + 1 + seg.len() > 256 { return None }
+        out[n] = 47
+        n += 1
+        let mut k = 0
+        while k < seg.len() { out[n] = seg[k]; n += 1; k += 1 }
+    }
+    Some(n)
+}
+
+fn starts_with(a: &[]u8, b: &str) -> bool {
+    let bb = b.as_bytes()
+    if a.len() < bb.len() { return false }
+    let mut i = 0
+    while i < bb.len() { if a[i] != bb[i] { return false }; i += 1 }
+    true
+}
+
+fn open(badge: u64, path: &[]u8, files: &mut [32]File) -> (u64, u64) {
+    let mut norm: [256]u8 = [0; 256]
+    let n = match normalize(path, &mut norm) { Some(n) => n, None => return (kura_abi.E_PERMISSION_DENIED, 0) }
+    let p = &norm[0..n]
+    let dir = badge & 0xFFF
+    if dir != 1 || badge & kura_abi.FS_BADGE_READ == 0 { return (kura_abi.E_PERMISSION_DENIED, 0) }
+    // 公開ディレクトリの外（正規化後に /srv/www/ で始まらない）なら拒否する
+    if !starts_with(p, DIR1_PATH) || p.len() <= DIR1_PATH.len() || p[DIR1_PATH.len()] != 47 { return (kura_abi.E_PERMISSION_DENIED, 0) }
+    let rest = &p[DIR1_PATH.len() + 1..]
+    let mut name: [64]u8 = [0; 64]
+    let pre = DIR1_PREFIX.as_bytes()
+    if pre.len() + rest.len() > 47 { return (kura_abi.E_FAILED_LOOKUP, 0) }
+    let mut k = 0
+    while k < pre.len() { name[k] = pre[k]; k += 1 }
+    let mut j = 0
+    while j < rest.len() { name[k] = rest[j]; k += 1; j += 1 }
+    // SAFETY: name[0..k] は ASCII（パスのバイト列）
+    let nm = unsafe { std.intrinsics.str_from_utf8_unchecked(&name[0..k]) }
+    let (off, len) = match boot.initrd_find(initrd(), nm) { Some(x) => x, None => return (kura_abi.E_FAILED_LOOKUP, 0) }
+    let mut fd = 0
+    while fd < 32 {
+        if !files[fd].used {
+            files[fd] = File { off: off, len: len, used: true }
+            return (kura_abi.OK, fd as u64)
+        }
+        fd += 1
+    }
+    (kura_abi.E_NOT_ENOUGH_MEMORY, 0)
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    io.puts("fs: started (read-only, /srv/www from initrd)\n")
+    let mut files: [32]File = [File { off: 0, len: 0, used: false }; 32]
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        let badge = r.badge()
+        let mut len: u64 = 2
+        let out: [4]u64 = match r.label() {
+            kura_abi.FS_OPEN => {
+                let n = r.mr(0)
+                let mut p: [256]u8 = [0; 256]
+                let mut i: u64 = 0
+                while i < n && i < 256 { p[i as usize] = sys.get_byte(i); i += 1 }
+                let (e, fd) = open(badge, &p[0..i as usize], &mut files)
+                if e == kura_abi.E_PERMISSION_DENIED {
+                    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, kura_abi.FS_OPEN, badge, 0])
+                }
+                [e, fd, 0, 0]
+            }
+            kura_abi.FS_READ => {
+                let fd = r.mr(0) as usize
+                let pos = r.mr(1) as usize
+                let want = r.mr(3)
+                if fd >= 32 || !files[fd].used { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    let f = files[fd]
+                    let avail = if pos < f.len { f.len - pos } else { 0 }
+                    let mut n = if (avail as u64) < want { avail as u64 } else { want }
+                    if n > sys.BYTES_MAX { n = sys.BYTES_MAX }
+                    let img = initrd()
+                    sys.put_bytes(&img[f.off + pos..f.off + pos + n as usize])
+                    len = sys.words_for(n)
+                    [kura_abi.OK, n, 0, 0]
+                }
+            }
+            kura_abi.FS_WRITE => {
+                if badge & kura_abi.FS_BADGE_WRITE == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+            }
+            kura_abi.FS_STAT => {
+                let fd = r.mr(0) as usize
+                if fd >= 32 || !files[fd].used { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else { [kura_abi.OK, files[fd].len as u64, 0, 1] }
+            }
+            kura_abi.FS_CLOSE => {
+                let fd = r.mr(0) as usize
+                if fd < 32 { files[fd].used = false }
+                [kura_abi.OK, 0, 0, 0]
+            }
+            _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
+        }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)
+    }
+}

@@ -1,0 +1,295 @@
+//! オブジェクトの操作（invocation、詳細設計書 4章）。対象ケイパビリティへの Call で行い、label で操作を指定する。
+//! すべての操作で 4.2 の順に検査し、最初に失敗した項目のエラーを返す。検査をすべて通るまで状態を変えない。
+
+use kura_kernel.mm.phys
+use kura_kernel.mm.vspace
+use kura_kernel.object.types
+use kura_kernel.object.types.{Cap, Tcb, cte, tcb}
+use kura_kernel.object.cdt
+use kura_kernel.object.cspace
+use kura_kernel.object.cnode
+use kura_kernel.object.untyped
+use kura_kernel.ipc.ipc
+use kura_kernel.sched.sched
+use kura_kernel.audit
+use kura_abi
+
+/// 操作に必要な権限と、引数ワード数・追加ケイパビリティ数
+fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
+    let w = kura_abi.R_WRITE
+    Some(match (typ, label) {
+        (kura_abi.OBJ_UNTYPED, kura_abi.L_UNTYPED_RETYPE) => (w, 4, 1)
+        (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_COPY) => (w, 3, 1)
+        (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_MINT) => (w, 4, 1)
+        (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_MOVE) => (w, 2, 1)
+        (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_DELETE) => (w, 1, 0)
+        (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_REVOKE) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_CONFIGURE) => (w, 2, 3)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_PRIORITY) => (w, 2, 1)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_AFFINITY) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_REGISTERS) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_REGISTERS) => (kura_abi.R_READ, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_RESUME_SUSPEND) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_BIND_NOTIFICATION) => (w, 0, 1)
+        (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => (w, 3, 1)
+        (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => (w, 1, 1)
+        (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
+        (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_UNMAP) => (kura_abi.R_READ, 0, 0)
+        (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_MAP) => (w, 1, 1)
+        (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_UNMAP) => (w, 0, 0)
+        (kura_abi.OBJ_IRQ_CONTROL, kura_abi.L_IRQ_GET) => (w, 2, 1)
+        (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_SET_NOTIFICATION) => (w, 0, 1)
+        (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_ACK) => (w, 0, 0)
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_MAP_DMA) => (w, 2, 1)
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_UNMAP_DMA) => (w, 1, 0)
+        _ => return None
+    })
+}
+
+/// 追加ケイパビリティ i 個目の種別の期待値（0 は任意）
+fn extra_type(typ: u64, label: u64, i: u64) -> u64 {
+    match (typ, label, i) {
+        (kura_abi.OBJ_UNTYPED, _, _) => kura_abi.OBJ_CNODE
+        (kura_abi.OBJ_CNODE, _, _) => kura_abi.OBJ_CNODE
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_CONFIGURE, 0) => kura_abi.OBJ_CNODE
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_CONFIGURE, 1) => kura_abi.OBJ_VSPACE
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_CONFIGURE, 2) => kura_abi.OBJ_FRAME
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_PRIORITY, _) => kura_abi.OBJ_TCB
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_BIND_NOTIFICATION, _) => kura_abi.OBJ_NOTIFICATION
+        (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE, _) => kura_abi.OBJ_SCHED_CONTROL
+        (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND, _) => kura_abi.OBJ_TCB
+        (kura_abi.OBJ_FRAME, _, _) => kura_abi.OBJ_VSPACE
+        (kura_abi.OBJ_PAGE_TABLE, _, _) => kura_abi.OBJ_VSPACE
+        (kura_abi.OBJ_IRQ_CONTROL, _, _) => kura_abi.OBJ_CNODE
+        (kura_abi.OBJ_IRQ_HANDLER, _, _) => kura_abi.OBJ_NOTIFICATION
+        (kura_abi.OBJ_IO_SPACE, _, _) => kura_abi.OBJ_FRAME
+        _ => 0
+    }
+}
+
+/// 書込み可能な context の並び（WriteRegisters / ReadRegisters の MR1 以降）
+const REG_ORDER: [12]usize = [15, 17, 5, 4, 3, 2, 7, 8, 0, 1, 6, 9]
+
+/// invocation を実行する。呼出し元 tp、対象のスロット slot。結果は tp の RAX と MR に書く
+pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
+    let t = tcb(tp)
+    let tag = t.ctx[ipc.RSI]
+    let label = kura_abi.tag_label(tag)
+    let len = kura_abi.tag_length(tag)
+    let ncaps = kura_abi.tag_extra_caps(tag)
+    let c = cte(slot).cap.dup()
+    let typ = c.typ()
+    // 種別と label の一致
+    let (need, nargs, nextra) = match requirement(typ, label) {
+        Some(x) => x
+        None => return kura_abi.E_ILLEGAL_OPERATION
+    }
+    // 権限
+    if !c.has(need) {
+        audit.record(kura_abi.AUD_PERMISSION_DENIED, t.id, label, t.ctx[ipc.RDI])
+        return kura_abi.E_PERMISSION_DENIED
+    }
+    // 引数ワード数
+    if len < nargs || ncaps < nextra { return kura_abi.E_TRUNCATED_MESSAGE }
+    // 追加ケイパビリティの解決と種別
+    let mut extra: [3]u64 = [0; 3]
+    let buf = ipc.ipc_buffer_pa(t)
+    let mut i: u64 = 0
+    while i < nextra {
+        if buf == 0 { return kura_abi.E_TRUNCATED_MESSAGE }
+        let cptr = phys.rd64(buf + kura_abi.IPCBUF_CAPS + 8 * i)
+        let s = match cspace.lookup(&t.cspace_root.cap, cptr) {
+            Ok(s) => s
+            Err(e) => return e
+        }
+        let want = extra_type(typ, label, i)
+        if want != 0 && cte(s).cap.typ() != want { return kura_abi.E_INVALID_CAPABILITY }
+        extra[i as usize] = s
+        i += 1
+    }
+    let a0 = ipc.mr(t, 0)
+    let a1 = ipc.mr(t, 1)
+    let a2 = ipc.mr(t, 2)
+    let a3 = ipc.mr(t, 3)
+    match (typ, label) {
+        (kura_abi.OBJ_UNTYPED, _) => {
+            let cn = cte(extra[0]).cap.dup()
+            untyped.retype(slot, a0, a1, &cn, a2, a3)
+        }
+        (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_COPY) | (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_MINT) | (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_MOVE) => {
+            let src_cn = cte(extra[0]).cap.dup()
+            let dst = match cspace.index(&c, a0) { Ok(s) => s, Err(e) => return e }
+            let src = match cspace.index(&src_cn, a1) { Ok(s) => s, Err(e) => return e }
+            if cte(src).cap.is_null() { return kura_abi.E_FAILED_LOOKUP }
+            if label == kura_abi.L_CNODE_MOVE { return cnode.move_cap(src, dst) }
+            let badge = if label == kura_abi.L_CNODE_MINT { Some(a3) } else { None }
+            let r = cnode.copy(src, dst, a2, badge)
+            if r == kura_abi.OK { audit.record(kura_abi.AUD_CAP_GRANT, t.id, cte(dst).cap.typ(), cte(dst).cap.rights()) }
+            r
+        }
+        (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_DELETE) => {
+            match cspace.index(&c, a0) { Ok(s) => cnode.delete(s), Err(e) => e }
+        }
+        (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_REVOKE) => {
+            match cspace.index(&c, a0) {
+                Ok(s) => {
+                    audit.record(kura_abi.AUD_CAP_REVOKE, t.id, cte(s).cap.typ(), a0)
+                    cnode.revoke(s, true)
+                }
+                Err(e) => e
+            }
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_CONFIGURE) => {
+            let tgt = tcb(c.obj())
+            // fault_handler は呼出し元の CSpace の CPtr（0 なら設定しない）
+            let fh = if a0 != 0 {
+                match cspace.lookup(&t.cspace_root.cap, a0) {
+                    Ok(s) => if cte(s).cap.typ() != kura_abi.OBJ_ENDPOINT { return kura_abi.E_INVALID_CAPABILITY } else { s }
+                    Err(e) => return e
+                }
+            } else { 0 }
+            if a1 & 0xFFF != 0 { return kura_abi.E_ALIGNMENT }
+            if !cnode.install(extra[0], types.cte_pa(&tgt.cspace_root)) { return kura_abi.E_DELETE_FIRST }
+            if !cnode.install(extra[1], types.cte_pa(&tgt.vspace_root)) { return kura_abi.E_DELETE_FIRST }
+            if !cnode.install(extra[2], types.cte_pa(&tgt.ipc_buffer)) { return kura_abi.E_DELETE_FIRST }
+            if fh != 0 { cnode.install(fh, types.cte_pa(&tgt.fault_handler)) }
+            tgt.ipc_buffer_vaddr = a1
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_PRIORITY) => {
+            let auth = tcb(cte(extra[0]).cap.obj())
+            if a0 > 255 || a1 > 255 { return kura_abi.E_RANGE }
+            if a0 > auth.mcp as u64 || a1 > auth.mcp as u64 { return kura_abi.E_PERMISSION_DENIED }
+            let tg = c.obj()
+            let was = tcb(tg).in_ready != 0
+            sched.dequeue(tg)
+            tcb(tg).priority = a0 as u8
+            tcb(tg).mcp = a1 as u8
+            if was { sched.enqueue(tg) }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_AFFINITY) => {
+            // SAFETY: 起動時に一度だけ書かれる
+            if a0 >= unsafe { sched.CORE_COUNT } { return kura_abi.E_RANGE }
+            let tg = c.obj()
+            let was = tcb(tg).in_ready != 0
+            sched.dequeue(tg)
+            tcb(tg).affinity = a0 as u16
+            if tcb(tg).sched_context != 0 { types.sched_context(tcb(tg).sched_context).core = a0 }
+            if was { sched.enqueue(tg) }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_REGISTERS) => {
+            let tg = tcb(c.obj())
+            let mut k: u64 = 0
+            while k + 1 < len && k < 12 {
+                tg.ctx[REG_ORDER[k as usize]] = ipc.mr(t, k + 1)
+                k += 1
+            }
+            // ユーザが変えてよいフラグだけを残し、割込みを有効にする（IOPL などは立てさせない）
+            tg.ctx[ipc.RFLAGS] = 0x202
+            tg.ctx[ipc.KIND] = 1
+            if a0 & 1 != 0 && tg.state == kura_abi.TS_INACTIVE { sched.make_ready(c.obj(), now) }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_REGISTERS) => {
+            let tg = c.obj()
+            let n = if a0 > 12 { 12 } else { a0 }
+            let mut k: u64 = 0
+            while k < n {
+                let v = tcb(tg).ctx[REG_ORDER[k as usize]]
+                ipc.set_mr(t, k, v)
+                k += 1
+            }
+            t.ctx[ipc.RSI] = kura_abi.tag(0, n, 0)
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_RESUME_SUSPEND) => {
+            let tg = c.obj()
+            if a0 == 0 {
+                if tcb(tg).state == kura_abi.TS_INACTIVE { sched.make_ready(tg, now) }
+            } else {
+                cnode.suspend(tg)
+            }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_BIND_NOTIFICATION) => {
+            let np = cte(extra[0]).cap.obj()
+            let n = types.notification(np)
+            if n.bound_tcb != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            n.bound_tcb = c.obj()
+            tcb(c.obj()).bound_notification = np
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => {
+            if a1 == 0 || a0 == 0 || a0 > a1 || a2 > types.MAX_REFILLS as u64 { return kura_abi.E_RANGE }
+            let scp = c.obj()
+            let s = types.sched_context(scp)
+            let core_no = cte(extra[0]).cap.w1
+            sched.release_remove(s.core, scp)
+            s.core = core_no
+            sched.sc_configure(scp, sched.ns_to_ticks(a0), sched.ns_to_ticks(a1), now)
+            if s.tcb != 0 && tcb(s.tcb).state == kura_abi.TS_READY {
+                sched.dequeue(s.tcb)
+                sched.make_ready(s.tcb, now)
+            }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => {
+            let scp = c.obj()
+            let s = types.sched_context(scp)
+            let tg = cte(extra[0]).cap.obj()
+            if a0 == 0 {
+                if s.tcb != 0 || tcb(tg).sched_context != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+                s.tcb = tg
+                tcb(tg).sched_context = scp
+                if tcb(tg).state == kura_abi.TS_READY { sched.make_ready(tg, now) }
+            } else {
+                if s.tcb != tg { return kura_abi.E_ILLEGAL_OPERATION }
+                sched.dequeue(tg)
+                sched.release_remove(s.core, scp)
+                tcb(tg).sched_context = 0
+                s.tcb = 0
+            }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => {
+            let vs = cte(extra[0]).cap.dup()
+            vspace.map_frame(slot, &vs, a0, a1)
+        }
+        (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_UNMAP) => vspace.unmap_frame(slot)
+        (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_MAP) => {
+            let vs = cte(extra[0]).cap.dup()
+            vspace.map_table(slot, &vs, a0)
+        }
+        (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_UNMAP) => vspace.unmap_table(slot)
+        (kura_abi.OBJ_IRQ_CONTROL, kura_abi.L_IRQ_GET) => {
+            // デバイス割込み（MSI / MSI-X）に使えるベクタは 0x30〜0xEF
+            if a0 < 0x30 || a0 > 0xEF { return kura_abi.E_RANGE }
+            let cn = cte(extra[0]).cap.dup()
+            let dst = match cspace.index(&cn, a1) { Ok(s) => s, Err(e) => return e }
+            if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }
+            // SAFETY: ビッグカーネルロックの内側
+            if unsafe { cnode.IRQ_ISSUED[a0 as usize] } != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            cte(dst).cap = Cap.new(kura_abi.OBJ_IRQ_HANDLER, kura_abi.R_ALL, 0, 0, a0)
+            cdt.insert_child(slot, dst)
+            // SAFETY: 同上
+            unsafe { cnode.IRQ_ISSUED[a0 as usize] = 1 }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_SET_NOTIFICATION) => {
+            let v = (c.w1 & 255) as usize
+            let n = &cte(extra[0]).cap
+            // SAFETY: 同上
+            unsafe {
+                cnode.IRQ_NTFN[v] = n.obj()
+                cnode.IRQ_BADGE[v] = if n.w1 == 0 { 1 } else { n.w1 }
+            }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_ACK) => kura_abi.OK
+        // IOMMU（VT-d）はこの試作版では未対応：DMA 範囲の設定は拒否する
+        (kura_abi.OBJ_IO_SPACE, _) => kura_abi.E_ILLEGAL_OPERATION
+        _ => kura_abi.E_ILLEGAL_OPERATION
+    }
+}

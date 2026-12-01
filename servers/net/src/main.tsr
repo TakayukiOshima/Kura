@@ -1,0 +1,61 @@
+//! ネットワークサーバ（基本設計書 7.3）。ソケットはケイパビリティとして発行し、ポートの待受はポリシーで許可された番号
+//! （Endpoint の badge の下位16ビット、9.1）だけ可能。この試作版は NIC ドライバを持たず、待受の権限管理と
+//! ループバックのソケット表だけを実装する（TCP/IP スタックは今後の版）。
+
+use kura_libos.{io, sys, server, rt}
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+@derive(Clone, Copy)
+struct Sock {
+    port: u64
+    owner: u64
+    used: bool
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    io.puts("net: started (policy-checked sockets; no NIC driver in this prototype)\n")
+    let mut socks: [64]Sock = [Sock { port: 0, owner: 0, used: false }; 64]
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        let badge = r.badge()
+        let out: [4]u64 = match r.label() {
+            kura_abi.NET_LISTEN => {
+                let port = r.mr(0)
+                // 許可されたポート（badge の下位 16 ビット）以外は拒否し、監査に記録する（T-06）
+                if port == 0 || port > 65535 || (badge & 0xFFFF) != port {
+                    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, kura_abi.NET_LISTEN, port, 0])
+                    [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+                } else {
+                    let mut s = 0
+                    let mut res: [4]u64 = [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
+                    while s < 64 {
+                        if socks[s].used && socks[s].port == port { res = [kura_abi.E_DELETE_FIRST, 0, 0, 0]; break }
+                        s += 1
+                    }
+                    if res[0] != kura_abi.E_DELETE_FIRST {
+                        s = 0
+                        while s < 64 {
+                            if !socks[s].used {
+                                socks[s] = Sock { port: port, owner: badge, used: true }
+                                res = [kura_abi.OK, s as u64, 0, 0]
+                                break
+                            }
+                            s += 1
+                        }
+                    }
+                    res
+                }
+            }
+            kura_abi.NET_CLOSE => {
+                let s = r.mr(0) as usize
+                if s < 64 && socks[s].used && socks[s].owner == badge { socks[s].used = false; [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+            }
+            _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
+        }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 2, out)
+    }
+}

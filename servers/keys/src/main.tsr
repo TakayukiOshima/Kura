@@ -1,0 +1,72 @@
+//! 鍵管理サーバ（基本設計書 7.3、SR-09、SR-10、FR-26）：鍵素材を外へ出さず、処理を代行して結果だけを返す。
+//! 乱数はハードウェア乱数源（RDRAND）から得る。この試作版の「署名」は鍵ごとの HMAC-SHA256（公開鍵署名は今後の版）。
+
+use kura_libos.{io, sys, server, rt}
+use kura_crypto.sha256
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+fn rdrand() -> u64 {
+    // SAFETY: RDRAND（QEMU の -cpu max・実機の x86-64 で利用可能）。キャリーが立つまで再試行する
+    unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") }
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    // 鍵（4 本）はこのサーバのメモリ内にのみ置く
+    let mut keys: [4][32]u8 = [[0; 32]; 4]
+    let mut k = 0
+    while k < 4 {
+        let mut i = 0
+        while i < 4 {
+            let v = rdrand()
+            let mut j = 0
+            while j < 8 { keys[k][i * 8 + j] = (v >> (8 * j as u64)) as u8; j += 1 }
+            i += 1
+        }
+        k += 1
+    }
+    io.puts("keys: started (4 keys generated from RDRAND)\n")
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        let badge = r.badge()
+        let mut len: u64 = 2
+        let out: [4]u64 = match r.label() {
+            kura_abi.KEYS_RANDOM => {
+                let mut n = r.mr(0)
+                if n > 256 { n = 256 }
+                let mut buf: [256]u8 = [0; 256]
+                let mut i: u64 = 0
+                while i < n {
+                    if i % 8 == 0 {
+                        let v = rdrand()
+                        let mut j: u64 = 0
+                        while j < 8 && i + j < n { buf[(i + j) as usize] = (v >> (8 * j)) as u8; j += 1 }
+                    }
+                    i += 1
+                }
+                sys.put_bytes(&buf[0..n as usize])
+                len = sys.words_for(n)
+                [kura_abi.OK, n, 0, 0]
+            }
+            kura_abi.KEYS_SIGN => {
+                // badge = 使用を許可された鍵の番号（9.1）。MR1 = データの長さ、データは IPC バッファ
+                if badge >= 4 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                    let mut n = r.mr(1)
+                    if n > 512 { n = 512 }
+                    let mut d: [512]u8 = [0; 512]
+                    let mut i: u64 = 0
+                    while i < n { d[i as usize] = sys.get_byte(i); i += 1 }
+                    let mac = sha256.hmac(&keys[badge as usize], &d[0..n as usize])
+                    sys.put_bytes(&mac)
+                    len = sys.words_for(32)
+                    [kura_abi.OK, 32, 0, 0]
+                }
+            }
+            _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
+        }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)
+    }
+}

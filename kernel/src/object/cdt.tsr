@@ -1,0 +1,113 @@
+//! ケイパビリティ派生木（CDT、基本設計書 3.4）。
+//! CTE どうしを深さ優先順の双方向リストでつなぎ、各 CTE に深さを持たせる。ある CTE の子孫は、リスト上で直後に続く
+//! 「深さがそれより大きい」CTE の並びである。追加のメモリは使わない（FR-06）。
+
+use kura_kernel.object.types.{Cte, cte}
+
+const LOW: u64 = 31
+
+pub fn depth(c: &Cte) -> u64 { (c.prev & LOW) | ((c.next & LOW) << 5) }
+pub fn prev_of(c: &Cte) -> u64 { c.prev & !LOW }
+pub fn next_of(c: &Cte) -> u64 { c.next & !LOW }
+
+fn set(c: &mut Cte, prev: u64, next: u64, d: u64) {
+    c.prev = prev | (d & LOW)
+    c.next = next | ((d >> 5) & LOW)
+}
+
+fn set_prev(pa: u64, prev: u64) {
+    let c = cte(pa)
+    c.prev = prev | (c.prev & LOW)
+}
+fn set_next(pa: u64, next: u64) {
+    let c = cte(pa)
+    c.next = next | (c.next & LOW)
+}
+
+/// 深さの上限（10 ビット）
+pub const MAX_DEPTH: u64 = 1023
+
+/// 新しい根（親なし）として初期化する
+pub fn init_root(pa: u64) {
+    set(cte(pa), 0, 0, 0)
+}
+
+/// parent の子として new をすぐ後ろに入れる
+pub fn insert_child(parent: u64, new: u64) -> bool {
+    let d = depth(cte(parent)) + 1
+    if d > MAX_DEPTH { return false }
+    let after = next_of(cte(parent))
+    set(cte(new), parent, after, d)
+    set_next(parent, new)
+    if after != 0 { set_prev(after, new) }
+    true
+}
+
+/// pa をリストから外す（子孫がないことを呼出し元が確認していること）
+pub fn unlink(pa: u64) {
+    let c = cte(pa)
+    let p = prev_of(c)
+    let n = next_of(c)
+    if p != 0 { set_next(p, n) }
+    if n != 0 { set_prev(n, p) }
+    set(c, 0, 0, 0)
+}
+
+/// old の位置（深さ・前後）を new が引き継ぐ（Move）
+pub fn replace(old: u64, new: u64) {
+    let o = cte(old)
+    let p = prev_of(o)
+    let n = next_of(o)
+    let d = depth(o)
+    set(cte(new), p, n, d)
+    if p != 0 { set_next(p, new) }
+    if n != 0 { set_prev(n, new) }
+    set(cte(old), 0, 0, 0)
+}
+
+/// 子孫があるか
+pub fn has_children(pa: u64) -> bool {
+    let c = cte(pa)
+    let n = next_of(c)
+    n != 0 && depth(cte(n)) > depth(c)
+}
+
+/// CDT 上の親（なければ 0）
+pub fn parent_of(pa: u64) -> u64 {
+    let d = depth(cte(pa))
+    if d == 0 { return 0 }
+    let mut p = prev_of(cte(pa))
+    while p != 0 {
+        if depth(cte(p)) < d { return p }
+        p = prev_of(cte(p))
+    }
+    0
+}
+
+/// 子孫のうちリスト上で最後のもの（子孫がなければ 0）
+pub fn last_descendant(pa: u64) -> u64 {
+    let d = depth(cte(pa))
+    let mut last: u64 = 0
+    let mut n = next_of(cte(pa))
+    while n != 0 && depth(cte(n)) > d {
+        last = n
+        n = next_of(cte(n))
+    }
+    last
+}
+
+/// 整合性の検査（テスト・デバッグ用）：前後のリンクが相互に一致し、深さの増え方が1ずつであること
+pub fn check_list(start: u64) -> bool {
+    let mut p = start
+    let mut steps = 0
+    while p != 0 && steps < 1000000 {
+        let n = next_of(cte(p))
+        if n != 0 {
+            if prev_of(cte(n)) != p { return false }
+            if depth(cte(n)) > depth(cte(p)) + 1 { return false }
+        }
+        p = n
+        steps += 1
+    }
+    steps < 1000000
+}

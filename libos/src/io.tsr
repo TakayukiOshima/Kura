@@ -1,0 +1,61 @@
+//! コンソール出力（デバッグ用 syscall 経由）
+
+use kura_libos.sys
+
+pub fn puts(s: &str) {
+    let b = s.as_bytes()
+    let mut i = 0
+    while i < b.len() {
+        sys.putc(b[i])
+        i += 1
+    }
+}
+
+pub fn put_bytes(b: &[]u8) {
+    let mut i = 0
+    while i < b.len() {
+        sys.putc(b[i])
+        i += 1
+    }
+}
+
+pub fn dec(v: u64) {
+    let mut buf: [20]u8 = [0; 20]
+    let mut n = 0
+    let mut x = v
+    if x == 0 { sys.putc(48); return }
+    while x > 0 {
+        buf[n] = 48 + (x % 10) as u8
+        x /= 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        sys.putc(buf[n])
+    }
+}
+
+pub fn hex(v: u64) {
+    puts("0x")
+    let mut i: i64 = 60
+    let mut started = false
+    while i >= 0 {
+        let d = ((v >> (i as u64)) & 15) as u8
+        if d != 0 || started || i == 0 {
+            started = true
+            sys.putc(if d < 10 { 48 + d } else { 87 + d })
+        }
+        i -= 4
+    }
+}
+
+pub fn hex_bytes(b: &[]u8) {
+    let mut i = 0
+    while i < b.len() {
+        let h = b[i] >> 4
+        let l = b[i] & 15
+        sys.putc(if h < 10 { 48 + h } else { 87 + h })
+        sys.putc(if l < 10 { 48 + l } else { 87 + l })
+        i += 1
+    }
+}

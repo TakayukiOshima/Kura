@@ -1,0 +1,244 @@
+//! CNode の操作（Copy・Mint・Move・Delete・Revoke）と、最後のケイパビリティが消えたオブジェクトの破棄（基本設計書 3.4）。
+//! Delete は子孫が残っていれば RevokeFirst を返す。Revoke は子孫をリストの後ろから順に消し、一定件数ごとに中断する（Preempted）。
+
+use kura_kernel.mm.phys
+use kura_kernel.mm.vspace
+use kura_kernel.object.types
+use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.cdt
+use kura_kernel.object.cspace
+use kura_kernel.object.untyped
+use kura_kernel.ipc.ipc
+use kura_kernel.sched.sched
+use kura_abi
+
+/// 割込み番号 → Notification（物理アドレス）と badge（IRQHandler、6.2）
+pub static mut IRQ_NTFN: [256]u64 = [0; 256]
+pub static mut IRQ_BADGE: [256]u64 = [0; 256]
+pub static mut IRQ_ISSUED: [256]u8 = [0; 256]
+
+/// Revoke の1回の呼出しで消す件数の上限（これを超えたら Preempted を返して中断する）
+pub const REVOKE_BATCH: u64 = 1024
+
+/// 現在時刻（ホスト上のテストでは 0）
+pub static mut NOW: u64 = 0
+
+fn now() -> u64 {
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe { NOW }
+}
+
+/// 同じオブジェクトを指す別のケイパビリティが残っていないか：CDT 上の親が Untyped なら、それが最後の参照
+fn is_final(slot: u64) -> bool {
+    let p = cdt.parent_of(slot)
+    p != 0 && cte(p).cap.typ() == kura_abi.OBJ_UNTYPED && cte(p).cap.typ() != cte(slot).cap.typ()
+}
+
+/// TCB 内に埋め込まれたスロットを空にする
+fn clear_embedded(pa: u64) {
+    if !cte(pa).cap.is_null() {
+        // 埋め込みスロットは子を持たない（外から指定できないため）
+        if !cdt.has_children(pa) { cdt.unlink(pa) }
+        cte(pa).cap = Cap.null()
+    }
+}
+
+/// スレッドを止める（Suspend）：待ちを取り消し、実行キューから外す
+pub fn suspend(tp: u64) {
+    let t = tcb(tp)
+    ipc.cancel_ipc(tp)
+    sched.dequeue(tp)
+    t.state = kura_abi.TS_INACTIVE
+    let c = sched.core(t.affinity as u64)
+    if c.current == tp { c.current = 0 }
+}
+
+/// TCB の破棄時：FPU の持ち主の記録を消す（解放後のメモリに退避しないように）
+fn forget_fpu(tp: u64) {
+    let mut i: u64 = 0
+    while i < 64 {
+        if sched.core(i).fpu_owner == tp { sched.core(i).fpu_owner = 0 }
+        i += 1
+    }
+}
+
+/// オブジェクトの破棄（最後の参照が消えたとき）
+fn finalize(slot: u64) {
+    let typ = cte(slot).cap.typ()
+    let obj = cte(slot).cap.obj()
+    match typ {
+        kura_abi.OBJ_TCB => {
+            suspend(obj)
+            forget_fpu(obj)
+            let t = tcb(obj)
+            if t.sched_context != 0 {
+                types.sched_context(t.sched_context).tcb = 0
+                t.sched_context = 0
+            }
+            if t.bound_notification != 0 {
+                types.notification(t.bound_notification).bound_tcb = 0
+                t.bound_notification = 0
+            }
+            clear_embedded(types.cte_pa(&t.cspace_root))
+            clear_embedded(types.cte_pa(&t.vspace_root))
+            clear_embedded(types.cte_pa(&t.ipc_buffer))
+            clear_embedded(types.cte_pa(&t.fault_handler))
+        }
+        kura_abi.OBJ_ENDPOINT => ipc.cancel_all(obj, now())
+        kura_abi.OBJ_NOTIFICATION => {
+            ipc.cancel_all(obj, now())
+            let n = types.notification(obj)
+            if n.bound_tcb != 0 { tcb(n.bound_tcb).bound_notification = 0 }
+            n.bound_tcb = 0
+            let mut i: usize = 0
+            while i < 256 {
+                // SAFETY: ビッグカーネルロックの内側
+                unsafe { if IRQ_NTFN[i] == obj { IRQ_NTFN[i] = 0 } }
+                i += 1
+            }
+        }
+        kura_abi.OBJ_REPLY => {
+            let r = types.reply(obj)
+            if r.caller != 0 {
+                let c = r.caller
+                ipc.cancel_ipc(c)
+                tcb(c).ctx[ipc.RAX] = kura_abi.E_INVALID_CAPABILITY
+                sched.make_ready(c, now())
+            }
+            if r.bound_tcb != 0 && tcb(r.bound_tcb).reply == obj { tcb(r.bound_tcb).reply = 0 }
+        }
+        kura_abi.OBJ_SCHED_CONTEXT => {
+            let s = types.sched_context(obj)
+            sched.release_remove(s.core, obj)
+            if s.tcb != 0 {
+                sched.dequeue(s.tcb)
+                tcb(s.tcb).sched_context = 0
+            }
+            s.tcb = 0
+        }
+        kura_abi.OBJ_VSPACE => {
+            vspace.asid_free(cte(slot).cap.w1 & 0xFFF)
+        }
+        kura_abi.OBJ_CNODE => {
+            let n: u64 = 1u64 << cte(slot).cap.size_bits()
+            let mut i: u64 = 0
+            while i < n {
+                let s = obj + i * 32
+                let c = &cte(s).cap
+                if !c.is_null() {
+                    if c.typ() == kura_abi.OBJ_CNODE && c.obj() == obj {
+                        // 自分自身を指すスロットは外すだけ
+                        if !cdt.has_children(s) { cdt.unlink(s) }
+                        cte(s).cap = Cap.null()
+                    } else {
+                        let _ = revoke(s, false)
+                        delete_leaf(s)
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 子孫のないスロットを消す（マップの解除・最後の参照ならオブジェクトの破棄を含む）
+pub fn delete_leaf(slot: u64) {
+    let typ = cte(slot).cap.typ()
+    if typ == kura_abi.OBJ_NULL { return }
+    if typ == kura_abi.OBJ_FRAME { vspace.unmap_frame(slot) }
+    if typ == kura_abi.OBJ_PAGE_TABLE { vspace.unmap_table(slot) }
+    if typ == kura_abi.OBJ_IRQ_HANDLER {
+        let v = (cte(slot).cap.w1 & 255) as usize
+        // SAFETY: ビッグカーネルロックの内側
+        unsafe {
+            IRQ_NTFN[v] = 0
+            IRQ_ISSUED[v] = 0
+        }
+    }
+    let fin = is_final(slot)
+    if fin { finalize(slot) }
+    cdt.unlink(slot)
+    cte(slot).cap = Cap.null()
+}
+
+/// Delete（4.1 の 0x13）
+pub fn delete(slot: u64) -> u64 {
+    if cte(slot).cap.is_null() { return kura_abi.OK }
+    if cdt.has_children(slot) { return kura_abi.E_REVOKE_FIRST }
+    delete_leaf(slot)
+    kura_abi.OK
+}
+
+/// Revoke（4.1 の 0x14）：子孫をすべて消す。完了後、Untyped ならウォーターマークを 0 に戻す（6.1）。
+/// preemptible が true なら REVOKE_BATCH 件ごとに Preempted を返す（再実行すれば続きから再開する）
+pub fn revoke(slot: u64, preemptible: bool) -> u64 {
+    let mut n: u64 = 0
+    loop {
+        let last = cdt.last_descendant(slot)
+        if last == 0 { break }
+        delete_leaf(last)
+        n += 1
+        if preemptible && n >= REVOKE_BATCH && cdt.has_children(slot) { return kura_abi.E_PREEMPTED }
+    }
+    let c = &mut cte(slot).cap
+    if c.typ() == kura_abi.OBJ_UNTYPED { c.w1 = c.w1 & untyped.DEVICE_BIT }
+    kura_abi.OK
+}
+
+/// Copy / Mint（4.1 の 0x10・0x11）：src を権限 rights で縮めた子を dst に作る
+pub fn copy(src: u64, dst: u64, rights: u64, badge: Option[u64]) -> u64 {
+    let s = &cte(src).cap
+    if s.is_null() { return kura_abi.E_FAILED_LOOKUP }
+    if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }
+    // Untyped（ウォーターマークを共有できない）・Reply（1回限り）・IRQControl は複製できない
+    let t = s.typ()
+    if t == kura_abi.OBJ_UNTYPED || t == kura_abi.OBJ_REPLY || t == kura_abi.OBJ_IRQ_CONTROL {
+        return kura_abi.E_ILLEGAL_OPERATION
+    }
+    let mut c = s.derive(rights, badge)
+    // CNode の Mint は badge の代わりにガード（63:58 長さ、57:0 値）を設定する
+    if t == kura_abi.OBJ_CNODE {
+        match badge {
+            Some(g) => if s.w1 == 0 { c.w1 = g }
+            None => {}
+        }
+    }
+    // マップ情報は複製しない（複製は未マップの Frame として扱う）
+    if t == kura_abi.OBJ_FRAME || t == kura_abi.OBJ_PAGE_TABLE { c.w1 = 0 }
+    cte(dst).cap = c
+    if !cdt.insert_child(src, dst) {
+        cte(dst).cap = Cap.null()
+        return kura_abi.E_RANGE
+    }
+    kura_abi.OK
+}
+
+/// Move（4.1 の 0x12）
+pub fn move_cap(src: u64, dst: u64) -> u64 {
+    if cte(src).cap.is_null() { return kura_abi.E_FAILED_LOOKUP }
+    if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }
+    if src == dst { return kura_abi.OK }
+    let c = cte(src).cap.dup()
+    cte(dst).cap = c
+    cdt.replace(src, dst)
+    cte(src).cap = Cap.null()
+    kura_abi.OK
+}
+
+/// カーネルが他のスロットへ写すとき（TCB の Configure など）：dst を空にしてから src の子として写す
+pub fn install(src: u64, dst: u64) -> bool {
+    if !cte(dst).cap.is_null() {
+        if cdt.has_children(dst) { return false }
+        delete_leaf(dst)
+    }
+    let c = cte(src).cap.derive(kura_abi.R_ALL, None)
+    cte(dst).cap = c
+    if !cdt.insert_child(src, dst) {
+        cte(dst).cap = Cap.null()
+        return false
+    }
+    true
+}
+
+pub fn get_index(cn: &Cap, i: u64) -> Result[u64, u64] { cspace.index(cn, i) }

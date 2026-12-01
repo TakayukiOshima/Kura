@@ -1,0 +1,24 @@
+//! 試験用ドライバ（結合テスト T-05）：応答し、要求されると異常終了する。root task が再起動する（NR-01）
+
+use kura_libos.{io, sys, server, rt}
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    io.puts("drv: started (generation ")
+    io.dec(sys.time_ns() / 1000)
+    io.puts(")\n")
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        if r.label() == kura_abi.DRV_CRASH {
+            io.puts("drv: crashing on request (null pointer write)\n")
+            // SAFETY: 意図的に未マップのアドレスへ書き、ページフォールトを起こす
+            unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
+        }
+        let out: [4]u64 = if r.label() == kura_abi.DRV_PING { [kura_abi.OK, server.info().id, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 2, out)
+    }
+}

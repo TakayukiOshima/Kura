@@ -1,0 +1,286 @@
+//! Kura のカーネルとユーザ空間が共有する ABI（詳細設計書 2〜5章、8章、9章）。
+//! syscall 番号・エラーコード・ラベル・データ配置はこのパッケージに一度だけ書き、
+//! カーネルと libos の両方がこれを使う（LR-09：両者の食い違いを防ぐ）。
+//!
+//! ABI の版。互換性のない変更をしたら上げる（要件 4.3：1.0 以降は後方互換を保つ）
+pub const ABI_VERSION: u32 = 1
+
+// ---------------- syscall 番号（2.3、基本設計書 4.1） ----------------
+pub const SYS_SEND: u64 = 1
+pub const SYS_NBSEND: u64 = 2
+pub const SYS_CALL: u64 = 3
+pub const SYS_RECV: u64 = 4
+pub const SYS_NBRECV: u64 = 5
+pub const SYS_REPLY: u64 = 6
+pub const SYS_REPLY_RECV: u64 = 7
+pub const SYS_YIELD: u64 = 8
+/// デバッグ出力（debug ビルドのみ）。RDI の下位8ビットをシリアルに出す
+pub const SYS_DEBUG_PUTC: u64 = 0xFF00
+/// デバッグ用：TSC を読む代わりにカーネルの時刻（ナノ秒）を返す
+pub const SYS_DEBUG_TIME: u64 = 0xFF01
+/// デバッグ用：システムを停止する（QEMU の結合テスト用。RDI が終了コード）
+pub const SYS_DEBUG_HALT: u64 = 0xFF02
+
+// ---------------- エラーコード（2.3） ----------------
+pub const OK: u64 = 0
+pub const E_INVALID_ARGUMENT: u64 = 1
+pub const E_INVALID_CAPABILITY: u64 = 2
+pub const E_PERMISSION_DENIED: u64 = 3
+pub const E_ILLEGAL_OPERATION: u64 = 4
+pub const E_RANGE: u64 = 5
+pub const E_ALIGNMENT: u64 = 6
+pub const E_FAILED_LOOKUP: u64 = 7
+pub const E_TRUNCATED_MESSAGE: u64 = 8
+pub const E_DELETE_FIRST: u64 = 9
+pub const E_REVOKE_FIRST: u64 = 10
+pub const E_NOT_ENOUGH_MEMORY: u64 = 11
+pub const E_PREEMPTED: u64 = 12
+pub const E_TIMEOUT: u64 = 13
+
+/// エラーコードの名前（ログ・テスト用）
+pub fn error_name(e: u64) -> &'static str {
+    match e {
+        0 => "Ok"
+        1 => "InvalidArgument"
+        2 => "InvalidCapability"
+        3 => "PermissionDenied"
+        4 => "IllegalOperation"
+        5 => "RangeError"
+        6 => "AlignmentError"
+        7 => "FailedLookup"
+        8 => "TruncatedMessage"
+        9 => "DeleteFirst"
+        10 => "RevokeFirst"
+        11 => "NotEnoughMemory"
+        12 => "Preempted"
+        13 => "Timeout"
+        _ => "Unknown"
+    }
+}
+
+// ---------------- オブジェクト種別（3.1） ----------------
+pub const OBJ_NULL: u64 = 0
+pub const OBJ_UNTYPED: u64 = 1
+pub const OBJ_CNODE: u64 = 2
+pub const OBJ_TCB: u64 = 3
+pub const OBJ_SCHED_CONTEXT: u64 = 4
+pub const OBJ_ENDPOINT: u64 = 5
+pub const OBJ_NOTIFICATION: u64 = 6
+pub const OBJ_REPLY: u64 = 7
+pub const OBJ_VSPACE: u64 = 8
+pub const OBJ_PAGE_TABLE: u64 = 9
+pub const OBJ_FRAME: u64 = 10
+pub const OBJ_IRQ_CONTROL: u64 = 11
+pub const OBJ_IRQ_HANDLER: u64 = 12
+pub const OBJ_IO_SPACE: u64 = 13
+pub const OBJ_SCHED_CONTROL: u64 = 14
+
+/// retype で作るオブジェクトの大きさ（2の指数）。CNode・Untyped・Frame は呼出し側が指定する
+pub fn object_size_bits(t: u64, size_bits: u64) -> u64 {
+    match t {
+        OBJ_UNTYPED => size_bits
+        OBJ_CNODE => size_bits + 5
+        OBJ_TCB => 12
+        OBJ_SCHED_CONTEXT => 8
+        OBJ_ENDPOINT => 4
+        OBJ_NOTIFICATION => 5
+        OBJ_REPLY => 5
+        OBJ_VSPACE => 12
+        OBJ_PAGE_TABLE => 12
+        OBJ_FRAME => size_bits
+        _ => 0
+    }
+}
+
+// ---------------- 権限ビット（3.2） ----------------
+pub const R_READ: u64 = 1
+pub const R_WRITE: u64 = 2
+pub const R_GRANT: u64 = 4
+pub const R_GRANT_REPLY: u64 = 8
+pub const R_EXECUTE: u64 = 16
+pub const R_ALL: u64 = 31
+
+// ---------------- invocation のラベル（4.1） ----------------
+pub const L_UNTYPED_RETYPE: u64 = 0x01
+pub const L_CNODE_COPY: u64 = 0x10
+pub const L_CNODE_MINT: u64 = 0x11
+pub const L_CNODE_MOVE: u64 = 0x12
+pub const L_CNODE_DELETE: u64 = 0x13
+pub const L_CNODE_REVOKE: u64 = 0x14
+pub const L_TCB_CONFIGURE: u64 = 0x20
+pub const L_TCB_SET_PRIORITY: u64 = 0x21
+pub const L_TCB_SET_AFFINITY: u64 = 0x22
+pub const L_TCB_WRITE_REGISTERS: u64 = 0x23
+pub const L_TCB_READ_REGISTERS: u64 = 0x24
+pub const L_TCB_RESUME_SUSPEND: u64 = 0x25
+pub const L_TCB_BIND_NOTIFICATION: u64 = 0x26
+pub const L_SC_CONFIGURE: u64 = 0x30
+pub const L_SC_BIND: u64 = 0x31
+pub const L_FRAME_MAP: u64 = 0x40
+pub const L_FRAME_UNMAP: u64 = 0x41
+pub const L_PT_MAP: u64 = 0x42
+pub const L_PT_UNMAP: u64 = 0x43
+pub const L_IRQ_GET: u64 = 0x50
+pub const L_IRQ_SET_NOTIFICATION: u64 = 0x51
+pub const L_IRQ_ACK: u64 = 0x52
+pub const L_IO_MAP_DMA: u64 = 0x60
+pub const L_IO_UNMAP_DMA: u64 = 0x61
+
+/// Frame Map の権限（6.3）
+pub const MAP_R: u64 = 0
+pub const MAP_RW: u64 = 1
+pub const MAP_RX: u64 = 2
+
+// ---------------- フォールト（10.1）：fault_handler へ送るメッセージ ----------------
+pub const L_FAULT_PAGE: u64 = 0xF01
+pub const L_FAULT_GP: u64 = 0xF02
+pub const L_FAULT_INVALID_OP: u64 = 0xF03
+pub const L_FAULT_DIVIDE: u64 = 0xF04
+pub const L_FAULT_OTHER: u64 = 0xF05
+pub const L_FAULT_BAD_SYSCALL: u64 = 0xF06
+
+// ---------------- メッセージタグ（2.2） ----------------
+pub const MSG_MAX_LEN: u64 = 120
+pub const MSG_MAX_CAPS: u64 = 3
+
+/// メッセージタグを組み立てる
+pub fn tag(label: u64, length: u64, extra_caps: u64) -> u64 {
+    (length & 0x7f) | ((extra_caps & 3) << 7) | ((label & 0xfffff) << 12)
+}
+pub fn tag_length(t: u64) -> u64 { t & 0x7f }
+pub fn tag_extra_caps(t: u64) -> u64 { (t >> 7) & 3 }
+pub fn tag_caps_unwrapped(t: u64) -> u64 { (t >> 9) & 7 }
+pub fn tag_label(t: u64) -> u64 { (t >> 12) & 0xfffff }
+pub fn tag_reserved(t: u64) -> u64 { t >> 32 }
+
+// ---------------- IPC バッファ（5.1）：オフセット（バイト） ----------------
+pub const IPCBUF_MSG: u64 = 0x000
+pub const IPCBUF_USER_DATA: u64 = 0x3C0
+pub const IPCBUF_CAPS: u64 = 0x3C8
+pub const IPCBUF_RECV_CNODE: u64 = 0x3E0
+pub const IPCBUF_RECV_INDEX: u64 = 0x3E8
+pub const IPCBUF_RECV_DEPTH: u64 = 0x3F0
+
+// ---------------- スレッド状態（5.4） ----------------
+pub const TS_INACTIVE: u8 = 0
+pub const TS_READY: u8 = 1
+pub const TS_RUNNING: u8 = 2
+pub const TS_BLOCKED_SEND: u8 = 3
+pub const TS_BLOCKED_RECV: u8 = 4
+pub const TS_BLOCKED_REPLY: u8 = 5
+pub const TS_BLOCKED_NOTIF: u8 = 6
+
+// ---------------- アドレス空間（基本設計書 5.2） ----------------
+pub const USER_MIN: u64 = 0x0000_0000_0010_0000
+pub const USER_MAX: u64 = 0x0000_7FFF_FFFF_FFFF
+
+// ---------------- BootInfo（8.1） ----------------
+pub const BOOTINFO_VERSION: u32 = 1
+pub const MAX_UNTYPED: usize = 192
+
+/// root task が最初から持つ固定スロット（8.1 fixed_caps）
+pub const SLOT_TCB: u64 = 0
+pub const SLOT_CNODE: u64 = 1
+pub const SLOT_VSPACE: u64 = 2
+pub const SLOT_IRQ_CONTROL: u64 = 3
+pub const SLOT_IPC_BUFFER: u64 = 4
+pub const SLOT_BOOTINFO: u64 = 5
+pub const SLOT_IO_SPACE: u64 = 6
+/// 最初の空きスロット以降に、SchedControl・Untyped・initrd の Frame が並ぶ
+pub const FIRST_FREE_SLOT: u64 = 16
+
+@repr(C)
+@derive(Clone, Copy)
+pub struct UntypedDesc {
+    pub paddr: u64
+    pub size_bits: u8
+    pub is_device: u8
+    pub numa_node: u8
+    pub pad: [5]u8
+}
+
+@repr(C)
+pub struct BootInfo {
+    pub version: u32
+    pub core_count: u16
+    pub root_cnode_bits: u8
+    pub pad0: u8
+    /// 空きスロット（先頭、末尾＋1）
+    pub empty_start: u64
+    pub empty_end: u64
+    /// Untyped が並ぶスロット範囲
+    pub untyped_start: u64
+    pub untyped_end: u64
+    pub untyped_desc: [192]UntypedDesc
+    pub fixed_caps: [16]u64
+    /// initrd（サーバのイメージとポリシー）の仮想アドレスと長さ。root task の VSpace に読取専用でマップ済み
+    pub initrd_vaddr: u64
+    pub initrd_len: u64
+    pub tsc_hz: u64
+    /// 各コアの SchedControl が並ぶスロット範囲
+    pub sched_control_start: u64
+    pub sched_control_end: u64
+    /// initrd を格納した Frame のスロット範囲（サーバへ読取専用で渡すため）
+    pub initrd_frames_start: u64
+    pub initrd_frames_end: u64
+    /// IPC バッファと BootInfo の仮想アドレス
+    pub ipc_buffer_vaddr: u64
+    pub bootinfo_vaddr: u64
+    /// 起動時の乱数（ブートローダが RDRAND から得た値。libos の配置ランダム化に使う）
+    pub random_seed: u64
+}
+
+// ---------------- サーバ間プロトコル（9.2） ----------------
+pub const NET_LISTEN: u64 = 0x100
+pub const NET_ACCEPT: u64 = 0x101
+pub const NET_SEND: u64 = 0x102
+pub const NET_RECV: u64 = 0x103
+pub const NET_CLOSE: u64 = 0x104
+pub const NET_POLL: u64 = 0x105
+/// ループバック接続（試作版：NIC なしで待受ソケットへ接続する）
+pub const NET_CONNECT: u64 = 0x106
+pub const FS_OPEN: u64 = 0x200
+pub const FS_READ: u64 = 0x201
+pub const FS_WRITE: u64 = 0x202
+pub const FS_STAT: u64 = 0x203
+pub const FS_CLOSE: u64 = 0x204
+pub const KEYS_SIGN: u64 = 0x300
+pub const KEYS_RANDOM: u64 = 0x301
+pub const AUDIT_EVENT: u64 = 0x400
+/// 監査サーバへの問い合わせ：種別 MR0 の件数と、ハッシュ鎖の先頭 8 バイト
+pub const AUDIT_QUERY: u64 = 0x401
+/// 試験用ドライバ（servers/drv）：応答と、意図的な異常終了
+pub const DRV_PING: u64 = 0x700
+pub const DRV_CRASH: u64 = 0x701
+pub const BLK_READ: u64 = 0x500
+pub const BLK_WRITE: u64 = 0x501
+pub const ROOT_EXIT: u64 = 0x600
+/// root task への問い合わせ：サーバの再起動回数（結合テスト T-05 用）
+pub const ROOT_STATUS: u64 = 0x601
+
+/// 監査イベント種別
+pub const AUD_PERMISSION_DENIED: u64 = 1
+pub const AUD_CAP_GRANT: u64 = 2
+pub const AUD_CAP_REVOKE: u64 = 3
+pub const AUD_PROCESS_START: u64 = 4
+pub const AUD_PROCESS_FAULT: u64 = 5
+pub const AUD_UNSUPPORTED_SYSCALL: u64 = 6
+pub const AUD_WX_REMAP: u64 = 7
+
+/// ファイルサーバの badge（9.1）
+pub const FS_BADGE_READ: u64 = 1 << 12
+pub const FS_BADGE_WRITE: u64 = 1 << 13
+/// ネットワークサーバの badge（9.1）
+pub const NET_BADGE_UDP: u64 = 1 << 16
+
+@test
+fn tag_roundtrip() {
+    let t = tag(0x12345, 100, 3)
+    assert(tag_label(t) == 0x12345 && tag_length(t) == 100 && tag_extra_caps(t) == 3 && tag_reserved(t) == 0)
+}
+
+@test
+fn bootinfo_fits_in_a_page() {
+    assert(std.intrinsics.size_of[BootInfo]() <= 4096)
+    assert(std.intrinsics.size_of[UntypedDesc]() == 16)
+}
