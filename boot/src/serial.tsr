@@ -1,0 +1,52 @@
+//! COM1 への出力（ブートサービス終了後も使える）
+
+fn outb(port: u16, v: u8) {
+    // SAFETY: COM1 の I/O ポートへの書込みのみ
+    unsafe { asm("outb %al, %dx", "{al},{dx}", v, port) }
+}
+fn inb(port: u16) -> u8 {
+    // SAFETY: COM1 の I/O ポートからの読み出しのみ
+    unsafe { asm("inb %dx, %al", "={al},{dx}", port) as u8 }
+}
+
+pub fn putc(c: u8) {
+    let mut n = 0
+    while (inb(0x3FD) & 0x20) == 0 && n < 100000 { n += 1 }
+    outb(0x3F8, c)
+}
+
+pub fn puts(s: &str) {
+    let b = s.as_bytes()
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 10 { putc(13) }
+        putc(b[i])
+        i += 1
+    }
+}
+
+pub fn hex(v: u64) {
+    puts("0x")
+    let mut i: i64 = 60
+    while i >= 0 {
+        let d = ((v >> (i as u64)) & 15) as u8
+        putc(if d < 10 { 48 + d } else { 87 + d })
+        i -= 4
+    }
+}
+
+pub fn dec(v: u64) {
+    let mut buf: [20]u8 = [0; 20]
+    let mut n = 0
+    let mut x = v
+    if x == 0 { putc(48); return }
+    while x > 0 {
+        buf[n] = 48 + (x % 10) as u8
+        x /= 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        putc(buf[n])
+    }
+}

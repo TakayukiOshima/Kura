@@ -1,0 +1,341 @@
+//! Ed25519 署名の検証（RFC 8032）。TweetNaCl の crypto_sign_open を、値渡し（別名を作らない）の形に書き直したもの。
+//! 体の元は 16 個の 16 ビット肢（i64）で表す。
+
+use kura_crypto.sha512
+
+type Gf = [16]i64
+
+const GF0: Gf = [0; 16]
+const GF1: Gf = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+const D: Gf = [0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203]
+const D2: Gf = [0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0, 0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406]
+const X: Gf = [0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169]
+const Y: Gf = [0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666]
+const I: Gf = [0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83]
+const L: [32]i64 = [0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10]
+
+fn car(o: Gf) -> Gf {
+    let mut o = o
+    let mut i = 0
+    while i < 16 {
+        o[i] += 65536
+        let c = o[i] >> 16
+        if i < 15 {
+            o[i + 1] += c - 1
+        } else {
+            o[0] += 38 * (c - 1)
+        }
+        o[i] -= c * 65536
+        i += 1
+    }
+    o
+}
+
+/// b が 1 なら p と q を入れ替える（定数時間）
+fn sel(p: Gf, q: Gf, b: i64) -> (Gf, Gf) {
+    let mut p = p
+    let mut q = q
+    let c = !(b - 1)
+    let mut i = 0
+    while i < 16 {
+        let t = c & (p[i] ^ q[i])
+        p[i] ^= t
+        q[i] ^= t
+        i += 1
+    }
+    (p, q)
+}
+
+fn pack25519(n: Gf) -> [32]u8 {
+    let mut t = car(car(car(n)))
+    let mut j = 0
+    while j < 2 {
+        let mut m: Gf = GF0
+        m[0] = t[0] - 0xffed
+        let mut i = 1
+        while i < 15 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] &= 0xffff
+            i += 1
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        let b = (m[15] >> 16) & 1
+        m[14] &= 0xffff
+        let (t2, _) = sel(t, m, 1 - b)
+        t = t2
+        j += 1
+    }
+    let mut o: [32]u8 = [0; 32]
+    let mut i = 0
+    while i < 16 {
+        o[2 * i] = (t[i] & 0xff) as u8
+        o[2 * i + 1] = ((t[i] >> 8) & 0xff) as u8
+        i += 1
+    }
+    o
+}
+
+fn eq32(a: &[32]u8, b: &[32]u8) -> bool {
+    let mut d: u8 = 0
+    let mut i = 0
+    while i < 32 {
+        d |= a[i] ^ b[i]
+        i += 1
+    }
+    d == 0
+}
+
+fn neq(a: Gf, b: Gf) -> bool {
+    let c = pack25519(a)
+    let d = pack25519(b)
+    !eq32(&c, &d)
+}
+
+fn par(a: Gf) -> i64 {
+    let d = pack25519(a)
+    (d[0] & 1) as i64
+}
+
+fn unpack25519(n: &[32]u8) -> Gf {
+    let mut o: Gf = GF0
+    let mut i = 0
+    while i < 16 {
+        o[i] = (n[2 * i] as i64) + ((n[2 * i + 1] as i64) << 8)
+        i += 1
+    }
+    o[15] &= 0x7fff
+    o
+}
+
+fn add_f(a: Gf, b: Gf) -> Gf {
+    let mut o: Gf = GF0
+    let mut i = 0
+    while i < 16 { o[i] = a[i] + b[i]; i += 1 }
+    o
+}
+
+fn sub_f(a: Gf, b: Gf) -> Gf {
+    let mut o: Gf = GF0
+    let mut i = 0
+    while i < 16 { o[i] = a[i] - b[i]; i += 1 }
+    o
+}
+
+fn mul(a: Gf, b: Gf) -> Gf {
+    let mut t: [31]i64 = [0; 31]
+    let mut i = 0
+    while i < 16 {
+        let mut j = 0
+        while j < 16 {
+            t[i + j] += a[i] * b[j]
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < 15 {
+        t[i] += 38 * t[i + 16]
+        i += 1
+    }
+    let mut o: Gf = GF0
+    i = 0
+    while i < 16 { o[i] = t[i]; i += 1 }
+    car(car(o))
+}
+
+fn sq(a: Gf) -> Gf { mul(a, a) }
+
+fn inv(i: Gf) -> Gf {
+    let mut c = i
+    let mut a: i64 = 253
+    while a >= 0 {
+        c = sq(c)
+        if a != 2 && a != 4 { c = mul(c, i) }
+        a -= 1
+    }
+    c
+}
+
+fn pow2523(i: Gf) -> Gf {
+    let mut c = i
+    let mut a: i64 = 250
+    while a >= 0 {
+        c = sq(c)
+        if a != 1 { c = mul(c, i) }
+        a -= 1
+    }
+    c
+}
+
+/// 拡張座標の点 (X, Y, Z, T)
+@derive(Clone, Copy)
+struct Point { p: [4]Gf }
+
+fn padd(p: Point, q: Point) -> Point {
+    let a = mul(sub_f(p.p[1], p.p[0]), sub_f(q.p[1], q.p[0]))
+    let b = mul(add_f(p.p[0], p.p[1]), add_f(q.p[0], q.p[1]))
+    let c = mul(mul(p.p[3], q.p[3]), D2)
+    let d0 = mul(p.p[2], q.p[2])
+    let d = add_f(d0, d0)
+    let e = sub_f(b, a)
+    let f = sub_f(d, c)
+    let g = add_f(d, c)
+    let h = add_f(b, a)
+    Point { p: [mul(e, f), mul(h, g), mul(g, f), mul(e, h)] }
+}
+
+fn cswap(p: Point, q: Point, b: i64) -> (Point, Point) {
+    let mut p = p
+    let mut q = q
+    let mut i = 0
+    while i < 4 {
+        let (a, c) = sel(p.p[i], q.p[i], b)
+        p.p[i] = a
+        q.p[i] = c
+        i += 1
+    }
+    (p, q)
+}
+
+fn pack(p: Point) -> [32]u8 {
+    let zi = inv(p.p[2])
+    let tx = mul(p.p[0], zi)
+    let ty = mul(p.p[1], zi)
+    let mut r = pack25519(ty)
+    r[31] ^= (par(tx) << 7) as u8
+    r
+}
+
+fn scalarmult(q: Point, s: &[32]u8) -> Point {
+    let mut p = Point { p: [GF0, GF1, GF1, GF0] }
+    let mut q = q
+    let mut i: i64 = 255
+    while i >= 0 {
+        let b = ((s[(i / 8) as usize] >> ((i & 7) as u8)) & 1) as i64
+        let (p1, q1) = cswap(p, q, b)
+        q = padd(q1, p1)
+        p = padd(p1, p1)
+        let (p2, q2) = cswap(p, q, b)
+        p = p2
+        q = q2
+        i -= 1
+    }
+    p
+}
+
+fn scalarbase(s: &[32]u8) -> Point {
+    scalarmult(Point { p: [X, Y, GF1, mul(X, Y)] }, s)
+}
+
+/// 公開鍵を復元し、x 座標の符号を反転した点を返す（失敗なら None）
+fn unpackneg(pk: &[32]u8) -> Option[Point] {
+    let mut r = Point { p: [GF0, GF0, GF1, GF0] }
+    r.p[1] = unpack25519(pk)
+    let mut num = sq(r.p[1])
+    let mut den = mul(num, D)
+    num = sub_f(num, r.p[2])
+    den = add_f(r.p[2], den)
+    let den2 = sq(den)
+    let den4 = sq(den2)
+    let den6 = mul(den4, den2)
+    let mut t = mul(den6, num)
+    t = mul(t, den)
+    t = pow2523(t)
+    t = mul(t, num)
+    t = mul(t, den)
+    t = mul(t, den)
+    r.p[0] = mul(t, den)
+    let mut chk = mul(sq(r.p[0]), den)
+    if neq(chk, num) { r.p[0] = mul(r.p[0], I) }
+    chk = mul(sq(r.p[0]), den)
+    if neq(chk, num) { return None }
+    if par(r.p[0]) == ((pk[31] >> 7) as i64) { r.p[0] = sub_f(GF0, r.p[0]) }
+    r.p[3] = mul(r.p[0], r.p[1])
+    Some(r)
+}
+
+/// 64 バイトの値を群の位数 L で割った余り（32 バイト）
+fn mod_l(x: [64]i64) -> [32]u8 {
+    let mut x = x
+    let mut i: usize = 63
+    while i >= 32 {
+        let mut carry: i64 = 0
+        let mut j = i - 32
+        while j < i - 12 {
+            x[j] += carry - 16 * x[i] * L[j - (i - 32)]
+            carry = (x[j] + 128) >> 8
+            x[j] -= carry * 256
+            j += 1
+        }
+        x[j] += carry
+        x[i] = 0
+        i -= 1
+    }
+    let mut carry: i64 = 0
+    let mut j = 0
+    while j < 32 {
+        x[j] += carry - (x[31] >> 4) * L[j]
+        carry = x[j] >> 8
+        x[j] &= 255
+        j += 1
+    }
+    j = 0
+    while j < 32 {
+        x[j] -= carry * L[j]
+        j += 1
+    }
+    let mut r: [32]u8 = [0; 32]
+    i = 0
+    while i < 32 {
+        x[i + 1] += x[i] >> 8
+        r[i] = (x[i] & 255) as u8
+        i += 1
+    }
+    r
+}
+
+fn reduce(h: &[64]u8) -> [32]u8 {
+    let mut x: [64]i64 = [0; 64]
+    let mut i = 0
+    while i < 64 { x[i] = h[i] as i64; i += 1 }
+    mod_l(x)
+}
+
+/// Ed25519 の署名 sig（64 バイト：R ‖ S）が、公開鍵 pk でメッセージ msg に対して正しいか
+pub fn verify(pk: &[32]u8, msg: &[]u8, sig: &[64]u8) -> bool {
+    // S は L 未満でなければならない（展性の防止、RFC 8032 5.1.7）
+    let mut s: [32]u8 = [0; 32]
+    let mut r: [32]u8 = [0; 32]
+    let mut i = 0
+    while i < 32 {
+        r[i] = sig[i]
+        s[i] = sig[32 + i]
+        i += 1
+    }
+    if !scalar_lt_l(&s) { return false }
+    let q = match unpackneg(pk) {
+        Some(q) => q
+        None => return false
+    }
+    let mut h = sha512.Sha512.new()
+    h.update(&r)
+    h.update(pk)
+    h.update(msg)
+    let hd = h.finish()
+    let k = reduce(&hd)
+    let p = padd(scalarmult(q, &k), scalarbase(&s))
+    let t = pack(p)
+    eq32(&t, &r)
+}
+
+fn scalar_lt_l(s: &[32]u8) -> bool {
+    let mut i: i64 = 31
+    while i >= 0 {
+        let a = s[i as usize] as i64
+        let b = L[i as usize]
+        if a < b { return true }
+        if a > b { return false }
+        i -= 1
+    }
+    false
+}

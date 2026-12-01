@@ -1,0 +1,216 @@
+//! カーネルオブジェクトとケイパビリティの配置（詳細設計書 3章）。
+//! ケイパビリティ（Cap）は複製できない型として表す：Copy を実装せず、複製は derive() という明示的な操作だけで作る（LR-05）。
+
+use kura_kernel.mm.phys
+use kura_abi
+
+/// ケイパビリティ（16 バイト）。word0：63:59 種別、58:54 権限、53:48 size_bits、47:0 オブジェクトの物理アドレス
+@repr(C)
+pub struct Cap {
+    pub w0: u64
+    pub w1: u64
+}
+
+impl Cap {
+    pub fn null() -> Cap { Cap { w0: 0, w1: 0 } }
+    pub fn new(typ: u64, rights: u64, size_bits: u64, obj: u64, w1: u64) -> Cap {
+        Cap { w0: (typ << 59) | ((rights & 31) << 54) | ((size_bits & 63) << 48) | (obj & 0xFFFF_FFFF_FFFF), w1: w1 }
+    }
+    pub fn typ(&self) -> u64 { self.w0 >> 59 }
+    pub fn rights(&self) -> u64 { (self.w0 >> 54) & 31 }
+    pub fn size_bits(&self) -> u64 { (self.w0 >> 48) & 63 }
+    pub fn obj(&self) -> u64 { self.w0 & 0xFFFF_FFFF_FFFF }
+    pub fn is_null(&self) -> bool { self.typ() == kura_abi.OBJ_NULL }
+    pub fn has(&self, r: u64) -> bool { self.rights() & r == r }
+    /// 権限を rights_mask で縮め、必要なら badge を付けた子を作る。権限は決して増えない（SR-01、SR-12）。
+    /// badge 付きの親からは badge を変えられない（検証項目 cap_mint_rights）
+    pub fn derive(&self, rights_mask: u64, badge: Option[u64]) -> Cap {
+        let mut w1 = self.w1
+        let badgeable = self.typ() == kura_abi.OBJ_ENDPOINT || self.typ() == kura_abi.OBJ_NOTIFICATION
+        match badge {
+            Some(b) => if badgeable && self.w1 == 0 { w1 = b }
+            None => {}
+        }
+        Cap.new(self.typ(), self.rights() & rights_mask, self.size_bits(), self.obj(), w1)
+    }
+    /// 同じ内容の複製を作る（移動・カーネル内の受け渡し専用。CDT 上は別の操作で関係づける）
+    pub fn dup(&self) -> Cap { Cap { w0: self.w0, w1: self.w1 } }
+    /// Frame・PageTable：マップ先（63:12 仮想アドレス、11:0 ASID）
+    pub fn mapped_asid(&self) -> u64 { self.w1 & 0xFFF }
+    pub fn mapped_vaddr(&self) -> u64 { self.w1 & !0xFFF }
+}
+
+/// スロット（CTE、32 バイト）。prev / next は CDT 上の前後の CTE の物理アドレスで、下位 5 ビットずつに CDT 上の深さを持つ
+@repr(C)
+pub struct Cte {
+    pub cap: Cap
+    pub prev: u64
+    pub next: u64
+}
+
+pub fn cte(pa: u64) -> &'static mut Cte {
+    // SAFETY: pa は CNode のスロット・TCB 内のスロット・カーネルの固定スロットのいずれかの先頭（32 バイト境界）
+    unsafe { phys.at[Cte](pa) }
+}
+
+pub fn cte_pa(c: &Cte) -> u64 { phys.pa_of(c as *const Cte as u64) }
+
+/// TCB（4 KiB）。先頭の ctx の配置は entry.S と一致させること
+@repr(C)
+pub struct Tcb {
+    pub ctx: [24]u64
+    /// 埋め込みのスロット。CDT はリンクの下位 5 ビットに深さを持つため、CTE は 32 バイト境界に置く（オフセット 192〜319）
+    pub cspace_root: Cte
+    pub vspace_root: Cte
+    pub ipc_buffer: Cte
+    pub fault_handler: Cte
+    pub state: u8
+    pub priority: u8
+    pub mcp: u8
+    pub fpu_valid: u8
+    pub affinity: u16
+    pub in_ready: u8
+    pub ipc_flags: u8
+    pub ipc_buffer_vaddr: u64
+    pub sched_context: u64
+    pub reply: u64
+    pub bound_notification: u64
+    pub ep_next: u64
+    pub ep_prev: u64
+    pub blocked_on: u64
+    pub sched_next: u64
+    pub sched_prev: u64
+    pub timeout_at: u64
+    pub timeout_next: u64
+    pub timeout_prev: u64
+    pub in_timeout: u64
+    pub ipc_badge: u64
+    pub fault: [4]u64
+    pub has_fault: u64
+    /// Call の返信を待つ間に貸している SchedContext（パッシブサーバへの貸出し）
+    pub lent_sc: u64
+    pub id: u64
+}
+
+/// FPU・SSE 状態の退避先（TCB の 2 KiB 目から 512 バイト）
+pub const TCB_FPU_OFFSET: u64 = 2048
+
+pub fn tcb(pa: u64) -> &'static mut Tcb {
+    // SAFETY: pa は TCB オブジェクトの先頭（ケイパビリティの種別で確認済み）
+    unsafe { phys.at[Tcb](pa) }
+}
+
+/// IPC の状態フラグ（Tcb.ipc_flags）
+pub const IPC_CALL: u8 = 1
+pub const IPC_GRANT: u8 = 2
+pub const IPC_FAULT: u8 = 4
+pub const IPC_GRANT_REPLY: u8 = 8
+
+/// Endpoint（16 バイト）。head の下位2ビットが状態：0 Idle、1 送信待ち、2 受信待ち
+@repr(C)
+pub struct Endpoint {
+    pub head: u64
+    pub tail: u64
+}
+pub const EP_IDLE: u64 = 0
+pub const EP_SEND: u64 = 1
+pub const EP_RECV: u64 = 2
+
+pub fn endpoint(pa: u64) -> &'static mut Endpoint {
+    // SAFETY: pa は Endpoint オブジェクト
+    unsafe { phys.at[Endpoint](pa) }
+}
+
+/// Notification（32 バイト）。head の下位2ビットが状態：0 Idle、1 待機中、2 Active（未読あり）
+@repr(C)
+pub struct Notification {
+    pub head: u64
+    pub tail: u64
+    pub word: u64
+    pub bound_tcb: u64
+}
+pub const NTFN_IDLE: u64 = 0
+pub const NTFN_WAITING: u64 = 1
+pub const NTFN_ACTIVE: u64 = 2
+
+pub fn notification(pa: u64) -> &'static mut Notification {
+    // SAFETY: pa は Notification オブジェクト
+    unsafe { phys.at[Notification](pa) }
+}
+
+/// Reply（32 バイト）。Call に対する1回限りの返信権
+@repr(C)
+pub struct Reply {
+    pub caller: u64
+    /// 返信待ちの間、受信側に貸した呼出し元の SchedContext
+    pub donated_sc: u64
+    /// この Reply で受信待ちしているスレッド
+    pub bound_tcb: u64
+    pub pad: u64
+}
+
+pub fn reply(pa: u64) -> &'static mut Reply {
+    // SAFETY: pa は Reply オブジェクト
+    unsafe { phys.at[Reply](pa) }
+}
+
+pub const MAX_REFILLS: usize = 8
+
+/// SchedContext（256 バイト）：予算と周期、補充エントリ（スポラディックサーバ方式、詳細設計書 7.2）
+@repr(C)
+pub struct SchedContext {
+    pub budget: u64
+    pub period: u64
+    pub consumed: u64
+    pub core: u64
+    pub tcb: u64
+    pub refill_head: u64
+    pub refill_count: u64
+    pub configured: u64
+    /// release_queue（補充待ち）のリンクと、次に動ける時刻
+    pub release_next: u64
+    pub release_at: u64
+    pub in_release: u64
+    pub refill_time: [8]u64
+    pub refill_amount: [8]u64
+}
+
+pub fn sched_context(pa: u64) -> &'static mut SchedContext {
+    // SAFETY: pa は SchedContext オブジェクト
+    unsafe { phys.at[SchedContext](pa) }
+}
+
+@test
+fn layouts_match_the_design() {
+    assert(std.intrinsics.size_of[Cap]() == 16)
+    assert(std.intrinsics.size_of[Cte]() == 32)
+    assert(std.intrinsics.size_of[Endpoint]() == 16)
+    assert(std.intrinsics.size_of[Notification]() == 32)
+    assert(std.intrinsics.size_of[Reply]() == 32)
+    assert(std.intrinsics.size_of[SchedContext]() <= 256)
+    assert(std.intrinsics.size_of[Tcb]() <= TCB_FPU_OFFSET as usize)
+}
+
+@test
+fn embedded_ctes_are_32_byte_aligned() {
+    // SAFETY: 配置を調べるためだけに、0 番地を基準にしたアドレスを計算する（参照外しはしない）
+    let base: u64 = 0x10000
+    let t = unsafe { &*(base as *const Tcb) }
+    let offs: [4]u64 = [
+        &t.cspace_root as *const Cte as u64 - base,
+        &t.vspace_root as *const Cte as u64 - base,
+        &t.ipc_buffer as *const Cte as u64 - base,
+        &t.fault_handler as *const Cte as u64 - base,
+    ]
+    let mut i = 0
+    while i < 4 { assert(offs[i] % 32 == 0); i += 1 }
+}
+
+@test
+fn derive_never_adds_rights() {
+    let c = Cap.new(kura_abi.OBJ_ENDPOINT, kura_abi.R_READ | kura_abi.R_WRITE, 0, 0x1000, 0)
+    let d = c.derive(kura_abi.R_ALL, Some(7))
+    assert(d.rights() == kura_abi.R_READ | kura_abi.R_WRITE && d.w1 == 7)
+    let e = d.derive(kura_abi.R_WRITE, Some(9))
+    assert(e.rights() == kura_abi.R_WRITE && e.w1 == 7)
+}

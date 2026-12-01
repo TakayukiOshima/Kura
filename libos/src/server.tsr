@@ -1,0 +1,46 @@
+//! root task が各サーバに渡すもの（スロットの配置と起動情報のページ）
+
+/// サーバの CNode（256 スロット、ガード 56 ビット）の固定スロット
+pub const S_CNODE: u64 = 1
+/// 自分のサービスの Endpoint（受信用）
+pub const S_SERVICE: u64 = 2
+/// 返信用の Reply
+pub const S_REPLY: u64 = 3
+/// 監査サーバへの送信用 Endpoint（badge = サーバ番号）
+pub const S_AUDIT: u64 = 4
+/// test_privileges のサーバだけ：自分の TCB、VSpace、Untyped、SchedControl
+pub const S_TCB: u64 = 5
+pub const S_VSPACE: u64 = 6
+pub const S_UNTYPED: u64 = 7
+pub const S_SCHED_CONTROL: u64 = 9
+/// ポリシーの caps に書いたケイパビリティが、ここから順に並ぶ
+pub const S_POLICY_CAPS: u64 = 16
+/// 空きスロットの先頭（サーバが自由に使う）
+pub const S_FREE: u64 = 64
+pub const SERVER_CNODE_BITS: u64 = 8
+
+/// 起動情報のページ（BOOTINFO_VA に読取専用でマップ）
+pub const INFO_VA: u64 = 0x0000_7FFF_1000_1000
+/// initrd を読取専用で写す位置（ファイルサーバなど）
+pub const INITRD_VA: u64 = 0x0000_7FFE_0000_0000
+/// 監査リングを写す位置（監査サーバ）
+pub const AUDIT_RING_VA: u64 = 0x0000_7FFD_0000_0000
+
+@repr(C)
+pub struct ServerInfo {
+    pub magic: u64
+    pub id: u64
+    pub name: [32]u8
+    pub policy_caps: u64
+    pub initrd_len: u64
+    pub has_audit_ring: u64
+    pub untyped_bits: u64
+    /// 各 caps の宛先サーバ名の先頭4文字（デバッグ用）
+    pub cap_tags: [32]u64
+}
+pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
+
+pub fn info() -> &'static ServerInfo {
+    // SAFETY: root task が INFO_VA に ServerInfo のページをマップしている
+    unsafe { &*(INFO_VA as *const ServerInfo) }
+}

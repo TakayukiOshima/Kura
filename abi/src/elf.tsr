@@ -1,0 +1,61 @@
+//! ELF64（x86-64）の読み取り。カーネル（root task の読込み）、ブートローダ（カーネルの読込みと再配置）、
+//! root task（各サーバの読込み）が使う。入力はすべて信頼しない前提で範囲を検査する。
+
+use kura_abi.boot.{le64, le32, le16}
+
+pub const PT_LOAD: u32 = 1
+pub const PT_DYNAMIC: u32 = 2
+pub const PF_X: u32 = 1
+pub const PF_W: u32 = 2
+pub const PF_R: u32 = 4
+
+@derive(Clone, Copy)
+pub struct Phdr {
+    pub kind: u32
+    pub flags: u32
+    pub offset: u64
+    pub vaddr: u64
+    pub filesz: u64
+    pub memsz: u64
+}
+
+@derive(Clone, Copy)
+pub struct Elf {
+    pub entry: u64
+    pub phoff: u64
+    pub phnum: u64
+}
+
+/// ヘッダを検査する（ELF64、little endian、x86-64、実行ファイルまたは PIE）
+pub fn parse(img: &[]u8) -> Option[Elf] {
+    if img.len() < 64 { return None }
+    if img[0] != 0x7f || img[1] != 0x45 || img[2] != 0x4c || img[3] != 0x46 { return None }
+    if img[4] != 2 || img[5] != 1 { return None }
+    let et = le16(img, 16)
+    if et != 2 && et != 3 { return None }
+    if le16(img, 18) != 62 { return None }
+    let phoff = le64(img, 32)
+    let phentsize = le16(img, 54) as u64
+    let phnum = le16(img, 56) as u64
+    if phentsize != 56 { return None }
+    if phoff > img.len() as u64 || phnum * 56 > img.len() as u64 - phoff { return None }
+    Some(Elf { entry: le64(img, 24), phoff: phoff, phnum: phnum })
+}
+
+/// i 番目のプログラムヘッダ。ファイル内の範囲も検査する
+pub fn phdr(img: &[]u8, e: &Elf, i: u64) -> Option[Phdr] {
+    if i >= e.phnum { return None }
+    let o = (e.phoff + i * 56) as usize
+    let p = Phdr {
+        kind: le32(img, o),
+        flags: le32(img, o + 4),
+        offset: le64(img, o + 8),
+        vaddr: le64(img, o + 16),
+        filesz: le64(img, o + 32),
+        memsz: le64(img, o + 40),
+    }
+    if p.offset > img.len() as u64 || p.filesz > img.len() as u64 - p.offset { return None }
+    if p.filesz > p.memsz { return None }
+    if p.vaddr > 0xFFFF_FFFF_FFFF_FFFF - p.memsz { return None }
+    Some(p)
+}

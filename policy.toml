@@ -1,0 +1,73 @@
+# Kura のポリシーファイル（詳細設計書 8.2）。root task はここに書かれた分だけを各サーバに渡す。
+# このファイルは initrd に入り、カーネル・initrd と一緒に署名される（改ざんされたら起動しない）。
+# 未知のキーがあれば root task は起動を中止する。
+
+[[server]]
+name = "audit"
+image = "audit.elf"
+priority = 140
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+audit_ring = true
+caps = []
+
+[[server]]
+name = "drv"
+image = "drv.elf"
+priority = 200
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+caps = []
+
+[[server]]
+name = "fs"
+image = "fs.elf"
+priority = 160
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+initrd = true
+caps = []
+
+[[server]]
+name = "net"
+image = "net.elf"
+priority = 180
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+caps = []
+
+[[server]]
+name = "keys"
+image = "keys.elf"
+priority = 140
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+caps = []
+
+# 結合テスト（Web アプリの位置づけ：nginx と同じく、443 番の待受権・/srv/www の読取権・監査への送信権だけを持つ）
+[[server]]
+name = "ktest"
+image = "ktest.elf"
+priority = 100
+budget_us = 8000
+period_us = 10000
+memory_mib = 16
+test_privileges = true
+caps = [
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x1001 },
+  { to = "net",   kind = "endpoint", rights = "W", badge = 443 },
+  { to = "keys",  kind = "endpoint", rights = "W", badge = 1 },
+  { to = "drv",   kind = "endpoint", rights = "W", badge = 0 },
+  { to = "root",  kind = "endpoint", rights = "W" },
+  { to = "audit", kind = "endpoint", rights = "W", badge = 99 },
+]

@@ -1,0 +1,87 @@
+//! x86-64 の命令の薄い包み（LR-03）。unsafe はこのモジュールと gdt・apic・paging に閉じ込める（LR-02）。
+
+pub fn outb(port: u16, v: u8) {
+    // SAFETY: I/O ポートへの書込み。呼出し元はシリアル・PIC など既知のポートのみを渡す
+    unsafe { asm("outb %al, %dx", "{al},{dx}", v, port) }
+}
+pub fn inb(port: u16) -> u8 {
+    // SAFETY: I/O ポートからの読出し
+    unsafe { asm("inb %dx, %al", "={al},{dx}", port) as u8 }
+}
+pub fn rdmsr(msr: u64) -> u64 {
+    // SAFETY: 読み出す MSR は呼出し元が CPU の対応を確認したもの
+    unsafe { asm("rdmsr\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},{rcx},~{rdx}", msr) }
+}
+pub fn wrmsr(msr: u64, v: u64) {
+    // SAFETY: 書き込む MSR と値は起動処理で決めたもの
+    unsafe { asm("wrmsr", "{rcx},{rax},{rdx}", msr, v & 0xFFFF_FFFF, v >> 32) }
+}
+pub fn rdtsc() -> u64 {
+    // SAFETY: TSC の読み出し（副作用なし）
+    unsafe { asm("rdtsc\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},~{rdx}") }
+}
+pub fn cpuid(leaf: u64, sub: u64) -> (u64, u64, u64, u64) {
+    // SAFETY: cpuid は副作用のない命令。RBX は LLVM が予約しうるため退避して使う
+    let a = unsafe { asm("cpuid", "={rax},{rax},{rcx},~{rbx},~{rdx}", leaf, sub) }
+    let b = unsafe { asm("movq %rbx, %rsi\n cpuid\n xchgq %rbx, %rsi", "={rsi},{rax},{rcx},~{rdx}", leaf, sub) }
+    let c = unsafe { asm("cpuid", "={rcx},{rax},{rcx},~{rbx},~{rdx}", leaf, sub) }
+    let d = unsafe { asm("cpuid", "={rdx},{rax},{rcx},~{rbx}", leaf, sub) }
+    (a, b, c, d)
+}
+pub fn read_cr2() -> u64 {
+    // SAFETY: 制御レジスタの読み出し
+    unsafe { asm("movq %cr2, $0", "=r") }
+}
+pub fn read_cr3() -> u64 {
+    // SAFETY: 同上
+    unsafe { asm("movq %cr3, $0", "=r") }
+}
+pub fn write_cr3(v: u64) {
+    // SAFETY: v はカーネルが作った有効な最上位ページテーブル（とPCID）
+    unsafe { asm("movq $0, %cr3", "r,~{memory}", v) }
+}
+pub fn read_cr4() -> u64 {
+    // SAFETY: 制御レジスタの読み出し
+    unsafe { asm("movq %cr4, $0", "=r") }
+}
+pub fn write_cr4(v: u64) {
+    // SAFETY: 起動時に保護機能のビットを立てるためだけに使う（SR-04）
+    unsafe { asm("movq $0, %cr4", "r,~{memory}", v) }
+}
+pub fn read_cr0() -> u64 {
+    // SAFETY: 制御レジスタの読み出し
+    unsafe { asm("movq %cr0, $0", "=r") }
+}
+pub fn write_cr0(v: u64) {
+    // SAFETY: 起動時に WP などを立てるためだけに使う
+    unsafe { asm("movq $0, %cr0", "r,~{memory}", v) }
+}
+pub fn invlpg(va: u64) {
+    // SAFETY: TLB の1項目の無効化
+    unsafe { asm("invlpg ($0)", "r,~{memory}", va) }
+}
+pub fn hlt_forever() -> ! {
+    loop {
+        // SAFETY: 割込みを止めて停止する
+        unsafe { asm("cli\n hlt", "") }
+    }
+}
+pub fn pause() {
+    // SAFETY: スピン待ちのヒント
+    unsafe { asm("pause", "") }
+}
+pub fn rdrand() -> Option[u64] {
+    let (_, _, c, _) = cpuid(1, 0)
+    if (c >> 30) & 1 == 0 { return None }
+    // SAFETY: CPUID で RDRAND の対応を確認済み。キャリーが立つまで再試行する
+    Some(unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") })
+}
+/// FPU・SSE の状態を退避する（512 バイト、16 バイト境界）
+pub fn fxsave(addr: u64) {
+    // SAFETY: addr は TCB 内の 16 バイト境界の 512 バイト領域
+    unsafe { asm("fxsave64 ($0)", "r,~{memory}", addr) }
+}
+pub fn fxrstor(addr: u64) {
+    // SAFETY: addr は fxsave で書いた（または初期化した）領域
+    unsafe { asm("fxrstor64 ($0)", "r,~{memory}", addr) }
+}

@@ -1,0 +1,133 @@
+//! ブートローダからカーネルへの引き渡し（基本設計書 7.1）と、initrd・署名ファイルの形式。
+//! ブートローダ（kura/boot）・カーネル・root task・tools/mkimage.py が同じ定義を使う。
+
+/// Handoff.magic（"KURAHAND"）
+pub const HANDOFF_MAGIC: u64 = 0x444E_4148_4152_554B
+pub const HANDOFF_VERSION: u64 = 1
+pub const MAX_MEM_REGIONS: usize = 128
+
+/// 物理メモリ領域の種別
+pub const MEM_USABLE: u64 = 1
+/// ブートローダが使った領域（カーネル・initrd・ページテーブル・本構造体）
+pub const MEM_LOADER: u64 = 2
+pub const MEM_RESERVED: u64 = 3
+pub const MEM_ACPI: u64 = 4
+pub const MEM_MMIO: u64 = 5
+
+@repr(C)
+@derive(Clone, Copy)
+pub struct MemRegion {
+    pub base: u64
+    pub len: u64
+    pub kind: u64
+}
+
+/// ブートローダが作ってカーネルに渡す情報（1ページに収める）
+@repr(C)
+pub struct Handoff {
+    pub magic: u64
+    pub version: u64
+    /// 物理メモリ全体を写した領域の先頭の仮想アドレス（KASLR で乱数により決める。詳細設計書 6.4）
+    pub phys_offset: u64
+    /// カーネルイメージの配置（物理・仮想・大きさ）
+    pub kernel_phys: u64
+    pub kernel_virt: u64
+    pub kernel_size: u64
+    /// initrd の物理アドレスと長さ（署名検証済み）
+    pub initrd_phys: u64
+    pub initrd_len: u64
+    /// ブートローダが作った最上位ページテーブル（CR3）の物理アドレス
+    pub pml4_phys: u64
+    pub tsc_hz: u64
+    pub rsdp_phys: u64
+    pub random_seed: u64
+    /// 検証の結果（ビット0：カーネル、ビット1：initrd の署名が正しい）
+    pub verified: u64
+    /// 起動したイメージの版（TPM のモノトニックカウンタと比べる値）
+    pub image_version: u64
+    pub mem_count: u64
+    pub mem: [128]MemRegion
+}
+
+// ---------------- initrd（"KURAINRD"） ----------------
+// 先頭 16 バイト：magic（8）、件数（u32）、予約（u32）。続いて件数分のエントリ（各 64 バイト：名前 48、offset u64、len u64）。
+// 各ファイルの内容は 4 KiB 境界に置く（root task が Frame ごと別のサーバに渡せるように）。
+pub const INITRD_MAGIC: u64 = 0x4452_4E49_4152_554B
+pub const INITRD_ENTRY_SIZE: u64 = 64
+pub const INITRD_NAME_LEN: usize = 48
+
+// ---------------- 署名ファイル（\kura\boot.sig、"KURASIG1"） ----------------
+// magic(8) | version(8) | kernel の SHA-256(32) | initrd の SHA-256(32) | Ed25519 署名(64)：署名対象は先頭 80 バイト
+pub const SIG_MAGIC: u64 = 0x3147_4953_4152_554B
+pub const SIG_SIGNED_LEN: usize = 80
+pub const SIG_TOTAL_LEN: usize = 144
+
+/// バイト列から little endian の u64 を読む
+pub fn le64(b: &[]u8, off: usize) -> u64 {
+    let mut v: u64 = 0
+    let mut i = 0
+    while i < 8 {
+        v |= (b[off + i] as u64) << (8 * i)
+        i += 1
+    }
+    v
+}
+
+pub fn le32(b: &[]u8, off: usize) -> u32 {
+    (b[off] as u32) | ((b[off + 1] as u32) << 8) | ((b[off + 2] as u32) << 16) | ((b[off + 3] as u32) << 24)
+}
+
+pub fn le16(b: &[]u8, off: usize) -> u16 {
+    (b[off] as u16) | ((b[off + 1] as u16) << 8)
+}
+
+/// initrd の i 番目のエントリ：(名前の長さ, 内容の先頭, 長さ)。範囲外や壊れたヘッダなら None
+pub fn initrd_entry(img: &[]u8, i: usize) -> Option[(usize, usize, usize)] {
+    if img.len() < 16 || le64(img, 0) != INITRD_MAGIC { return None }
+    let n = le32(img, 8) as usize
+    if i >= n { return None }
+    let e = 16 + i * 64
+    if e + 64 > img.len() { return None }
+    let off = le64(img, e + 48)
+    let len = le64(img, e + 56)
+    if off > img.len() as u64 || len > img.len() as u64 - off { return None }
+    let mut nl = 0
+    while nl < INITRD_NAME_LEN && img[e + nl] != 0 { nl += 1 }
+    Some((nl, off as usize, len as usize))
+}
+
+pub fn initrd_count(img: &[]u8) -> usize {
+    if img.len() < 16 || le64(img, 0) != INITRD_MAGIC { return 0 }
+    le32(img, 8) as usize
+}
+
+/// 名前が name のファイルを探す：(内容の先頭, 長さ)
+pub fn initrd_find(img: &[]u8, name: &str) -> Option[(usize, usize)] {
+    let nb = name.as_bytes()
+    let n = initrd_count(img)
+    let mut i = 0
+    while i < n {
+        match initrd_entry(img, i) {
+            Some((nl, off, len)) => {
+                if nl == nb.len() {
+                    let e = 16 + i * 64
+                    let mut same = true
+                    let mut k = 0
+                    while k < nl {
+                        if img[e + k] != nb[k] { same = false }
+                        k += 1
+                    }
+                    if same { return Some((off, len)) }
+                }
+            }
+            None => return None
+        }
+        i += 1
+    }
+    None
+}
+
+@test
+fn handoff_fits_in_a_page() {
+    assert(std.intrinsics.size_of[Handoff]() <= 4096)
+}

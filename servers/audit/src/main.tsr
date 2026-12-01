@@ -1,0 +1,112 @@
+//! 監査サーバ（基本設計書 7.3、SR-11）：カーネルの監査リングとサーバからのイベントを、
+//! 前の記録のハッシュを含めた追記専用のログ（ハッシュ鎖）に記録する。
+
+use kura_libos.{io, sys, server, rt}
+use kura_crypto.sha256
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+struct Log {
+    chain: [32]u8
+    n: u64
+    seen: u64
+    counts: [8]u64
+}
+
+fn kind_name(k: u64) -> &'static str {
+    match k {
+        kura_abi.AUD_PERMISSION_DENIED => "PermissionDenied"
+        kura_abi.AUD_CAP_GRANT => "CapGrant"
+        kura_abi.AUD_CAP_REVOKE => "CapRevoke"
+        kura_abi.AUD_PROCESS_START => "ProcessStart"
+        kura_abi.AUD_PROCESS_FAULT => "ProcessFault"
+        kura_abi.AUD_UNSUPPORTED_SYSCALL => "UnsupportedSyscall"
+        kura_abi.AUD_WX_REMAP => "WxRemap"
+        _ => "Other"
+    }
+}
+
+impl Log {
+    /// 記録を1つ追記する：chain = SHA-256(前の chain ‖ 記録)
+    fn append(&mut self, src: u64, kind: u64, a: u64, b: u64) {
+        let mut rec: [64]u8 = [0; 64]
+        let mut i = 0
+        while i < 32 { rec[i] = self.chain[i]; i += 1 }
+        let words: [4]u64 = [src, kind, a, b]
+        i = 0
+        while i < 32 {
+            rec[32 + i] = (words[i / 8] >> (8 * (i % 8) as u64)) as u8
+            i += 1
+        }
+        self.chain = sha256.hash(&rec)
+        self.n += 1
+        if kind < 8 { self.counts[kind as usize] += 1 }
+        // 頻繁な許可の付与は表示しない（件数とハッシュ鎖には含める）
+        if kind != kura_abi.AUD_CAP_GRANT {
+            io.puts("audit: #")
+            io.dec(self.n)
+            io.puts(" ")
+            io.puts(kind_name(kind))
+            io.puts(if src == 0 { " (kernel) thread=" } else { " server=" })
+            io.dec(if src == 0 { a } else { src })
+            io.puts(" chain=")
+            io.hex_bytes(&self.chain[0..8])
+            io.puts("\n")
+        }
+    }
+
+    /// カーネルの監査リングの新しい記録を取り込む
+    fn poll_ring(&mut self) {
+        if server.info().has_audit_ring == 0 { return }
+        let base = server.AUDIT_RING_VA
+        // SAFETY: root task が監査リングを読取専用でマップしている
+        let total = unsafe { std.intrinsics.volatile_load(base as *const u64) }
+        // 追い越された分は失われたものとして飛ばす（リングは 127 件）
+        if total > self.seen + 127 { self.seen = total - 127 }
+        while self.seen < total {
+            let e = base + 8 + (self.seen % 127) * 32
+            // SAFETY: 同上（リングの範囲内）
+            let (kind, thread, a) = unsafe {
+                (std.intrinsics.volatile_load(e as *const u64), std.intrinsics.volatile_load((e + 8) as *const u64), std.intrinsics.volatile_load((e + 16) as *const u64))
+            }
+            self.append(0, kind, thread, a)
+            self.seen += 1
+        }
+    }
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    io.puts("audit: started (hash-chained log, SHA-256)\n")
+    let mut log = Log { chain: [0; 32], n: 0, seen: 0, counts: [0; 8] }
+    let mut pending_reply = false
+    let mut out: [4]u64 = [0; 4]
+    loop {
+        let r = if pending_reply {
+            sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 2, out)
+        } else {
+            sys.recv_timeout(server.S_SERVICE, server.S_REPLY, 50_000_000)
+        }
+        pending_reply = false
+        log.poll_ring()
+        if r.err() == kura_abi.E_TIMEOUT { continue }
+        match r.label() {
+            kura_abi.AUDIT_EVENT => log.append(r.badge(), r.mr(0), r.mr(1), r.mr(2))
+            kura_abi.AUDIT_QUERY => {
+                let k = r.mr(0)
+                let c = if k < 8 { log.counts[k as usize] } else { log.n }
+                let mut h: u64 = 0
+                let mut i = 0
+                while i < 8 { h = (h << 8) | log.chain[i] as u64; i += 1 }
+                out = [kura_abi.OK, c, h, 0]
+                pending_reply = true
+            }
+            _ => {
+                out = [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
+                pending_reply = true
+            }
+        }
+    }
+}

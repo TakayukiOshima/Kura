@@ -1,0 +1,139 @@
+//! UEFI の最小限の呼出し（UEFI 2.10 仕様の表の位置をそのまま使う）。
+//! UEFI アプリは Microsoft x64 呼出し規約で、Tsurugi の extern "C" は UEFI 向けの出力でこの規約になる。
+
+use std.intrinsics.transmute
+
+pub const EFI_SUCCESS: u64 = 0
+pub const LOADER_DATA: u64 = 2
+
+pub type F1 = extern "C" fn(u64) -> u64
+pub type F2 = extern "C" fn(u64, u64) -> u64
+pub type F3 = extern "C" fn(u64, u64, u64) -> u64
+pub type F4 = extern "C" fn(u64, u64, u64, u64) -> u64
+pub type F5 = extern "C" fn(u64, u64, u64, u64, u64) -> u64
+
+/// 物理（UEFI 実行中は恒等写像）アドレスから u64 を読む
+pub fn rd(addr: u64) -> u64 {
+    // SAFETY: UEFI の表は恒等写像されており、呼出し側は表の範囲内のアドレスだけを渡す
+    unsafe { *(addr as *const u64) }
+}
+pub fn rd32(addr: u64) -> u32 {
+    // SAFETY: 同上
+    unsafe { *(addr as *const u32) }
+}
+pub fn wr(addr: u64, v: u64) {
+    // SAFETY: 呼出し側が確保したメモリにのみ書く
+    unsafe { *(addr as *mut u64) = v }
+}
+pub fn wr8(addr: u64, v: u8) {
+    // SAFETY: 同上
+    unsafe { *(addr as *mut u8) = v }
+}
+
+pub fn call1(f: u64, a: u64) -> u64 {
+    // SAFETY: f は UEFI の表から読んだ関数ポインタで、引数の数と型は仕様どおり
+    unsafe { transmute[u64, F1](f)(a) }
+}
+pub fn call2(f: u64, a: u64, b: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe { transmute[u64, F2](f)(a, b) }
+}
+pub fn call3(f: u64, a: u64, b: u64, c: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe { transmute[u64, F3](f)(a, b, c) }
+}
+pub fn call4(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe { transmute[u64, F4](f)(a, b, c, d) }
+}
+pub fn call5(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe { transmute[u64, F5](f)(a, b, c, d, e) }
+}
+
+/// GUID（16 バイト）をメモリに書く
+pub fn guid(buf: u64, d1: u32, d2: u16, d3: u16, d4: [8]u8) {
+    let mut i = 0
+    while i < 4 { wr8(buf + i, (d1 >> (8 * i as u32)) as u8); i += 1 }
+    wr8(buf + 4, d2 as u8)
+    wr8(buf + 5, (d2 >> 8) as u8)
+    wr8(buf + 6, d3 as u8)
+    wr8(buf + 7, (d3 >> 8) as u8)
+    i = 0
+    while i < 8 { wr8(buf + 8 + i, d4[i as usize]); i += 1 }
+}
+
+pub fn guid_eq(a: u64, b: u64) -> bool { rd(a) == rd(b) && rd(a + 8) == rd(b + 8) }
+
+/// ブートサービス表の項目（EFI_BOOT_SERVICES）
+pub const BS_ALLOCATE_PAGES: u64 = 40
+pub const BS_GET_MEMORY_MAP: u64 = 56
+pub const BS_ALLOCATE_POOL: u64 = 64
+pub const BS_HANDLE_PROTOCOL: u64 = 152
+pub const BS_EXIT_BOOT_SERVICES: u64 = 232
+pub const BS_STALL: u64 = 248
+pub const BS_SET_WATCHDOG: u64 = 256
+
+pub struct Efi {
+    pub image: u64
+    pub st: u64
+    pub bs: u64
+}
+
+impl Efi {
+    pub fn new(image: u64, st: u64) -> Efi { Efi { image: image, st: st, bs: rd(st + 96) } }
+    fn bsf(&self, off: u64) -> u64 { rd(self.bs + off) }
+
+    /// 物理ページを確保する（LoaderData）。失敗なら 0
+    pub fn alloc_pages(&self, pages: u64) -> u64 {
+        let mut addr: u64 = 0
+        let r = call4(self.bsf(BS_ALLOCATE_PAGES), 0, LOADER_DATA, pages, &mut addr as *mut u64 as u64)
+        if r != EFI_SUCCESS { return 0 }
+        // 確保した領域は必ず消去する
+        let mut i: u64 = 0
+        while i < pages * 512 { wr(addr + i * 8, 0); i += 1 }
+        addr
+    }
+
+    pub fn stall(&self, us: u64) { call1(self.bsf(BS_STALL), us) }
+
+    pub fn disable_watchdog(&self) { call4(self.bsf(BS_SET_WATCHDOG), 0, 0, 0, 0) }
+
+    pub fn handle_protocol(&self, handle: u64, guid: u64) -> u64 {
+        let mut iface: u64 = 0
+        let r = call3(self.bsf(BS_HANDLE_PROTOCOL), handle, guid, &mut iface as *mut u64 as u64)
+        if r != EFI_SUCCESS { 0 } else { iface }
+    }
+
+    /// メモリマップを buf に読む：(マップの大きさ, map key, 記述子の大きさ)
+    pub fn memory_map(&self, buf: u64, cap: u64) -> Option[(u64, u64, u64)] {
+        let mut size = cap
+        let mut key: u64 = 0
+        let mut dsize: u64 = 0
+        let mut dver: u64 = 0
+        let r = call5(self.bsf(BS_GET_MEMORY_MAP), &mut size as *mut u64 as u64, buf, &mut key as *mut u64 as u64, &mut dsize as *mut u64 as u64, &mut dver as *mut u64 as u64)
+        if r != EFI_SUCCESS { return None }
+        Some((size, key, dsize))
+    }
+
+    pub fn exit_boot_services(&self, key: u64) -> bool { call2(self.bsf(BS_EXIT_BOOT_SERVICES), self.image, key) == EFI_SUCCESS }
+
+    /// 構成表から GUID の表を探す（ACPI の RSDP など）
+    pub fn config_table(&self, g: u64) -> u64 {
+        let n = rd(self.st + 104)
+        let t = rd(self.st + 112)
+        let mut i: u64 = 0
+        while i < n {
+            if guid_eq(t + i * 24, g) { return rd(t + i * 24 + 16) }
+            i += 1
+        }
+        0
+    }
+}
+
+/// ファイル（EFI_FILE_PROTOCOL）
+pub const FILE_OPEN: u64 = 8
+pub const FILE_CLOSE: u64 = 16
+pub const FILE_READ: u64 = 32
+pub const FILE_GET_POSITION: u64 = 48
+pub const FILE_SET_POSITION: u64 = 56

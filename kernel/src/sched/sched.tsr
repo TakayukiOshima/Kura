@@ -1,0 +1,354 @@
+//! スケジューラ（詳細設計書 7章）。コアごとに独立した実行キューを持ち、最高優先度のスレッドを定数時間で選ぶ。
+//! 実行には SchedContext（予算と周期）が必要で、予算を使い切ったスレッドは優先度が高くても補充時刻まで動かない（FR-04）。
+//! 時刻はすべて TSC の値で扱う（SchedContext の予算・周期も TSC の刻みで保持する）。
+
+use kura_kernel.object.types
+use kura_kernel.object.types.{Tcb, tcb, SchedContext, sched_context}
+use kura_abi
+
+pub const MAX_CORES: usize = 64
+
+@derive(Clone, Copy)
+pub struct Core {
+    pub ready_bitmap: [4]u64
+    pub ready_head: [256]u64
+    pub ready_tail: [256]u64
+    /// 実行中のスレッド（TCB の物理アドレス。0 はアイドル）
+    pub current: u64
+    /// 予算切れで補充待ちの SchedContext（補充時刻の早い順）
+    pub release_head: u64
+    /// タイムアウト付きで待っているスレッド（期限の早い順、詳細設計書 5.5）
+    pub timeout_head: u64
+    pub last_entry: u64
+    pub numa_node: u64
+    pub online: u64
+    /// 統計（NR-08）：IPC 回数、ページフォールト数、アイドルの時間
+    pub ipc_count: u64
+    pub fault_count: u64
+    pub idle_ticks: u64
+    /// FPU の内容を最後に持っていたスレッド
+    pub fpu_owner: u64
+}
+
+pub static mut CORES: [64]Core = [Core {
+    ready_bitmap: [0; 4],
+    ready_head: [0; 256],
+    ready_tail: [0; 256],
+    current: 0,
+    release_head: 0,
+    timeout_head: 0,
+    last_entry: 0,
+    numa_node: 0,
+    online: 0,
+    ipc_count: 0,
+    fault_count: 0,
+    idle_ticks: 0,
+    fpu_owner: 0,
+}; 64]
+
+/// 起動したコアの数
+pub static mut CORE_COUNT: u64 = 1
+/// TSC の周波数（Hz）
+pub static mut TSC_HZ: u64 = 1_000_000_000
+
+pub fn core(i: u64) -> &'static mut Core {
+    // SAFETY: カーネル全体のロック（ビッグカーネルロック、基本設計書 6.3）の内側でのみ呼ばれる。i は 64 未満
+    unsafe { &mut CORES[(i as usize) & 63] }
+}
+
+pub fn ns_to_ticks(ns: u64) -> u64 {
+    // SAFETY: 起動時に一度だけ書かれる
+    let hz = unsafe { TSC_HZ }
+    // u128 の除算（実行時ライブラリが要る）を避け、u64 の範囲で桁あふれしないように分けて計算する
+    (ns / 1_000_000_000) * hz + ((ns % 1_000_000_000) * hz) / 1_000_000_000
+}
+pub fn ticks_to_ns(t: u64) -> u64 {
+    // SAFETY: 同上
+    let hz = unsafe { TSC_HZ }
+    if hz == 0 { return 0 }
+    (t / hz) * 1_000_000_000 + ((t % hz) * 1_000_000_000) / hz
+}
+
+// ---------------- 実行キュー ----------------
+
+pub fn is_queued(t: &Tcb) -> bool { t.in_ready != 0 }
+
+/// 実行可能キューの末尾に入れる
+pub fn enqueue(tp: u64) {
+    let t = tcb(tp)
+    if t.in_ready != 0 { return }
+    let c = core(t.affinity as u64)
+    let p = t.priority as usize
+    t.sched_next = 0
+    t.sched_prev = c.ready_tail[p]
+    if c.ready_tail[p] != 0 {
+        tcb(c.ready_tail[p]).sched_next = tp
+    } else {
+        c.ready_head[p] = tp
+    }
+    c.ready_tail[p] = tp
+    c.ready_bitmap[p >> 6] |= 1u64 << ((p & 63) as u64)
+    t.in_ready = 1
+}
+
+/// 実行可能キューの先頭に入れる（割込みで止められたスレッドを元の順番に戻す）
+pub fn enqueue_front(tp: u64) {
+    let t = tcb(tp)
+    if t.in_ready != 0 { return }
+    let c = core(t.affinity as u64)
+    let p = t.priority as usize
+    t.sched_prev = 0
+    t.sched_next = c.ready_head[p]
+    if c.ready_head[p] != 0 {
+        tcb(c.ready_head[p]).sched_prev = tp
+    } else {
+        c.ready_tail[p] = tp
+    }
+    c.ready_head[p] = tp
+    c.ready_bitmap[p >> 6] |= 1u64 << ((p & 63) as u64)
+    t.in_ready = 1
+}
+
+pub fn dequeue(tp: u64) {
+    let t = tcb(tp)
+    if t.in_ready == 0 { return }
+    let c = core(t.affinity as u64)
+    let p = t.priority as usize
+    if t.sched_prev != 0 { tcb(t.sched_prev).sched_next = t.sched_next } else { c.ready_head[p] = t.sched_next }
+    if t.sched_next != 0 { tcb(t.sched_next).sched_prev = t.sched_prev } else { c.ready_tail[p] = t.sched_prev }
+    if c.ready_head[p] == 0 {
+        c.ready_bitmap[p >> 6] &= !(1u64 << ((p & 63) as u64))
+    }
+    t.sched_next = 0
+    t.sched_prev = 0
+    t.in_ready = 0
+}
+
+fn clz64(x: u64) -> u64 {
+    // 二分探索で先頭の 0 の数を求める（x != 0）
+    let mut n: u64 = 0
+    let mut v = x
+    if v & 0xFFFF_FFFF_0000_0000 == 0 { n += 32; v <<= 32 }
+    if v & 0xFFFF_0000_0000_0000 == 0 { n += 16; v <<= 16 }
+    if v & 0xFF00_0000_0000_0000 == 0 { n += 8; v <<= 8 }
+    if v & 0xF000_0000_0000_0000 == 0 { n += 4; v <<= 4 }
+    if v & 0xC000_0000_0000_0000 == 0 { n += 2; v <<= 2 }
+    if v & 0x8000_0000_0000_0000 == 0 { n += 1 }
+    n
+}
+
+/// 実行可能なスレッドがある最高の優先度（なければ None）。上位ワードから順に最上位のビットを探す
+pub fn highest_priority(ci: u64) -> Option[u64] {
+    let c = core(ci)
+    let mut w: i64 = 3
+    while w >= 0 {
+        let b = c.ready_bitmap[w as usize]
+        if b != 0 { return Some((w as u64) * 64 + 63 - clz64(b)) }
+        w -= 1
+    }
+    None
+}
+
+/// 次に動かすスレッドを選んでキューから外す（なければ 0 = アイドル）
+pub fn pick_next(ci: u64) -> u64 {
+    match highest_priority(ci) {
+        Some(p) => {
+            let tp = core(ci).ready_head[p as usize]
+            dequeue(tp)
+            tp
+        }
+        None => 0
+    }
+}
+
+// ---------------- SchedContext の予算（スポラディックサーバ、詳細設計書 7.2） ----------------
+
+/// 予算と周期（TSC の刻み）を設定し、補充エントリを n 個まで使えるようにする
+pub fn sc_configure(scp: u64, budget: u64, period: u64, now: u64) {
+    let s = sched_context(scp)
+    s.budget = budget
+    s.period = period
+    s.consumed = 0
+    s.refill_head = 0
+    s.refill_count = 1
+    s.refill_time[0] = now
+    s.refill_amount[0] = budget
+    s.configured = 1
+}
+
+fn refill_idx(s: &SchedContext, k: u64) -> usize { ((s.refill_head + k) % (types.MAX_REFILLS as u64)) as usize }
+
+fn push_refill(s: &mut SchedContext, time: u64, amount: u64) {
+    if s.refill_count as usize == types.MAX_REFILLS {
+        // あふれたら末尾の2つを統合する（遅い方の時刻に合わせるので、周期内の消費が予算を超えない）
+        let last = refill_idx(s, s.refill_count - 1)
+        if time > s.refill_time[last] { s.refill_time[last] = time }
+        s.refill_amount[last] += amount
+        return
+    }
+    let i = refill_idx(s, s.refill_count)
+    s.refill_time[i] = time
+    s.refill_amount[i] = amount
+    s.refill_count += 1
+}
+
+/// 今使える予算（補充時刻が来ていなければ 0）
+pub fn sc_available(scp: u64, now: u64) -> u64 {
+    let s = sched_context(scp)
+    if s.configured == 0 || s.refill_count == 0 { return 0 }
+    let h = s.refill_head as usize
+    if s.refill_time[h] > now { 0 } else { s.refill_amount[h] }
+}
+
+/// 次に予算が使えるようになる時刻
+pub fn sc_next_release(scp: u64) -> u64 {
+    let s = sched_context(scp)
+    s.refill_time[s.refill_head as usize]
+}
+
+/// used だけ予算を消費する。消費した分は「その補充の開始時刻 + 周期」に戻す（予算の合計は常に budget）
+pub fn sc_charge(scp: u64, used: u64) {
+    let s = sched_context(scp)
+    s.consumed = s.consumed.wrapping_add(used)
+    let mut rest = used
+    let mut guard = 0
+    while rest > 0 && s.refill_count > 0 && guard < 64 {
+        let h = s.refill_head as usize
+        let take = if rest < s.refill_amount[h] { rest } else { s.refill_amount[h] }
+        let start = s.refill_time[h]
+        s.refill_amount[h] -= take
+        rest -= take
+        if s.refill_amount[h] == 0 {
+            s.refill_head = ((s.refill_head + 1) % (types.MAX_REFILLS as u64))
+            s.refill_count -= 1
+        } else {
+            // 一部だけ使った補充は、使った分だけ開始時刻を進める
+            s.refill_time[h] = start + take
+        }
+        let per = s.period
+        push_refill(s, start + per, take)
+        guard += 1
+    }
+}
+
+/// 補充待ちキューに入れる（補充時刻の早い順）
+pub fn release_insert(ci: u64, scp: u64) {
+    let s = sched_context(scp)
+    if s.in_release != 0 { return }
+    s.release_at = sc_next_release(scp)
+    let c = core(ci)
+    let mut prev: u64 = 0
+    let mut cur = c.release_head
+    while cur != 0 && sched_context(cur).release_at <= s.release_at {
+        prev = cur
+        cur = sched_context(cur).release_next
+    }
+    s.release_next = cur
+    if prev == 0 { c.release_head = scp } else { sched_context(prev).release_next = scp }
+    s.in_release = 1
+}
+
+pub fn release_remove(ci: u64, scp: u64) {
+    let s = sched_context(scp)
+    if s.in_release == 0 { return }
+    let c = core(ci)
+    let mut prev: u64 = 0
+    let mut cur = c.release_head
+    while cur != 0 && cur != scp {
+        prev = cur
+        cur = sched_context(cur).release_next
+    }
+    if cur == scp {
+        if prev == 0 { c.release_head = s.release_next } else { sched_context(prev).release_next = s.release_next }
+    }
+    s.release_next = 0
+    s.in_release = 0
+}
+
+/// 補充時刻が来た SchedContext のスレッドを実行可能に戻す
+pub fn release_due(ci: u64, now: u64) {
+    let c = core(ci)
+    while c.release_head != 0 && sched_context(c.release_head).release_at <= now {
+        let scp = c.release_head
+        c.release_head = sched_context(scp).release_next
+        let s = sched_context(scp)
+        s.release_next = 0
+        s.in_release = 0
+        if s.tcb != 0 {
+            let t = tcb(s.tcb)
+            if t.state == kura_abi.TS_READY && t.sched_context == scp { enqueue(s.tcb) }
+        }
+    }
+}
+
+/// スレッドが今動けるか（Ready で、予算があること）
+pub fn runnable(tp: u64, now: u64) -> bool {
+    let t = tcb(tp)
+    t.state == kura_abi.TS_READY && t.sched_context != 0 && sc_available(t.sched_context, now) > 0
+}
+
+/// Ready になったスレッドを扱う：予算があれば実行キューへ、なければ補充待ちへ
+pub fn make_ready(tp: u64, now: u64) {
+    let t = tcb(tp)
+    t.state = kura_abi.TS_READY
+    if t.sched_context == 0 { return }
+    if sc_available(t.sched_context, now) > 0 {
+        enqueue(tp)
+    } else {
+        release_insert(t.affinity as u64, t.sched_context)
+    }
+}
+
+// ---------------- タイムアウトの待ち行列（詳細設計書 5.5） ----------------
+
+/// 期限の早い順に入れる（線形探索）
+pub fn timeout_insert(tp: u64) {
+    let t = tcb(tp)
+    if t.in_timeout != 0 || t.timeout_at == 0 { return }
+    let c = core(t.affinity as u64)
+    let mut prev: u64 = 0
+    let mut cur = c.timeout_head
+    while cur != 0 && tcb(cur).timeout_at <= t.timeout_at {
+        prev = cur
+        cur = tcb(cur).timeout_next
+    }
+    t.timeout_next = cur
+    t.timeout_prev = prev
+    if cur != 0 { tcb(cur).timeout_prev = tp }
+    if prev == 0 { c.timeout_head = tp } else { tcb(prev).timeout_next = tp }
+    t.in_timeout = 1
+}
+
+pub fn timeout_remove(tp: u64) {
+    let t = tcb(tp)
+    if t.in_timeout == 0 { t.timeout_at = 0; return }
+    let c = core(t.affinity as u64)
+    if t.timeout_prev != 0 { tcb(t.timeout_prev).timeout_next = t.timeout_next } else { c.timeout_head = t.timeout_next }
+    if t.timeout_next != 0 { tcb(t.timeout_next).timeout_prev = t.timeout_prev }
+    t.timeout_next = 0
+    t.timeout_prev = 0
+    t.in_timeout = 0
+    t.timeout_at = 0
+}
+
+/// 期限切れの先頭（なければ 0）
+pub fn timeout_due(ci: u64, now: u64) -> u64 {
+    let h = core(ci).timeout_head
+    if h != 0 && tcb(h).timeout_at <= now { h } else { 0 }
+}
+
+/// 次にタイマを鳴らす時刻：現在のスレッドの予算が尽きる時刻、補充時刻、タイムアウトの期限のうち最も早いもの（7.3）
+pub fn next_deadline(ci: u64, now: u64) -> u64 {
+    let c = core(ci)
+    let mut d: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    if c.current != 0 {
+        let sc = tcb(c.current).sched_context
+        if sc != 0 {
+            let a = sc_available(sc, now)
+            if now + a < d { d = now + a }
+        }
+    }
+    if c.release_head != 0 && sched_context(c.release_head).release_at < d { d = sched_context(c.release_head).release_at }
+    if c.timeout_head != 0 && tcb(c.timeout_head).timeout_at < d { d = tcb(c.timeout_head).timeout_at }
+    d
+}

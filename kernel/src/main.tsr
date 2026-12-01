@@ -1,0 +1,60 @@
+//! Kura カーネル（Tsurugi 実装版）。ケイパビリティ方式のマイクロカーネルで、特権モードに置くのは
+//! スケジューラ・メモリ管理・IPC・ケイパビリティ・割込み転送の5機能だけである（要件定義書 4章）。
+
+use kura_kernel.console
+use kura_kernel.arch.cpu
+use kura_kernel.arch.gdt
+use kura_kernel.arch.apic
+use kura_kernel.boot
+use kura_kernel.syscall
+use kura_abi.boot as hb
+use kura_abi.boot.Handoff
+
+extern "C" {
+    fn kura_return_to_user() -> !
+}
+
+/// カーネルのパニックは停止のみ（LR-06、詳細設計書 10.1）。原因をシリアルに出して止まる
+@panic_handler
+fn kernel_panic(msg: &str, loc: &str) -> ! {
+    console.puts("\nKURA PANIC: ")
+    console.puts(msg)
+    console.puts("\n  at ")
+    console.puts(loc)
+    console.puts("\n")
+    cpu.outb(0xf4, 2)
+    cpu.hlt_forever()
+}
+
+/// ブートローダからの入口（entry.S の _start から呼ばれる）
+@export
+extern "C" fn kura_main(handoff: u64) {
+    console.init()
+    console.puts("\nkura: Kura microkernel (Tsurugi) starting\n")
+    // SAFETY: ブートローダが渡した Handoff（物理メモリの写像の中の 1 ページ）
+    let h = unsafe { &*(handoff as *const Handoff) }
+    if h.magic != hb.HANDOFF_MAGIC || h.version != hb.HANDOFF_VERSION { panic("bad handoff from the boot loader") }
+    if h.verified & 3 != 3 { panic("boot images were not verified") }
+    console.kv("kernel", h.kernel_virt)
+    console.kv("physmap", h.phys_offset)
+    console.kv("tsc_mhz", h.tsc_hz / 1000000)
+    console.puts("\n")
+    // FPU の初期状態を作っておく（新しいスレッドに渡す）
+    // SAFETY: CR0/CR4 の設定後に fninit して退避するだけ
+    gdt.init_core(0)
+    unsafe {
+        asm("fninit", "")
+        cpu.fxsave(&syscall.CLEAN_FPU as *const [64]u64 as u64)
+    }
+    let (smep, smap) = gdt.smep_smap_enabled()
+    console.puts(if smep { "kura: SMEP on" } else { "kura: SMEP off" })
+    console.puts(if smap { ", SMAP on\n" } else { ", SMAP off\n" })
+    apic.init()
+    console.puts(if apic.deadline_mode() { "kura: APIC timer: TSC-deadline\n" } else { "kura: APIC timer: one-shot\n" })
+    boot.init(h)
+    // CR3 を読み直して恒等写像を外した表を有効にする
+    cpu.write_cr3(h.pml4_phys)
+    console.puts("kura: entering user space\n")
+    // SAFETY: root task を実行可能にした。entry.S が次のスレッドを選んで戻る
+    unsafe { kura_return_to_user() }
+}
