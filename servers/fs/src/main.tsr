@@ -132,6 +132,51 @@ extern "C" fn _start(info: u64) -> ! {
                 let fd = r.mr(0) as usize
                 if fd >= 32 || !files[fd].used { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else { [kura_abi.OK, files[fd].len as u64, 0, 1] }
             }
+            kura_abi.FS_OPENDIR => {
+                let n = r.mr(0)
+                let mut p: [256]u8 = [0; 256]
+                let mut i: u64 = 0
+                while i < n && i < 256 { p[i as usize] = sys.get_byte(i); i += 1 }
+                let mut norm: [256]u8 = [0; 256]
+                match normalize(&p[0..i as usize], &mut norm) {
+                    Some(k) => {
+                        let ok = badge & 0xFFF == 1 && badge & kura_abi.FS_BADGE_READ != 0 && k == DIR1_PATH.len() && starts_with(&norm[0..k], DIR1_PATH)
+                        if ok { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                    }
+                    None => [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+                }
+            }
+            kura_abi.FS_READDIR => {
+                // 公開ディレクトリ（www/）の i 番目のファイル名
+                if badge & 0xFFF != 1 || badge & kura_abi.FS_BADGE_READ == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                    let want = r.mr(0)
+                    let img = initrd()
+                    let cnt = boot.initrd_count(img)
+                    let pre = DIR1_PREFIX.as_bytes()
+                    let mut seen: u64 = 0
+                    let mut res: [4]u64 = [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
+                    let mut i: usize = 0
+                    while i < cnt {
+                        match boot.initrd_entry(img, i) {
+                            Some((nl, _, flen)) => {
+                                let e = 16 + i * 64
+                                if nl > pre.len() && starts_with(&img[e..e + nl], DIR1_PREFIX) {
+                                    if seen == want {
+                                        sys.put_bytes(&img[e + pre.len()..e + nl])
+                                        len = sys.words_for((nl - pre.len()) as u64)
+                                        res = [kura_abi.OK, (nl - pre.len()) as u64, flen as u64, 0]
+                                        break
+                                    }
+                                    seen += 1
+                                }
+                            }
+                            None => break
+                        }
+                        i += 1
+                    }
+                    res
+                }
+            }
             kura_abi.FS_CLOSE => {
                 let fd = r.mr(0) as usize
                 if fd < 32 { files[fd].used = false }

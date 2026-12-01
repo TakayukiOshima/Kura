@@ -90,6 +90,8 @@ pub struct Tcb {
     /// Call の返信を待つ間に貸している SchedContext（パッシブサーバへの貸出し）
     pub lent_sc: u64
     pub id: u64
+    /// 外部 ABI（L_TCB_SET_FOREIGN_ABI）：syscall をフォールトとして送る
+    pub foreign_abi: u64
 }
 
 /// FPU・SSE 状態の退避先（TCB の 2 KiB 目から 512 バイト）

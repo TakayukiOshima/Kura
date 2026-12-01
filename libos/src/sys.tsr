@@ -241,6 +241,12 @@ pub fn putc(c: u8) {
     syscall(&mut r)
 }
 
+/// IPC バッファの 0x20 からの n バイトを 1 回で出す
+pub fn puts_ipcbuf(n: u64) {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_PUTS, n, 0)
+    syscall(&mut r)
+}
+
 /// 起動からの時刻（ナノ秒）
 pub fn time_ns() -> u64 {
     let mut r = Regs.new(kura_abi.SYS_DEBUG_TIME, 0, 0)

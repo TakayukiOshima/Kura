@@ -37,7 +37,7 @@ fn enter(ci: u64) -> u64 {
     let c = sched.core(ci)
     if c.current != 0 {
         let sc = tcb(c.current).sched_context
-        if sc != 0 && now > c.last_entry { sched.sc_charge(sc, now - c.last_entry) }
+        if sc != 0 && now > c.last_entry { sched.sc_charge(sc, now - c.last_entry, now) }
     }
     // SAFETY: ビッグカーネルロックの内側
     unsafe { cnode.NOW = now }
@@ -79,6 +79,12 @@ extern "C" fn kura_syscall() {
     let tp = sched.core(ci).current
     if tp == 0 { return }
     let t = tcb(tp)
+    if t.foreign_abi != 0 {
+        // 外部 ABI（Linux など）のスレッド：カーネルでは解釈せず、syscall フォールトとして fault_handler へ送る
+        ipc.send_fault(tp, kura_abi.L_FAULT_SYSCALL, 0, 0, t.ctx[ipc.RIP], now)
+        if tcb(tp).state != kura_abi.TS_READY { sched.core(ci).current = 0 }
+        return
+    }
     let num = t.ctx[ipc.RAX]
     let r13 = t.ctx[ipc.R13]
     t.timeout_at = if r13 != 0 && (num == kura_abi.SYS_CALL || num == kura_abi.SYS_RECV || num == kura_abi.SYS_REPLY_RECV) { now + sched.ns_to_ticks(r13) } else { 0 }
@@ -156,6 +162,23 @@ extern "C" fn kura_syscall() {
             // SAFETY: 起動時に一度だけ書かれる
             if unsafe { DEBUG_SYSCALLS } { console.putc(t.ctx[ipc.RDI] as u8) }
             t.ctx[ipc.RAX] = kura_abi.OK
+        }
+        kura_abi.SYS_DEBUG_PUTS => {
+            let b = ipc.ipc_buffer_pa(t)
+            let n = t.ctx[ipc.RDI]
+            // SAFETY: 起動時に一度だけ書かれる
+            if unsafe { DEBUG_SYSCALLS } && b != 0 && n <= 928 {
+                let mut i: u64 = 0
+                while i < n {
+                    let c = phys.rd8(b + 0x20 + i)
+                    if c == 10 { console.putc(13) }
+                    console.putc(c)
+                    i += 1
+                }
+                t.ctx[ipc.RAX] = kura_abi.OK
+            } else {
+                t.ctx[ipc.RAX] = kura_abi.E_INVALID_ARGUMENT
+            }
         }
         kura_abi.SYS_DEBUG_TIME => {
             t.ctx[ipc.RDX] = sched.ticks_to_ns(now)
@@ -403,6 +426,8 @@ extern "C" fn kura_prepare_return() -> u64 {
             smp.set_cur_vs(pml4)
         }
         switch_fpu(ci, tp)
+        // スレッドローカル記憶（FS ベース、L_TCB_SET_TLS）
+        cpu.wrmsr(0xC000_0100, t.ctx[18])
         gdt.percpu(ci).current_tcb = phys.va(tp)
         let n2 = cpu.rdtsc()
         apic.set_deadline(sched.next_deadline(ci, n2))

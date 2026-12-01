@@ -31,6 +31,8 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_REGISTERS) => (kura_abi.R_READ, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_RESUME_SUSPEND) => (w, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_BIND_NOTIFICATION) => (w, 0, 1)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_FOREIGN_ABI) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_TLS) => (w, 1, 0)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => (w, 3, 1)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => (w, 1, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
@@ -67,8 +69,10 @@ fn extra_type(typ: u64, label: u64, i: u64) -> u64 {
     }
 }
 
-/// 書込み可能な context の並び（WriteRegisters / ReadRegisters の MR1 以降）
-const REG_ORDER: [12]usize = [15, 17, 5, 4, 3, 2, 7, 8, 0, 1, 6, 9]
+/// 書込み可能な context の並び（WriteRegisters / ReadRegisters の MR1 以降）：
+/// rip、rsp、rdi、rsi、rdx、rcx、r8、r9、rax、rbx、rbp、r10、r11、r12、r13、r14、r15、FS ベース
+const REG_ORDER: [18]usize = [15, 17, 5, 4, 3, 2, 7, 8, 0, 1, 6, 9, 10, 11, 12, 13, 14, 18]
+const NREGS: u64 = 18
 
 /// invocation を実行する。呼出し元 tp、対象のスロット slot。結果は tp の RAX と MR に書く
 pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
@@ -198,10 +202,12 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_REGISTERS) => {
             let tg = tcb(c.obj())
             let mut k: u64 = 0
-            while k + 1 < len && k < 12 {
+            while k + 1 < len && k < NREGS {
                 tg.ctx[REG_ORDER[k as usize]] = ipc.mr(t, k + 1)
                 k += 1
             }
+            // FS ベースは正規のユーザ空間アドレスに限る（wrmsr の #GP を防ぐ）
+            if tg.ctx[18] > kura_abi.USER_MAX { tg.ctx[18] = 0 }
             // ユーザが変えてよいフラグだけを残し、割込みを有効にする（IOPL などは立てさせない）
             tg.ctx[ipc.RFLAGS] = 0x202
             tg.ctx[ipc.KIND] = 1
@@ -210,7 +216,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_REGISTERS) => {
             let tg = c.obj()
-            let n = if a0 > 12 { 12 } else { a0 }
+            let n = if a0 > NREGS { NREGS } else { a0 }
             let mut k: u64 = 0
             while k < n {
                 let v = tcb(tg).ctx[REG_ORDER[k as usize]]
@@ -235,6 +241,16 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             if n.bound_tcb != 0 { return kura_abi.E_ILLEGAL_OPERATION }
             n.bound_tcb = c.obj()
             tcb(c.obj()).bound_notification = np
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_FOREIGN_ABI) => {
+            tcb(c.obj()).foreign_abi = if a0 != 0 { 1 } else { 0 }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_TLS) => {
+            // 正規でないアドレスは wrmsr で #GP になるため拒否する
+            if a0 > kura_abi.USER_MAX { return kura_abi.E_RANGE }
+            tcb(c.obj()).ctx[18] = a0
             kura_abi.OK
         }
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => {

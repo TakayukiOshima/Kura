@@ -59,6 +59,24 @@ memory_mib = 2
 restart = "always"
 caps = []
 
+# Linux 互換レイヤ（基本設計書 7.4）：Linux の静的な実行ファイル hello-linux を動かす。
+# アプリに渡すのは /srv/www の読取権・8080 番の待受権・乱数だけ
+[[server]]
+name = "linux"
+image = "linux.elf"
+priority = 100
+budget_us = 8000
+period_us = 10000
+memory_mib = 64
+core = 3
+initrd = true
+linux_app = "hello-linux"
+caps = [
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x1001 },
+  { to = "net",   kind = "endpoint", rights = "W", badge = 8080 },
+  { to = "keys",  kind = "endpoint", rights = "W", badge = 2 },
+]
+
 # 結合テスト（Web アプリの位置づけ：nginx と同じく、443 番の待受権・/srv/www の読取権・監査への送信権だけを持つ）
 [[server]]
 name = "ktest"
@@ -76,4 +94,5 @@ caps = [
   { to = "drv",   kind = "endpoint", rights = "W", badge = 0 },
   { to = "root",  kind = "endpoint", rights = "W" },
   { to = "audit", kind = "endpoint", rights = "W", badge = 99 },
+  { to = "linux", kind = "endpoint", rights = "W" },
 ]

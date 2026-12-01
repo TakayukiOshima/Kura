@@ -34,7 +34,7 @@ KEY = os.path.join(KURA, "keys", "dev_ed25519.pem")
 IMAGE_VERSION = 1
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("keys.elf", "servers/keys"), ("ktest.elf", "tests/ktest")]
+            ("net.elf", "servers/net"), ("keys.elf", "servers/keys"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
 
 
@@ -91,6 +91,15 @@ def mkinitrd(files):
     return bytes(out)
 
 
+def build_linux_test():
+    """Linux 互換レイヤの試験用プログラム（libc なしの静的 x86-64 Linux 実行ファイル）"""
+    out = os.path.join(BUILD, "hello-linux")
+    os.makedirs(BUILD, exist_ok=True)
+    sh(["clang", "--target=x86_64-linux-gnu", "-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector", "-fno-builtin",
+        "-O2", "-fno-pic", "-Wl,--build-id=none", "-o", out, os.path.join(KURA, "tests", "linux", "hello.c")])
+    return out
+
+
 def build(tamper=False):
     k = key()
     kernel = os.path.join(build_pkg("kernel"), "kura_kernel")
@@ -100,6 +109,7 @@ def build(tamper=False):
         files.append((name, open(os.path.join(build_pkg(d), "kura_" + os.path.basename(d)), "rb").read()))
     for name, p in EXTRA:
         files.append((name, open(os.path.join(KURA, p), "rb").read()))
+    files.append(("hello-linux", open(build_linux_test(), "rb").read()))
     initrd = mkinitrd(files)
     kimg = open(kernel, "rb").read()
     signed = struct.pack("<QQ", 0x3147495341525548 if False else 0x314749534152554B, IMAGE_VERSION) + hashlib.sha256(kimg).digest() + hashlib.sha256(initrd).digest()
@@ -173,7 +183,7 @@ def main():
     elif cmd == "test":
         build()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
-        ok = "KTEST: ALL PASSED" in out
+        ok = "KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "test-numa":
