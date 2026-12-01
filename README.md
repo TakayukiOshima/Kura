@@ -13,13 +13,13 @@ UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W
 
 ## ビルドと実行
 
-必要なもの：[Tsurugi](https://github.com/TakayukiOshima/tsurugi) のコンパイラ（ブランチ `claude/kura` 以降。`static`・`asm`・`std = "core"` などカーネル向けの機能を含む）、
+必要なもの：[Tsurugi](https://github.com/TakayukiOshima/tsurugi) のコンパイラ（main。`static`・`asm`・`std = "core"` などカーネル向けの機能は TakayukiOshima/tsurugi#4 で入った）、
 clang・ld.lld・lld-link（LLVM 16 以降）、qemu-system-x86_64、OVMF、Python 3 と `cryptography`（署名）。
 
 Tsurugi をこのリポジトリと同じ階層に置いてビルドする（別の場所なら環境変数 `TSR` でコンパイラを指定する）。
 
 ```bash
-git clone -b claude/kura https://github.com/TakayukiOshima/tsurugi ../tsurugi
+git clone https://github.com/TakayukiOshima/tsurugi ../tsurugi
 ```
 
 ```bash
@@ -150,5 +150,5 @@ Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の�
 
 ## 履歴
 
-v0.1 は [TakayukiOshima/tsurugi](https://github.com/TakayukiOshima/tsurugi) のブランチ `claude/kura` の `kura/` で開発し、履歴ごとこのリポジトリに移した。
+v0.1 は [TakayukiOshima/tsurugi](https://github.com/TakayukiOshima/tsurugi) の `kura/` で開発し（TakayukiOshima/tsurugi#4）、履歴ごとこのリポジトリに移した。
 言語側の変更（Tsurugi の `static`・インラインアセンブリ・アトミック操作・`std = "core"`・`[target]`）は tsurugi リポジトリにある。
