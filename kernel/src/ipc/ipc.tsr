@@ -110,6 +110,19 @@ pub fn set_mr(t: &mut Tcb, i: u64, v: u64) {
 pub fn transfer(sp: u64, rp: u64, badge: u64) {
     let s = tcb(sp)
     let r = tcb(rp)
+    if s.has_fault != 0 && s.fault[0] == kura_abi.L_FAULT_SYSCALL {
+        // 外部 ABI の syscall：引数のレジスタをそのまま渡す（Linux：RAX が番号、RDI・RSI・RDX・R10・R8・R9 が引数）
+        r.ctx[RSI] = kura_abi.tag(s.fault[0], 8, 0)
+        let regs: [8]u64 = [s.ctx[RAX], s.ctx[RDI], s.ctx[RSI], s.ctx[RDX], s.ctx[R10], s.ctx[R8], s.ctx[R9], s.id]
+        let mut k: u64 = 0
+        while k < 8 {
+            set_mr(r, k, regs[k as usize])
+            k += 1
+        }
+        r.ctx[RDI] = badge
+        r.ctx[RAX] = kura_abi.OK
+        return
+    }
     if s.has_fault != 0 {
         // フォールトの通知：label と 4 ワードの情報（10.1）
         r.ctx[RSI] = kura_abi.tag(s.fault[0], 4, 0)
@@ -298,9 +311,14 @@ pub fn do_reply(sp: u64, rplp: u64, now: u64) -> u64 {
     let c = tcb(cp)
     if c.state != kura_abi.TS_BLOCKED_REPLY || c.blocked_on != rplp { return kura_abi.E_ILLEGAL_OPERATION }
     sched.timeout_remove(cp)
-    c.has_fault = 0
     tcb(sp).ipc_flags = 0
-    transfer(sp, cp, 0)
+    if c.has_fault != 0 {
+        // フォールトへの返信：スレッドのレジスタは変えずに再開する。syscall フォールトなら MR0 を戻り値（RAX）にする
+        if c.fault[0] == kura_abi.L_FAULT_SYSCALL { c.ctx[RAX] = mr(tcb(sp), 0) }
+        c.has_fault = 0
+    } else {
+        transfer(sp, cp, 0)
+    }
     return_sc(rplp)
     rpl.caller = 0
     c.blocked_on = 0

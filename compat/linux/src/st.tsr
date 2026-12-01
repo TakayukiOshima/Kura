@@ -1,0 +1,137 @@
+//! 互換レイヤの状態：ファイル記述子、スレッド、待ちの要求（futex・sleep・epoll・accept・read）、epoll と io_uring の表
+
+pub const NFD: usize = 64
+pub const F_NONE: u8 = 0
+pub const F_CONSOLE: u8 = 1
+pub const F_FILE: u8 = 2
+pub const F_DIR: u8 = 3
+/// まだ bind / listen / connect していないソケット
+pub const F_SOCK: u8 = 4
+pub const F_LISTEN: u8 = 5
+pub const F_STREAM: u8 = 6
+pub const F_EPOLL: u8 = 7
+pub const F_URING: u8 = 8
+
+@derive(Clone, Copy)
+pub struct Fd {
+    pub kind: u8
+    pub nonblock: bool
+    pub closed_wr: bool
+    /// ファイルサーバのファイル番号・ネットワークサーバのソケット番号・epoll / io_uring の番号
+    pub id: u64
+    pub pos: u64
+    pub size: u64
+    pub port: u64
+}
+
+pub fn none_fd() -> Fd { Fd { kind: F_NONE, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0 } }
+
+pub static mut FDS: [64]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0 }; 64]
+
+pub fn fd(i: u64) -> &'static mut Fd {
+    // SAFETY: 互換レイヤは単一スレッド。i < 64 を呼出し元が確認する
+    unsafe { &mut FDS[(i as usize) & 63] }
+}
+
+pub fn valid(i: i64) -> bool { i >= 0 && i < NFD as i64 && fd(i as u64).kind != F_NONE }
+
+pub fn alloc_fd(f: Fd) -> i64 {
+    let mut i: u64 = 0
+    while i < NFD as u64 {
+        if fd(i).kind == F_NONE {
+            *fd(i) = f
+            return i as i64
+        }
+        i += 1
+    }
+    -24
+}
+
+// ---------------- スレッド ----------------
+pub const NTHR: usize = 16
+@derive(Clone, Copy)
+pub struct Thread {
+    pub alive: bool
+    pub tcb: u64
+    pub tid: u64
+    pub clear_tid: u64
+    pub fs: u64
+}
+pub static mut THR: [16]Thread = [Thread { alive: false, tcb: 0, tid: 0, clear_tid: 0, fs: 0 }; 16]
+pub fn thr(i: u64) -> &'static mut Thread {
+    // SAFETY: 同上
+    unsafe { &mut THR[(i as usize) & 15] }
+}
+
+// ---------------- 待ちの要求 ----------------
+pub const P_NONE: u8 = 0
+pub const P_FUTEX: u8 = 1
+pub const P_SLEEP: u8 = 2
+pub const P_EPOLL: u8 = 3
+pub const P_ACCEPT: u8 = 4
+pub const P_READ: u8 = 5
+pub const NPEND: usize = 16
+
+@derive(Clone, Copy)
+pub struct Pend {
+    pub kind: u8
+    pub thread: u64
+    pub reply: u64
+    /// 期限（ナノ秒、0 は無期限）
+    pub deadline: u64
+    pub a: [6]u64
+}
+pub static mut PEND: [16]Pend = [Pend { kind: 0, thread: 0, reply: 0, deadline: 0, a: [0; 6] }; 16]
+pub fn pend(i: usize) -> &'static mut Pend {
+    // SAFETY: 同上
+    unsafe { &mut PEND[i & 15] }
+}
+
+// ---------------- epoll ----------------
+pub const NEP: usize = 8
+pub const NINT: usize = 32
+@derive(Clone, Copy)
+pub struct Epoll {
+    pub used: bool
+    pub fds: [32]i64
+    pub events: [32]u32
+    pub data: [32]u64
+}
+pub static mut EP: [8]Epoll = [Epoll { used: false, fds: [-1; 32], events: [0; 32], data: [0; 32] }; 8]
+pub fn ep(i: u64) -> &'static mut Epoll {
+    // SAFETY: 同上
+    unsafe { &mut EP[(i as usize) & 7] }
+}
+
+// ---------------- io_uring ----------------
+@derive(Clone, Copy)
+pub struct Uring {
+    pub used: bool
+    /// SQ と CQ の環（1 つの領域、IORING_FEAT_SINGLE_MMAP）と SQE の配列のアドレス
+    pub ring: u64
+    pub sqes: u64
+    pub entries: u64
+}
+pub static mut UR: [4]Uring = [Uring { used: false, ring: 0, sqes: 0, entries: 0 }; 4]
+pub fn ur(i: u64) -> &'static mut Uring {
+    // SAFETY: 同上
+    unsafe { &mut UR[(i as usize) & 3] }
+}
+/// 環の中の位置（io_uring_params に書く）
+pub const SQ_HEAD: u64 = 0
+pub const SQ_TAIL: u64 = 4
+pub const SQ_MASK: u64 = 8
+pub const SQ_ENTRIES: u64 = 12
+pub const SQ_FLAGS: u64 = 16
+pub const SQ_DROPPED: u64 = 20
+pub const SQ_ARRAY: u64 = 64
+pub const CQ_HEAD: u64 = 512
+pub const CQ_TAIL: u64 = 516
+pub const CQ_MASK: u64 = 520
+pub const CQ_ENTRIES: u64 = 524
+pub const CQ_OVERFLOW: u64 = 528
+pub const CQ_CQES: u64 = 576
+
+pub static mut EXITED: bool = false
+pub static mut EXIT_CODE: u64 = 0
+pub static mut UNSUPPORTED: u64 = 0

@@ -1,0 +1,1063 @@
+//! Linux の syscall の実装（詳細設計書 9.3、FR-25）。ファイルはファイルサーバ、ソケットはネットワークサーバ、乱数は鍵管理サーバへの
+//! IPC に変換する。epoll と io_uring（読み書き・accept・送受信・NOP・CLOSE）は互換レイヤの中で処理する。
+//! 対象外の syscall と io_uring の操作は ENOSYS を返し、監査サーバに記録する。fork・execve・ptrace は攻撃面を減らすため提供しない。
+
+use kura_linux.k
+use kura_linux.mem
+use kura_linux.st
+use kura_linux.st.{Fd, fd, F_NONE, F_CONSOLE, F_FILE, F_DIR, F_SOCK, F_LISTEN, F_STREAM, F_EPOLL, F_URING}
+use kura_libos.{io, sys, inv, server}
+use kura_abi
+
+/// ポリシーの caps の並び（policy.toml の linux サーバ）
+pub const CAP_FS: u64 = server.S_POLICY_CAPS
+pub const CAP_NET: u64 = server.S_POLICY_CAPS + 1
+pub const CAP_KEYS: u64 = server.S_POLICY_CAPS + 2
+
+// errno
+pub const EPERM: i64 = 1
+pub const ENOENT: i64 = 2
+pub const EBADF: i64 = 9
+pub const ECHILD: i64 = 10
+pub const EAGAIN: i64 = 11
+pub const ENOMEM: i64 = 12
+pub const EACCES: i64 = 13
+pub const EFAULT: i64 = 14
+pub const EISDIR: i64 = 21
+pub const EINVAL: i64 = 22
+pub const ENOTTY: i64 = 25
+pub const ESPIPE: i64 = 29
+pub const EROFS: i64 = 30
+pub const EPIPE: i64 = 32
+pub const ENOSYS: i64 = 38
+pub const ENOTSOCK: i64 = 88
+pub const EPROTONOSUPPORT: i64 = 93
+pub const EAFNOSUPPORT: i64 = 97
+pub const EADDRINUSE: i64 = 98
+pub const ENOTCONN: i64 = 107
+pub const ECONNREFUSED: i64 = 111
+
+pub const PID: u64 = 1000
+
+/// syscall の結果
+pub enum Res {
+    Done(i64)
+    /// 待つ（種別、期限 ns（0 は無期限）、待ちの引数）
+    Defer(u8, u64, [6]u64)
+    /// 返信しない（スレッドの終了）
+    Gone
+}
+
+fn audit_unsupported(nr: u64) {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe { st.UNSUPPORTED += 1 }
+    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_UNSUPPORTED_SYSCALL, nr, 0, 0])
+}
+
+// ---------------- サーバへの要求 ----------------
+
+fn fs_path(label: u64, p: &[]u8) -> sys.Regs {
+    let n = sys.put_bytes(p)
+    sys.call(CAP_FS, label, sys.words_for(n), [n, 0, 0, 0])
+}
+fn fs_err(e: u64) -> i64 {
+    if e == kura_abi.E_PERMISSION_DENIED { -EACCES } else if e == kura_abi.E_FAILED_LOOKUP { -ENOENT } else { -EINVAL }
+}
+/// ファイルの pos から最大 n バイトを dst（アプリのメモリ）へ読む
+fn fs_read_into(id: u64, pos: u64, dst: u64, n: u64) -> i64 {
+    let mut done: u64 = 0
+    while done < n {
+        let want = if n - done > sys.BYTES_MAX { sys.BYTES_MAX } else { n - done }
+        let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [id, pos + done, 0, want])
+        if r.mr(0) != kura_abi.OK { return if done > 0 { done as i64 } else { -EINVAL } }
+        let got = r.mr(1)
+        let mut i: u64 = 0
+        while i < got { mem.w8(dst + done + i, sys.get_byte(i)); i += 1 }
+        done += got
+        if got < want { break }
+    }
+    done as i64
+}
+
+fn net1(label: u64, a: u64) -> sys.Regs { sys.call(CAP_NET, label, 2, [a, 0, 0, 0]) }
+
+/// ストリームから最大 n バイトを受け取る。データがなければ Err(EAGAIN)
+fn stream_recv(id: u64, dst: u64, n: u64) -> i64 {
+    let want = if n > sys.BYTES_MAX { sys.BYTES_MAX } else { n }
+    let r = sys.call(CAP_NET, kura_abi.NET_RECV, 2, [id, want, 0, 0])
+    let e = r.mr(0)
+    if e == kura_abi.E_TIMEOUT { return -EAGAIN }
+    if e != kura_abi.OK { return -ENOTCONN }
+    let got = r.mr(1)
+    let mut i: u64 = 0
+    while i < got { mem.w8(dst + i, sys.get_byte(i)); i += 1 }
+    got as i64
+}
+
+/// ストリームへ送る（バッファが埋まったらそこまで）
+fn stream_send(id: u64, src: u64, n: u64) -> i64 {
+    let mut done: u64 = 0
+    while done < n {
+        let chunk = if n - done > sys.BYTES_MAX { sys.BYTES_MAX } else { n - done }
+        sys.put_bytes(mem.bytes(src + done, chunk))
+        let r = sys.call(CAP_NET, kura_abi.NET_SEND, sys.words_for(chunk), [id, chunk, 0, 0])
+        let e = r.mr(0)
+        if e == kura_abi.E_ILLEGAL_OPERATION { return if done > 0 { done as i64 } else { -EPIPE } }
+        if e != kura_abi.OK { break }
+        done += r.mr(1)
+        if r.mr(1) < chunk { break }
+    }
+    if done == 0 && n > 0 { -EAGAIN } else { done as i64 }
+}
+
+// ---------------- ファイル記述子の操作 ----------------
+
+fn shared(i: u64) -> bool {
+    // 同じ資源を指す他の記述子があるか（dup）
+    let f = *fd(i)
+    let mut j: u64 = 0
+    while j < st.NFD as u64 {
+        if j != i && fd(j).kind == f.kind && fd(j).id == f.id && f.kind != F_CONSOLE { return true }
+        j += 1
+    }
+    false
+}
+
+pub fn close(i: i64) -> i64 {
+    if !st.valid(i) { return -EBADF }
+    let u = i as u64
+    let f = *fd(u)
+    if !shared(u) {
+        match f.kind {
+            F_FILE => { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [f.id, 0, 0, 0]); }
+            F_LISTEN | F_STREAM => { if !f.closed_wr { net1(kura_abi.NET_CLOSE, f.id); } }
+            F_EPOLL => { st.ep(f.id).used = false }
+            F_URING => { st.ur(f.id).used = false }
+            _ => {}
+        }
+    }
+    // epoll の監視対象からも外す
+    let mut e: u64 = 0
+    while e < st.NEP as u64 {
+        if st.ep(e).used {
+            let mut k: usize = 0
+            while k < st.NINT { if st.ep(e).fds[k] == i { st.ep(e).fds[k] = -1 }; k += 1 }
+        }
+        e += 1
+    }
+    *fd(u) = st.none_fd()
+    0
+}
+
+fn read(i: i64, buf: u64, n: u64, nonblock_override: bool) -> i64 {
+    if !st.valid(i) { return -EBADF }
+    if !mem.ok(buf, n, true) { return -EFAULT }
+    let f = fd(i as u64)
+    match f.kind {
+        F_CONSOLE => 0
+        F_FILE => {
+            let r = fs_read_into(f.id, f.pos, buf, n)
+            if r > 0 { f.pos += r as u64 }
+            r
+        }
+        F_STREAM => {
+            if f.closed_wr { return 0 }
+            let r = stream_recv(f.id, buf, n)
+            if r == -EAGAIN && !f.nonblock && !nonblock_override { return -1000 }
+            r
+        }
+        F_DIR => -EISDIR
+        _ => -EINVAL
+    }
+}
+
+fn write(i: i64, buf: u64, n: u64) -> i64 {
+    if !st.valid(i) { return -EBADF }
+    if !mem.ok(buf, n, false) { return -EFAULT }
+    let f = fd(i as u64)
+    match f.kind {
+        F_CONSOLE => {
+            io.put_bytes(mem.bytes(buf, n))
+            n as i64
+        }
+        F_STREAM => if f.closed_wr { -EPIPE } else { stream_send(f.id, buf, n) }
+        F_FILE | F_DIR => -EBADF
+        _ => -EINVAL
+    }
+}
+
+fn open(path: &[]u8, flags: u64) -> i64 {
+    // 書込み用の open は読取専用のルート FS（FR-24）では EROFS
+    if flags & 3 != 0 || flags & 0x40 != 0 { return -EROFS }
+    let r = fs_path(kura_abi.FS_OPEN, path)
+    let e = r.mr(0)
+    if e == kura_abi.OK && flags & 0x10000 == 0 {
+        let id = r.mr(1)
+        let s = sys.call(CAP_FS, kura_abi.FS_STAT, 1, [id, 0, 0, 0])
+        let mut f = st.none_fd()
+        f.kind = F_FILE
+        f.id = id
+        f.size = s.mr(1)
+        return st.alloc_fd(f)
+    }
+    if e == kura_abi.OK {
+        sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [r.mr(1), 0, 0, 0]);
+    }
+    if e == kura_abi.E_PERMISSION_DENIED && flags & 0x10000 == 0 {
+        // ファイルとして開けなければ、公開ディレクトリそのものか確かめる
+        let d = fs_path(kura_abi.FS_OPENDIR, path)
+        if d.mr(0) != kura_abi.OK { return -EACCES }
+    } else if e != kura_abi.OK || flags & 0x10000 != 0 {
+        let d = fs_path(kura_abi.FS_OPENDIR, path)
+        if d.mr(0) != kura_abi.OK { return if e == kura_abi.E_PERMISSION_DENIED || d.mr(0) == kura_abi.E_PERMISSION_DENIED { -EACCES } else { fs_err(e) } }
+    }
+    let mut f = st.none_fd()
+    f.kind = F_DIR
+    st.alloc_fd(f)
+}
+
+/// パス（相対パスは "/" を起点にする）
+fn path_arg(dirfd: i64, addr: u64, out: &mut [256]u8) -> Option[usize] {
+    let mut raw: [256]u8 = [0; 256]
+    let n = mem.cstr(addr, &mut raw)?
+    let mut k: usize = 0
+    if n == 0 || raw[0] != 47 {
+        if dirfd != -100 { return None }
+        out[0] = 47
+        k = 1
+    }
+    let mut i: usize = 0
+    while i < n && k < 255 { out[k] = raw[i]; k += 1; i += 1 }
+    Some(k)
+}
+
+fn stat_into(i: u64, sb: u64) -> i64 {
+    if !mem.ok(sb, 144, true) { return -EFAULT }
+    let f = *fd(i)
+    let mut z2: u64 = 0
+    while z2 < 144 { mem.w64(sb + z2, 0); z2 += 8 }
+    let (mode, size): (u32, u64) = match f.kind {
+        F_FILE => (0o100444, f.size)
+        F_DIR => (0o040555, 4096)
+        F_CONSOLE => (0o020620, 0)
+        _ => (0o140777, 0)
+    }
+    mem.w64(sb + 8, i + 1)
+    mem.w64(sb + 16, 1)
+    mem.w32(sb + 24, mode)
+    mem.w64(sb + 48, size)
+    mem.w64(sb + 56, 4096)
+    mem.w64(sb + 64, (size + 511) / 512)
+    0
+}
+
+fn getdents(i: i64, buf: u64, cnt: u64) -> i64 {
+    if !st.valid(i) { return -EBADF }
+    if fd(i as u64).kind != F_DIR { return -20 }
+    if !mem.ok(buf, cnt, true) { return -EFAULT }
+    let mut used: u64 = 0
+    loop {
+        let idx = fd(i as u64).pos
+        let r = sys.call(CAP_FS, kura_abi.FS_READDIR, 1, [idx, 0, 0, 0])
+        if r.mr(0) != kura_abi.OK { break }
+        let nl = r.mr(1)
+        let reclen = (19 + nl + 1 + 7) & !7
+        if used + reclen > cnt {
+            if used == 0 { return -EINVAL }
+            break
+        }
+        let d = buf + used
+        mem.w64(d, idx + 2)
+        mem.w64(d + 8, idx + 1)
+        mem.w16(d + 16, reclen as u16)
+        mem.w8(d + 18, 8)
+        let mut k: u64 = 0
+        while k < nl { mem.w8(d + 19 + k, sys.get_byte(k)); k += 1 }
+        while 19 + k < reclen { mem.w8(d + 19 + k, 0); k += 1 }
+        used += reclen
+        fd(i as u64).pos = idx + 1
+    }
+    used as i64
+}
+
+fn sockaddr_port(addr: u64, len: u64) -> Option[u64] {
+    if len < 8 || !mem.ok(addr, 8, false) { return None }
+    let b = mem.bytes(addr, 4)
+    let fam = (b[0] as u64) | ((b[1] as u64) << 8)
+    if fam != 2 && fam != 10 { return None }
+    Some(((b[2] as u64) << 8) | (b[3] as u64))
+}
+
+fn write_sockaddr(addr: u64, lenp: u64, port: u64) {
+    if addr == 0 || !mem.ok(lenp, 4, true) || !mem.ok(addr, 16, true) { return }
+    mem.w16(addr, 2)
+    mem.w16(addr + 2, (((port & 0xFF) << 8) | (port >> 8)) as u16)
+    mem.w32(addr + 4, 0x0100_007F)
+    mem.w64(addr + 8, 0)
+    mem.w32(lenp, 16)
+}
+
+fn accept(i: i64, addr: u64, lenp: u64, flags: u64, nb_override: bool) -> i64 {
+    if !st.valid(i) { return -EBADF }
+    let f = *fd(i as u64)
+    if f.kind != F_LISTEN { return -EINVAL }
+    let r = net1(kura_abi.NET_ACCEPT, f.id)
+    if r.mr(0) == kura_abi.E_TIMEOUT { return if f.nonblock || nb_override { -EAGAIN } else { -1000 } }
+    if r.mr(0) != kura_abi.OK { return -EINVAL }
+    let mut n = st.none_fd()
+    n.kind = F_STREAM
+    n.id = r.mr(1)
+    n.nonblock = flags & 0x800 != 0
+    n.port = f.port
+    write_sockaddr(addr, lenp, 0)
+    st.alloc_fd(n)
+}
+
+/// 記述子の状態（epoll の EPOLLIN 1・EPOLLOUT 4・EPOLLHUP 0x10・EPOLLRDHUP 0x2000）
+fn readiness(i: i64) -> u32 {
+    if !st.valid(i) { return 0x8 }
+    let f = *fd(i as u64)
+    match f.kind {
+        F_FILE | F_DIR => 1 | 4
+        F_CONSOLE => 4
+        F_LISTEN | F_STREAM => {
+            if f.closed_wr { return 1 | 0x10 }
+            let r = net1(kura_abi.NET_POLL, f.id)
+            let b = r.mr(1)
+            let mut e: u32 = 0
+            if b & kura_abi.NET_POLL_IN != 0 { e |= 1 }
+            if b & kura_abi.NET_POLL_OUT != 0 { e |= 4 }
+            if b & kura_abi.NET_POLL_HUP != 0 { e |= 0x10 | 0x2000 }
+            e
+        }
+        _ => 0
+    }
+}
+
+/// epoll の準備のできた記述子を書く。数を返す
+pub fn epoll_collect(epfd: i64, evs: u64, max: u64) -> i64 {
+    if !st.valid(epfd) || fd(epfd as u64).kind != F_EPOLL { return -EBADF }
+    if max == 0 || !mem.ok(evs, max * 12, true) { return -EFAULT }
+    let e = st.ep(fd(epfd as u64).id)
+    let mut n: u64 = 0
+    let mut k: usize = 0
+    while k < st.NINT && n < max {
+        let t = e.fds[k]
+        if t >= 0 {
+            let got = readiness(t) & (e.events[k] | 0x18)
+            if got != 0 {
+                mem.w32(evs + n * 12, got)
+                mem.w64(evs + n * 12 + 4, e.data[k])
+                n += 1
+            }
+        }
+        k += 1
+    }
+    n as i64
+}
+
+// ---------------- io_uring ----------------
+
+fn uring_setup(entries: u64, params: u64) -> i64 {
+    if !mem.ok(params, 120, true) { return -EFAULT }
+    let mut n: u64 = 1
+    while n < entries && n < 64 { n *= 2 }
+    let mut u: u64 = 0
+    while u < 4 && st.ur(u).used { u += 1 }
+    if u == 4 { return -ENOMEM }
+    let ring = mem.mmap_anon(4096, mem.PROT_READ | mem.PROT_WRITE)
+    let sqes = mem.mmap_anon(4096, mem.PROT_READ | mem.PROT_WRITE)
+    if ring < 0 || sqes < 0 { return -ENOMEM }
+    let rg = ring as u64
+    mem.w32(rg + st.SQ_MASK, (n - 1) as u32)
+    mem.w32(rg + st.SQ_ENTRIES, n as u32)
+    mem.w32(rg + st.CQ_MASK, (2 * n - 1) as u32)
+    mem.w32(rg + st.CQ_ENTRIES, (2 * n) as u32)
+    *st.ur(u) = st.Uring { used: true, ring: rg, sqes: sqes as u64, entries: n }
+    // io_uring_params：sq_entries、cq_entries、features = IORING_FEAT_SINGLE_MMAP、sq_off、cq_off
+    let mut z: u64 = 0
+    while z < 120 { mem.w64(params + z, 0); z += 8 }
+    mem.w32(params, n as u32)
+    mem.w32(params + 4, (2 * n) as u32)
+    mem.w32(params + 20, 1)
+    let sq: [7]u64 = [st.SQ_HEAD, st.SQ_TAIL, st.SQ_MASK, st.SQ_ENTRIES, st.SQ_FLAGS, st.SQ_DROPPED, st.SQ_ARRAY]
+    let cq: [6]u64 = [st.CQ_HEAD, st.CQ_TAIL, st.CQ_MASK, st.CQ_ENTRIES, st.CQ_OVERFLOW, st.CQ_CQES]
+    let mut i: u64 = 0
+    while i < 7 { mem.w32(params + 40 + 4 * i, sq[i as usize] as u32); i += 1 }
+    i = 0
+    while i < 6 { mem.w32(params + 80 + 4 * i, cq[i as usize] as u32); i += 1 }
+    mem.w32(params + 80 + 24, 540)
+    let mut f = st.none_fd()
+    f.kind = F_URING
+    f.id = u
+    st.alloc_fd(f)
+}
+
+fn uring_op(op: u64, fdn: i64, off: u64, addr: u64, len: u64) -> i64 {
+    match op {
+        0 => 0
+        22 | 27 => {
+            // READ / RECV
+            if !st.valid(fdn) { return -EBADF }
+            let f = *fd(fdn as u64)
+            if f.kind == F_FILE {
+                if !mem.ok(addr, len, true) { return -EFAULT }
+                let pos = if off == 0xFFFF_FFFF_FFFF_FFFF { f.pos } else { off }
+                let r = fs_read_into(f.id, pos, addr, len)
+                if r > 0 && off == 0xFFFF_FFFF_FFFF_FFFF { fd(fdn as u64).pos += r as u64 }
+                r
+            } else {
+                read(fdn, addr, len, true)
+            }
+        }
+        23 | 26 => write(fdn, addr, len)
+        13 => accept(fdn, 0, 0, 0, true)
+        19 => close(fdn)
+        _ => {
+            audit_unsupported(0x1_0000 | op)
+            -ENOSYS
+        }
+    }
+}
+
+fn uring_enter(i: i64, to_submit: u64) -> i64 {
+    if !st.valid(i) || fd(i as u64).kind != F_URING { return -EBADF }
+    let u = *st.ur(fd(i as u64).id)
+    let rg = u.ring
+    let mut head = mem.r32(rg + st.SQ_HEAD)
+    let tail = mem.r32(rg + st.SQ_TAIL)
+    let mask = u.entries - 1
+    let cmask = 2 * u.entries - 1
+    let mut done: u64 = 0
+    while done < to_submit && head != tail {
+        let idx = (mem.r32(rg + st.SQ_ARRAY + 4 * ((head as u64) & mask)) as u64) & mask
+        let e = u.sqes + idx * 64
+        let op = mem.bytes(e, 1)[0] as u64
+        let fdn = mem.r32(e + 4) as i32 as i64
+        let res = uring_op(op, fdn, mem.r64(e + 8), mem.r64(e + 16), mem.r32(e + 24) as u64)
+        let ct = mem.r32(rg + st.CQ_TAIL)
+        let c = rg + st.CQ_CQES + ((ct as u64) & cmask) * 16
+        mem.w64(c, mem.r64(e + 32))
+        mem.w32(c + 8, res as i32 as u32)
+        mem.w32(c + 12, 0)
+        mem.w32(rg + st.CQ_TAIL, ct + 1)
+        head += 1
+        done += 1
+    }
+    mem.w32(rg + st.SQ_HEAD, head)
+    done as i64
+}
+
+// ---------------- スレッド ----------------
+
+/// 新しい Linux のスレッド（外部 ABI）を作る。regs は rip から FS ベースまでの 18 個（invoke の REG_ORDER）
+pub fn spawn_thread(idx: u64, regs: &[18]u64) -> bool {
+    let tcb = k.make(kura_abi.OBJ_TCB, 0)
+    let ib = k.make(kura_abi.OBJ_FRAME, 12)
+    let fe = k.slot()
+    if tcb == 0 || ib == 0 || fe == 0 { return false }
+    // フォールト（syscall）の宛先：互換レイヤの Endpoint を badge = スレッド番号 + 1 で
+    if inv.mint(k.CN, fe, k.CN, crate_ep(), kura_abi.R_WRITE, idx + 1) != kura_abi.OK { return false }
+    if inv.tcb_configure(tcb, fe, 0, k.CN, k.VS, ib) != kura_abi.OK { return false }
+    let core = server.info().core
+    inv.tcb_set_priority(tcb, server.S_TCB, 100, 100)
+    if core != 0 { inv.tcb_set_affinity(tcb, core) }
+    sys.call(tcb, kura_abi.L_TCB_SET_FOREIGN_ABI, 1, [1, 0, 0, 0])
+    let sc = k.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
+    if sc == 0 { return false }
+    inv.sc_configure(sc, server.S_SCHED_CONTROLS + core, 8_000_000, 10_000_000)
+    inv.sc_bind(sc, tcb)
+    // WriteRegisters：MR0 = 再開、MR1〜18 = レジスタ
+    let mut i: u64 = 0
+    while i < 18 {
+        sys.crate_ipcbuf_set(i + 1, regs[i as usize])
+        i += 1
+    }
+    let r = sys.call(tcb, kura_abi.L_TCB_WRITE_REGISTERS, 19, [1, regs[0], regs[1], regs[2]])
+    if r.err() != kura_abi.OK { return false }
+    let t = st.thr(idx)
+    t.alive = true
+    t.tcb = tcb
+    t.tid = PID + idx
+    t.clear_tid = 0
+    t.fs = regs[17]
+    true
+}
+
+pub static mut EP_SLOT: u64 = 0
+pub fn crate_ep() -> u64 {
+    // SAFETY: 起動時に一度だけ書かれる
+    unsafe { EP_SLOT }
+}
+
+fn clone(t: u64, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
+    // スレッドの作成（CLONE_VM | CLONE_THREAD）だけを扱う。プロセスの複製は提供しない
+    if flags & 0x100 == 0 || flags & 0x10000 == 0 {
+        audit_unsupported(56)
+        return -ENOSYS
+    }
+    let mut idx: u64 = 1
+    while idx < st.NTHR as u64 && st.thr(idx).alive { idx += 1 }
+    if idx == st.NTHR as u64 { return -11 }
+    // 親のレジスタを読み、RAX = 0・新しいスタック・TLS にして子を始める
+    let r = sys.call(st.thr(t).tcb, kura_abi.L_TCB_READ_REGISTERS, 1, [18, 0, 0, 0])
+    if r.err() != kura_abi.OK { return -ENOMEM }
+    let mut regs: [18]u64 = [0; 18]
+    let mut i: u64 = 0
+    while i < 18 { regs[i as usize] = r.mr(i); i += 1 }
+    regs[8] = 0
+    if newsp != 0 { regs[1] = newsp }
+    regs[17] = if flags & 0x80000 != 0 { tls } else { st.thr(t).fs }
+    let tid = PID + idx
+    if flags & 0x100000 != 0 && mem.ok(ptid, 4, true) { mem.w32(ptid, tid as u32) }
+    if flags & 0x0100_0000 != 0 && mem.ok(ctid, 4, true) { mem.w32(ctid, tid as u32) }
+    if !spawn_thread(idx, &regs) { return -ENOMEM }
+    if flags & 0x0020_0000 != 0 { st.thr(idx).clear_tid = ctid }
+    tid as i64
+}
+
+/// futex を待つスレッドを最大 n 個起こす
+pub fn futex_wake(addr: u64, n: u64) -> i64 {
+    let mut woke: u64 = 0
+    let mut i: usize = 0
+    while i < st.NPEND && woke < n {
+        let p = st.pend(i)
+        if p.kind == st.P_FUTEX && p.a[0] == addr {
+            sys.reply(p.reply, 0, 1, [0, 0, 0, 0])
+            free_reply(p.reply)
+            p.kind = st.P_NONE
+            woke += 1
+        }
+        i += 1
+    }
+    woke as i64
+}
+
+pub fn thread_exit(t: u64) {
+    let th = st.thr(t)
+    if th.clear_tid != 0 && mem.ok(th.clear_tid, 4, true) {
+        mem.w32(th.clear_tid, 0)
+        futex_wake(th.clear_tid, 1)
+    }
+    inv.tcb_suspend(th.tcb)
+    th.alive = false
+}
+
+pub fn exit_group(code: u64) {
+    io.flush()
+    let mut i: u64 = 0
+    while i < st.NTHR as u64 {
+        if st.thr(i).alive {
+            inv.tcb_suspend(st.thr(i).tcb)
+            st.thr(i).alive = false
+        }
+        i += 1
+    }
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe {
+        st.EXITED = true
+        st.EXIT_CODE = code
+    }
+    io.puts("linux: ")
+    io.put_bytes(app_name())
+    io.puts(" exited with status ")
+    io.dec(code)
+    io.puts(" (")
+    // SAFETY: 同上
+    io.dec(unsafe { st.UNSUPPORTED })
+    io.puts(" unsupported syscall(s) logged to audit)\n")
+}
+
+pub fn app_name() -> &'static []u8 {
+    let a = &server.info().linux_app
+    let mut n = 0
+    while n < 48 && a[n] != 0 { n += 1 }
+    &a[0..n]
+}
+
+// ---------------- Reply の置き場 ----------------
+pub static mut REPLY_FREE: [16]u64 = [0; 16]
+pub static mut NREPLY_FREE: u64 = 0
+pub fn take_reply() -> u64 {
+    // SAFETY: 同上
+    unsafe {
+        if NREPLY_FREE == 0 { return 0 }
+        NREPLY_FREE -= 1
+        REPLY_FREE[NREPLY_FREE as usize]
+    }
+}
+pub fn free_reply(r: u64) {
+    // SAFETY: 同上
+    unsafe {
+        REPLY_FREE[NREPLY_FREE as usize] = r
+        NREPLY_FREE += 1
+    }
+}
+
+// ---------------- 時刻 ----------------
+/// CLOCK_REALTIME の起点（起動時刻を 2026-12-01 00:00:00 UTC とみなす。NTP 同期は今後の版）
+const EPOCH_BASE: u64 = 1_796_083_200
+
+fn write_ts(addr: u64, ns: u64) -> i64 {
+    if !mem.ok(addr, 16, true) { return -EFAULT }
+    mem.w64(addr, ns / 1_000_000_000)
+    mem.w64(addr + 8, ns % 1_000_000_000)
+    0
+}
+
+fn rel_deadline(ts: u64) -> u64 {
+    if ts == 0 || !mem.ok(ts, 16, false) { return 0 }
+    let ns = mem.r64(ts) * 1_000_000_000 + mem.r64(ts + 8)
+    sys.time_ns() + if ns == 0 { 1 } else { ns }
+}
+
+// ---------------- 振り分け ----------------
+
+/// syscall nr（引数 a）を、スレッド t のために処理する
+pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
+    let i0 = a[0] as i64
+    let r: i64 = match nr {
+        0 => {
+            let x = read(i0, a[1], a[2], false)
+            if x == -1000 { return Res.Defer(st.P_READ, 0, a) }
+            x
+        }
+        1 => write(i0, a[1], a[2])
+        3 => close(i0)
+        4 | 6 => {
+            // stat / lstat
+            let mut p: [256]u8 = [0; 256]
+            match path_arg(-100, a[0], &mut p) {
+                Some(n) => {
+                    let f = open(&p[0..n], 0)
+                    if f < 0 { f } else { let x = stat_into(f as u64, a[1]); close(f); x }
+                }
+                None => -EFAULT
+            }
+        }
+        5 => if st.valid(i0) { stat_into(a[0], a[1]) } else { -EBADF }
+        262 => {
+            // newfstatat（AT_EMPTY_PATH なら dirfd そのもの）
+            if a[3] & 0x1000 != 0 { if st.valid(i0) { stat_into(a[0], a[2]) } else { -EBADF } } else {
+                let mut p: [256]u8 = [0; 256]
+                match path_arg(i0, a[1], &mut p) {
+                    Some(n) => {
+                        let f = open(&p[0..n], 0)
+                        if f < 0 { f } else { let x = stat_into(f as u64, a[2]); close(f); x }
+                    }
+                    None => -EFAULT
+                }
+            }
+        }
+        8 => {
+            if !st.valid(i0) { -EBADF } else {
+                let f = fd(a[0])
+                if f.kind != F_FILE { -ESPIPE } else {
+                    let base: i64 = match a[2] { 0 => 0, 1 => f.pos as i64, 2 => f.size as i64, _ => -1 }
+                    let np = base + a[1] as i64
+                    if base < 0 || np < 0 { -EINVAL } else { f.pos = np as u64; np }
+                }
+            }
+        }
+        9 => {
+            // mmap
+            let len = a[1]
+            let prot = a[2]
+            let flags = a[3]
+            let fdn = a[4] as i64
+            if flags & 0x20 != 0 {
+                if flags & 0x10 != 0 && a[0] != 0 {
+                    // MAP_FIXED：その場所に作り直す
+                    if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else {
+                        mem.munmap(a[0] & !0xFFF, len)
+                        let mut va = a[0] & !0xFFF
+                        let mut ok = true
+                        while va < a[0] + len { if !mem.new_page(va, if prot == 0 { 1 } else { prot }) { ok = false }; va += 4096 }
+                        if ok { a[0] as i64 } else { -ENOMEM }
+                    }
+                } else { mem.mmap_anon(len, prot) }
+            } else if st.valid(fdn) && fd(a[4]).kind == F_URING {
+                let u = st.ur(fd(a[4]).id)
+                if a[5] == 0x1000_0000 { u.sqes as i64 } else { u.ring as i64 }
+            } else if st.valid(fdn) && fd(a[4]).kind == F_FILE {
+                // ファイルの読取専用の写像：内容を写した私的なページ
+                if prot & 2 != 0 && flags & 1 != 0 { -EACCES } else {
+                    let b = mem.mmap_anon(len, 3)
+                    if b < 0 { b } else {
+                        fs_read_into(fd(a[4]).id, a[5], b as u64, len)
+                        let pr = mem.protect(b as u64, len, if prot == 0 { 1 } else { prot })
+                        if pr < 0 { pr } else { b }
+                    }
+                }
+            } else { -EBADF }
+        }
+        10 => {
+            let x = mem.protect(a[0], a[1], a[2])
+            if x == -EACCES { sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_WX_REMAP, a[0], a[2], 0]) }
+            x
+        }
+        11 => mem.munmap(a[0], a[1])
+        12 => mem.brk(a[0]) as i64
+        13 | 14 | 131 | 273 | 28 | 26 => 0
+        16 => {
+            // ioctl：FIONBIO だけを扱う。端末の問い合わせは ENOTTY（端末ではない）
+            if a[1] == 0x5421 && st.valid(i0) && mem.ok(a[2], 4, false) { fd(a[0]).nonblock = mem.r32(a[2]) != 0; 0 } else { -ENOTTY }
+        }
+        17 => {
+            // pread64
+            if !st.valid(i0) || fd(a[0]).kind != F_FILE { -ESPIPE } else if !mem.ok(a[1], a[2], true) { -EFAULT } else { fs_read_into(fd(a[0]).id, a[3], a[1], a[2]) }
+        }
+        19 | 20 => {
+            // readv / writev
+            let cnt = a[2]
+            if cnt > 64 || !mem.ok(a[1], cnt * 16, false) { -EFAULT } else {
+                let mut total: i64 = 0
+                let mut k: u64 = 0
+                let mut res: i64 = 0
+                while k < cnt {
+                    let base = mem.r64(a[1] + 16 * k)
+                    let l = mem.r64(a[1] + 16 * k + 8)
+                    let x = if nr == 19 { read(i0, base, l, true) } else { write(i0, base, l) }
+                    if x < 0 { if total == 0 { res = x }; break }
+                    total += x
+                    if (x as u64) < l { break }
+                    k += 1
+                }
+                if res < 0 { res } else { total }
+            }
+        }
+        21 | 269 => {
+            // access / faccessat
+            let mut p: [256]u8 = [0; 256]
+            let (d, pa) = if nr == 21 { (-100, a[0]) } else { (i0, a[1]) }
+            match path_arg(d, pa, &mut p) {
+                Some(n) => { let f = open(&p[0..n], 0); if f < 0 { f } else { close(f); 0 } }
+                None => -EFAULT
+            }
+        }
+        24 => 0
+        32 | 33 | 292 => {
+            // dup / dup2 / dup3
+            if !st.valid(i0) { -EBADF } else if nr == 32 { st.alloc_fd(*fd(a[0])) } else {
+                let nf = a[1] as i64
+                if nf < 0 || nf >= st.NFD as i64 { -EBADF } else {
+                    if nf != i0 { if st.valid(nf) { close(nf); }; *fd(a[1]) = *fd(a[0]) }
+                    nf
+                }
+            }
+        }
+        35 => {
+            let d = rel_deadline(a[0])
+            return Res.Defer(st.P_SLEEP, if d == 0 { sys.time_ns() + 1 } else { d }, a)
+        }
+        230 => {
+            // clock_nanosleep（TIMER_ABSTIME なら期限そのもの）
+            if a[1] & 1 != 0 && mem.ok(a[2], 16, false) {
+                return Res.Defer(st.P_SLEEP, mem.r64(a[2]) * 1_000_000_000 + mem.r64(a[2] + 8), a)
+            }
+            let d = rel_deadline(a[2])
+            return Res.Defer(st.P_SLEEP, if d == 0 { sys.time_ns() + 1 } else { d }, a)
+        }
+        39 => PID as i64
+        186 => st.thr(t).tid as i64
+        110 => 1
+        102 | 104 | 107 | 108 => 0
+        40 => {
+            // sendfile(out, in, offset*, count)
+            let o = i0
+            let inn = a[1] as i64
+            if !st.valid(o) || !st.valid(inn) || fd(a[1]).kind != F_FILE { -EBADF } else {
+                let mut pos = if a[2] != 0 && mem.ok(a[2], 8, true) { mem.r64(a[2]) } else { fd(a[1]).pos }
+                let mut left = a[3]
+                let mut total: i64 = 0
+                let mut tmp: [928]u8 = [0; 928]
+                while left > 0 {
+                    let want = if left > sys.BYTES_MAX { sys.BYTES_MAX } else { left }
+                    let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [fd(a[1]).id, pos, 0, want])
+                    let got = r.mr(1)
+                    if r.mr(0) != kura_abi.OK || got == 0 { break }
+                    let mut q: u64 = 0
+                    while q < got { tmp[q as usize] = sys.get_byte(q); q += 1 }
+                    sys.put_bytes(&tmp[0..got as usize])
+                    let s = sys.call(CAP_NET, kura_abi.NET_SEND, sys.words_for(got), [fd(a[0]).id, got, 0, 0])
+                    if s.mr(0) != kura_abi.OK { break }
+                    let sent = s.mr(1)
+                    total += sent as i64
+                    pos += sent
+                    left -= sent
+                    if sent < got { break }
+                }
+                if a[2] != 0 && mem.ok(a[2], 8, true) { mem.w64(a[2], pos) } else { fd(a[1]).pos = pos }
+                total
+            }
+        }
+        41 => {
+            // socket：IPv4・IPv6 の TCP（ストリーム）だけ
+            let ty = a[1] & 0xF
+            if a[0] != 2 && a[0] != 10 { -EAFNOSUPPORT } else if ty != 1 { -EPROTONOSUPPORT } else {
+                let mut f = st.none_fd()
+                f.kind = F_SOCK
+                f.nonblock = a[1] & 0x800 != 0
+                st.alloc_fd(f)
+            }
+        }
+        49 => {
+            if !st.valid(i0) { -EBADF } else {
+                match sockaddr_port(a[1], a[2]) {
+                    Some(p) => { fd(a[0]).port = p; 0 }
+                    None => -EINVAL
+                }
+            }
+        }
+        50 => {
+            if !st.valid(i0) || fd(a[0]).kind != F_SOCK { -EINVAL } else {
+                let r = net1(kura_abi.NET_LISTEN, fd(a[0]).port)
+                let e = r.mr(0)
+                if e == kura_abi.OK { fd(a[0]).kind = F_LISTEN; fd(a[0]).id = r.mr(1); 0 } else if e == kura_abi.E_PERMISSION_DENIED { -EACCES } else if e == kura_abi.E_DELETE_FIRST { -EADDRINUSE } else { -EINVAL }
+            }
+        }
+        42 => {
+            if !st.valid(i0) || fd(a[0]).kind != F_SOCK { -EINVAL } else {
+                match sockaddr_port(a[1], a[2]) {
+                    Some(p) => {
+                        let r = net1(kura_abi.NET_CONNECT, p)
+                        if r.mr(0) == kura_abi.OK { fd(a[0]).kind = F_STREAM; fd(a[0]).id = r.mr(1); fd(a[0]).port = p; 0 } else { -ECONNREFUSED }
+                    }
+                    None => -EINVAL
+                }
+            }
+        }
+        43 | 288 => {
+            let x = accept(i0, a[1], a[2], if nr == 288 { a[3] } else { 0 }, false)
+            if x == -1000 { return Res.Defer(st.P_ACCEPT, 0, a) }
+            x
+        }
+        44 => write(i0, a[1], a[2])
+        45 => {
+            let x = read(i0, a[1], a[2], a[3] & 0x40 != 0)
+            if x == -1000 { return Res.Defer(st.P_READ, 0, a) }
+            x
+        }
+        48 => {
+            // shutdown：書込み側を閉じる（ループバックでは接続ごと閉じ、相手は EOF を受け取る）
+            if !st.valid(i0) { -EBADF } else if fd(a[0]).kind != F_STREAM { -ENOTCONN } else {
+                if !fd(a[0]).closed_wr { net1(kura_abi.NET_CLOSE, fd(a[0]).id); fd(a[0]).closed_wr = true }
+                0
+            }
+        }
+        51 | 52 => if st.valid(i0) { write_sockaddr(a[1], a[2], fd(a[0]).port); 0 } else { -EBADF }
+        54 => 0
+        55 => {
+            if mem.ok(a[3], 4, true) && mem.ok(a[4], 4, true) { mem.w32(a[3], 0); mem.w32(a[4], 4); 0 } else { -EFAULT }
+        }
+        56 => clone(t, a[0], a[1], a[2], a[3], a[4])
+        60 => {
+            thread_exit(t)
+            let mut any = false
+            let mut i: u64 = 0
+            while i < st.NTHR as u64 { if st.thr(i).alive { any = true }; i += 1 }
+            if !any { exit_group(a[0] & 0xFF) }
+            return Res.Gone
+        }
+        231 => {
+            exit_group(a[0] & 0xFF)
+            return Res.Gone
+        }
+        61 => -ECHILD
+        63 => {
+            if !mem.ok(a[0], 390, true) { -EFAULT } else {
+                let fields: [6]&str = ["Linux", "kura", "6.1.0-kura", "#1 SMP Kura (Tsurugi)", "x86_64", "(none)"]
+                let mut f: u64 = 0
+                while f < 6 {
+                    let s = fields[f as usize].as_bytes()
+                    let mut c: u64 = 0
+                    while c < 65 { mem.w8(a[0] + f * 65 + c, if (c as usize) < s.len() { s[c as usize] } else { 0 }); c += 1 }
+                    f += 1
+                }
+                0
+            }
+        }
+        72 => {
+            // fcntl
+            if !st.valid(i0) { -EBADF } else {
+                match a[1] {
+                    0 | 1030 => st.alloc_fd(*fd(a[0]))
+                    1 | 2 => 0
+                    3 => if fd(a[0]).nonblock { 0x802 } else { 2 }
+                    4 => { fd(a[0]).nonblock = a[2] & 0x800 != 0; 0 }
+                    _ => -EINVAL
+                }
+            }
+        }
+        79 => if mem.ok(a[0], 2, true) && a[1] >= 2 { mem.w8(a[0], 47); mem.w8(a[0] + 1, 0); a[0] as i64 } else { -34 }
+        89 | 267 => -ENOENT
+        96 => {
+            if a[0] != 0 && mem.ok(a[0], 16, true) {
+                let ns = sys.time_ns()
+                mem.w64(a[0], EPOCH_BASE + ns / 1_000_000_000)
+                mem.w64(a[0] + 8, (ns % 1_000_000_000) / 1000)
+            }
+            0
+        }
+        97 | 302 => {
+            // getrlimit / prlimit64：スタック 8 MiB、記述子 64、その他は無制限
+            let out = if nr == 97 { a[1] } else { a[3] }
+            let res = if nr == 97 { a[0] } else { a[1] }
+            if out != 0 {
+                if !mem.ok(out, 16, true) { -EFAULT } else {
+                    let v: u64 = match res { 3 => 8 * 1048576, 7 => 64, _ => 0xFFFF_FFFF_FFFF_FFFF }
+                    mem.w64(out, v)
+                    mem.w64(out + 8, v)
+                    0
+                }
+            } else { 0 }
+        }
+        158 => {
+            // arch_prctl
+            match a[0] {
+                0x1002 => {
+                    let r = sys.call(st.thr(t).tcb, kura_abi.L_TCB_SET_TLS, 1, [a[1], 0, 0, 0])
+                    if r.err() == kura_abi.OK { st.thr(t).fs = a[1]; 0 } else { -EPERM }
+                }
+                0x1003 => if mem.ok(a[1], 8, true) { mem.w64(a[1], st.thr(t).fs); 0 } else { -EFAULT }
+                _ => -EINVAL
+            }
+        }
+        202 => {
+            // futex
+            let cmd = a[1] & 0x7F
+            match cmd {
+                0 | 9 => {
+                    if !mem.ok(a[0], 4, false) { -EFAULT } else if mem.r32(a[0]) as u64 != (a[2] & 0xFFFF_FFFF) { -EAGAIN } else {
+                        let d = if cmd == 0 { rel_deadline(a[3]) } else if a[3] != 0 && mem.ok(a[3], 16, false) { mem.r64(a[3]) * 1_000_000_000 + mem.r64(a[3] + 8) } else { 0 }
+                        return Res.Defer(st.P_FUTEX, d, a)
+                    }
+                }
+                1 | 10 => futex_wake(a[0], a[2])
+                _ => {
+                    audit_unsupported(202)
+                    -ENOSYS
+                }
+            }
+        }
+        218 => {
+            st.thr(t).clear_tid = a[0]
+            st.thr(t).tid as i64
+        }
+        228 => {
+            let ns = sys.time_ns()
+            write_ts(a[1], if a[0] == 0 { ns + EPOCH_BASE * 1_000_000_000 } else { ns })
+        }
+        229 => write_ts(a[1], 1)
+        217 => getdents(i0, a[1], a[2])
+        232 | 281 => {
+            let n = epoll_collect(i0, a[1], a[2])
+            let to = a[3] as i32 as i64
+            if n == 0 && to != 0 {
+                let d = if to > 0 { sys.time_ns() + (to as u64) * 1_000_000 } else { 0 }
+                return Res.Defer(st.P_EPOLL, d, a)
+            }
+            n
+        }
+        233 => {
+            // epoll_ctl
+            if !st.valid(i0) || fd(a[0]).kind != F_EPOLL { -EBADF } else {
+                let e = st.ep(fd(a[0]).id)
+                let target = a[2] as i64
+                let mut slot: usize = 99
+                let mut k: usize = 0
+                while k < st.NINT { if e.fds[k] == target { slot = k }; k += 1 }
+                match a[1] {
+                    1 | 3 => {
+                        if !mem.ok(a[3], 12, false) { -EFAULT } else {
+                            if slot == 99 {
+                                k = 0
+                                while k < st.NINT && e.fds[k] >= 0 { k += 1 }
+                                slot = k
+                            }
+                            if slot >= st.NINT { -ENOMEM } else {
+                                e.fds[slot] = target
+                                e.events[slot] = mem.r32(a[3])
+                                e.data[slot] = mem.r64(a[3] + 4)
+                                0
+                            }
+                        }
+                    }
+                    2 => { if slot != 99 { e.fds[slot] = -1 }; 0 }
+                    _ => -EINVAL
+                }
+            }
+        }
+        257 => {
+            let mut p: [256]u8 = [0; 256]
+            match path_arg(i0, a[1], &mut p) {
+                Some(n) => open(&p[0..n], a[2])
+                None => -EFAULT
+            }
+        }
+        2 => {
+            let mut p: [256]u8 = [0; 256]
+            match path_arg(-100, a[0], &mut p) {
+                Some(n) => open(&p[0..n], a[1])
+                None => -EFAULT
+            }
+        }
+        291 | 213 => {
+            let mut e: u64 = 0
+            while e < st.NEP as u64 && st.ep(e).used { e += 1 }
+            if e == st.NEP as u64 { -ENOMEM } else {
+                *st.ep(e) = st.Epoll { used: true, fds: [-1; 32], events: [0; 32], data: [0; 32] }
+                let mut f = st.none_fd()
+                f.kind = F_EPOLL
+                f.id = e
+                st.alloc_fd(f)
+            }
+        }
+        318 => {
+            // getrandom：鍵管理サーバ（ハードウェア乱数）から
+            if !mem.ok(a[0], a[1], true) { -EFAULT } else {
+                let mut done: u64 = 0
+                while done < a[1] {
+                    let want = if a[1] - done > 256 { 256 } else { a[1] - done }
+                    let r = sys.call(CAP_KEYS, kura_abi.KEYS_RANDOM, 1, [want, 0, 0, 0])
+                    if r.mr(0) != kura_abi.OK { break }
+                    let mut q: u64 = 0
+                    while q < r.mr(1) { mem.w8(a[0] + done + q, sys.get_byte(q)); q += 1 }
+                    done += r.mr(1)
+                }
+                done as i64
+            }
+        }
+        425 => uring_setup(a[0], a[1])
+        426 => uring_enter(i0, a[1])
+        427 => -EINVAL
+        _ => {
+            // 対象外（fork・vfork・execve・ptrace・clone3・rseq などを含む）
+            audit_unsupported(nr)
+            -ENOSYS
+        }
+    }
+    Res.Done(r)
+}
+
+/// 待ちの要求を進める。完了したら返信の値を返す
+pub fn retry(p: &st.Pend, now: u64) -> Option[i64] {
+    let timed_out = p.deadline != 0 && now >= p.deadline
+    match p.kind {
+        st.P_SLEEP => if timed_out { Some(0) } else { None }
+        st.P_FUTEX => if timed_out { Some(-110) } else { None }
+        st.P_EPOLL => {
+            let n = epoll_collect(p.a[0] as i64, p.a[1], p.a[2])
+            if n != 0 || timed_out { Some(n) } else { None }
+        }
+        st.P_ACCEPT => {
+            let x = accept(p.a[0] as i64, p.a[1], p.a[2], p.a[3], false)
+            if x == -1000 { None } else { Some(x) }
+        }
+        st.P_READ => {
+            let x = read(p.a[0] as i64, p.a[1], p.a[2], false)
+            if x == -1000 { None } else { Some(x) }
+        }
+        _ => Some(-EINVAL)
+    }
+}

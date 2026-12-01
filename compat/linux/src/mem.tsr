@@ -1,0 +1,235 @@
+//! アプリのメモリ（同じアドレス空間）：ページの表、ELF・brk・mmap・スタック、アプリのメモリの読み書き（範囲の検査付き）。
+//! 書込み可かつ実行可のページは作らない（W^X、SR-04）：PROT_WRITE と PROT_EXEC を同時に求められたら EACCES。
+
+use kura_linux.k
+use kura_libos.inv
+use kura_abi
+use std.intrinsics
+
+pub const PROT_READ: u64 = 1
+pub const PROT_WRITE: u64 = 2
+pub const PROT_EXEC: u64 = 4
+
+/// アプリのページ（仮想アドレス → Frame のスロットと権限）。開番地法のハッシュ表
+const NP: usize = 8192
+static mut PVA: [8192]u64 = [0; 8192]
+static mut PSLOT: [8192]u64 = [0; 8192]
+static mut PPROT: [8192]u8 = [0; 8192]
+
+pub static mut BRK_START: u64 = 0
+pub static mut BRK: u64 = 0
+pub static mut MMAP_NEXT: u64 = 0x0000_0010_0000_0000
+pub const STACK_TOP: u64 = 0x0000_7FF0_0000_0000
+
+fn h(va: u64) -> usize { ((va >> 12).wrapping_mul(0x9E37_79B9) % (NP as u64)) as usize }
+
+fn find(va: u64) -> Option[usize] {
+    let mut i = h(va)
+    let mut n = 0
+    while n < NP {
+        // SAFETY: 互換レイヤは単一スレッド
+        let v = unsafe { PVA[i] }
+        if v == va { return Some(i) }
+        if v == 0 { return None }
+        i = (i + 1) % NP
+        n += 1
+    }
+    None
+}
+
+fn insert(va: u64, slot: u64, prot: u64) -> bool {
+    let mut i = h(va)
+    let mut n = 0
+    while n < NP {
+        // SAFETY: 同上
+        unsafe {
+            if PVA[i] == 0 || PVA[i] == 1 {
+                PVA[i] = va
+                PSLOT[i] = slot
+                PPROT[i] = prot as u8
+                return true
+            }
+        }
+        i = (i + 1) % NP
+        n += 1
+    }
+    false
+}
+
+fn perm_of(prot: u64) -> u64 {
+    if prot & PROT_EXEC != 0 { kura_abi.MAP_RX } else if prot & PROT_WRITE != 0 { kura_abi.MAP_RW } else { kura_abi.MAP_R }
+}
+
+/// va（4 KiB 境界）に新しいゼロのページを作る
+pub fn new_page(va: u64, prot: u64) -> bool {
+    if find(va).is_some() { return true }
+    let f = k.make(kura_abi.OBJ_FRAME, 12)
+    if f == 0 { return false }
+    if k.map(f, va, perm_of(prot)) != kura_abi.OK {
+        k.free_slot(f)
+        return false
+    }
+    insert(va, f, prot)
+}
+
+/// 内容付きのページ：まず RW でマップして写し、最終の権限でマップし直す
+pub fn new_page_with(va: u64, prot: u64, data: &[]u8, off: u64) -> bool {
+    let f = k.make(kura_abi.OBJ_FRAME, 12)
+    if f == 0 { return false }
+    if k.map(f, va, kura_abi.MAP_RW) != kura_abi.OK { return false }
+    let mut i: u64 = 0
+    while i < data.len() as u64 && off + i < 4096 {
+        // SAFETY: va は直前に読み書き可でマップした 4 KiB
+        unsafe { *((va + off + i) as *mut u8) = data[i as usize] }
+        i += 1
+    }
+    if perm_of(prot) != kura_abi.MAP_RW {
+        inv.frame_unmap(f)
+        if k.map(f, va, perm_of(prot)) != kura_abi.OK { return false }
+    }
+    insert(va, f, prot)
+}
+
+pub fn free_page(va: u64) {
+    match find(va) {
+        Some(i) => {
+            // SAFETY: 互換レイヤは単一スレッド
+            let s = unsafe { PSLOT[i] }
+            inv.frame_unmap(s)
+            k.free_slot(s)
+            // SAFETY: 同上（削除の印 1）
+            unsafe { PVA[i] = 1 }
+        }
+        None => {}
+    }
+}
+
+/// [addr, addr+len) のページの権限を変える。W と X の同時指定は EACCES
+pub fn protect(addr: u64, len: u64, prot: u64) -> i64 {
+    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 { return -13 }
+    let mut va = addr & !0xFFF
+    while va < addr + len {
+        match find(va) {
+            Some(i) => {
+                // SAFETY: 同上
+                let s = unsafe { PSLOT[i] }
+                inv.frame_unmap(s)
+                if k.map(s, va, perm_of(prot)) != kura_abi.OK { return -12 }
+                // SAFETY: 同上
+                unsafe { PPROT[i] = prot as u8 }
+            }
+            None => return -12
+        }
+        va += 4096
+    }
+    0
+}
+
+/// [addr, addr+len) がアプリのメモリとして読める（write なら書ける）か
+pub fn ok(addr: u64, len: u64, write: bool) -> bool {
+    if len == 0 { return true }
+    if addr == 0 || addr > kura_abi.USER_MAX - len { return false }
+    let mut va = addr & !0xFFF
+    while va < addr + len {
+        match find(va) {
+            // SAFETY: 読むだけ
+            Some(i) => {
+                let p = unsafe { PPROT[i] } as u64
+                if p & PROT_READ == 0 { return false }
+                if write && p & PROT_WRITE == 0 { return false }
+            }
+            None => return false
+        }
+        va += 4096
+    }
+    true
+}
+
+pub fn bytes(addr: u64, len: u64) -> &'static []u8 {
+    // SAFETY: 呼出し元が ok() で検査した範囲
+    unsafe { intrinsics.slice_from_raw_parts(addr as *const u8, len as usize) }
+}
+pub fn bytes_mut(addr: u64, len: u64) -> &'static mut []u8 {
+    // SAFETY: 同上（書込み可を検査済み）
+    unsafe { intrinsics.slice_from_raw_parts_mut(addr as *mut u8, len as usize) }
+}
+pub fn r64(addr: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe { intrinsics.volatile_load(addr as *const u64) }
+}
+pub fn r32(addr: u64) -> u32 {
+    // SAFETY: 同上
+    unsafe { intrinsics.volatile_load(addr as *const u32) }
+}
+pub fn w64(addr: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { intrinsics.volatile_store(addr as *mut u64, v) }
+}
+pub fn w32(addr: u64, v: u32) {
+    // SAFETY: 同上
+    unsafe { intrinsics.volatile_store(addr as *mut u32, v) }
+}
+pub fn w16(addr: u64, v: u16) {
+    // SAFETY: 同上
+    unsafe { intrinsics.volatile_store(addr as *mut u16, v) }
+}
+pub fn w8(addr: u64, v: u8) {
+    // SAFETY: 同上
+    unsafe { intrinsics.volatile_store(addr as *mut u8, v) }
+}
+
+/// NUL 終端の文字列を読む（最大 255 バイト）。読めなければ None
+pub fn cstr(addr: u64, out: &mut [256]u8) -> Option[usize] {
+    let mut n: usize = 0
+    while n < 255 {
+        if !ok(addr + n as u64, 1, false) { return None }
+        let c = bytes(addr + n as u64, 1)[0]
+        if c == 0 { return Some(n) }
+        out[n] = c
+        n += 1
+    }
+    None
+}
+
+/// brk（増やすとゼロのページを足す）
+pub fn brk(want: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe {
+        if want == 0 || want < BRK_START || want > BRK_START + 0x400_0000 { return BRK }
+        let mut va = (BRK + 0xFFF) & !0xFFF
+        let end = (want + 0xFFF) & !0xFFF
+        while va < end {
+            if !new_page(va, PROT_READ | PROT_WRITE) { return BRK }
+            va += 4096
+        }
+        BRK = want
+        BRK
+    }
+}
+
+/// 匿名の mmap：新しい範囲に prot のゼロのページを作る
+pub fn mmap_anon(len: u64, prot: u64) -> i64 {
+    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 { return -13 }
+    let n = (len + 0xFFF) & !0xFFF
+    if n == 0 { return -22 }
+    // SAFETY: 同上
+    let base = unsafe { MMAP_NEXT }
+    let mut va = base
+    while va < base + n {
+        if !new_page(va, if prot == 0 { PROT_READ } else { prot }) { return -12 }
+        va += 4096
+    }
+    // SAFETY: 同上（範囲の間に未マップのページを 1 つ置く）
+    unsafe { MMAP_NEXT = base + n + 4096 }
+    base as i64
+}
+
+pub fn munmap(addr: u64, len: u64) -> i64 {
+    if addr & 0xFFF != 0 { return -22 }
+    let mut va = addr
+    while va < addr + len {
+        free_page(va)
+        va += 4096
+    }
+    0
+}

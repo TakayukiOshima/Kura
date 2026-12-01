@@ -1,0 +1,66 @@
+//! カーネルの資源の扱い：スロットの割当て、Untyped からのオブジェクトの作成、ページのマップ
+
+use kura_libos.{io, sys, inv, server}
+use kura_abi
+
+pub const CN: u64 = server.S_CNODE
+pub const VS: u64 = server.S_VSPACE
+pub const UT: u64 = server.S_UNTYPED
+pub const NSLOTS: u64 = 4096
+
+static mut USED: [64]u64 = [0; 64]
+
+/// 空きスロットを1つ取る
+pub fn slot() -> u64 {
+    let mut i: u64 = server.S_FREE
+    while i < NSLOTS {
+        // SAFETY: 互換レイヤは単一スレッド
+        unsafe {
+            let w = (i / 64) as usize
+            let b = 1u64 << (i % 64)
+            if USED[w] & b == 0 {
+                USED[w] |= b
+                return i
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn free_slot(s: u64) {
+    inv.delete(CN, s)
+    // SAFETY: 同上
+    unsafe { USED[(s / 64) as usize] &= !(1u64 << (s % 64)) }
+}
+
+/// 型 t のオブジェクトを作る（失敗なら 0）
+pub fn make(t: u64, bits: u64) -> u64 {
+    let s = slot()
+    if s == 0 { return 0 }
+    if inv.retype(UT, t, bits, CN, s, 1) != kura_abi.OK {
+        // SAFETY: 同上
+        unsafe { USED[(s / 64) as usize] &= !(1u64 << (s % 64)) }
+        return 0
+    }
+    s
+}
+
+/// Frame を自分（とアプリ）の空間にマップする。途中の表がなければ作る
+pub fn map(frame: u64, va: u64, perm: u64) -> u64 {
+    let mut k = 0
+    loop {
+        let e = inv.frame_map(frame, VS, va, perm)
+        if e != kura_abi.E_FAILED_LOOKUP || k > 3 { return e }
+        let pt = make(kura_abi.OBJ_PAGE_TABLE, 0)
+        if pt == 0 { return kura_abi.E_NOT_ENOUGH_MEMORY }
+        inv.pt_map(pt, VS, va)
+        k += 1
+    }
+}
+
+pub fn log(s: &str) {
+    io.puts("linux: ")
+    io.puts(s)
+    io.puts("\n")
+}

@@ -221,10 +221,12 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     let el = match elf.parse(elfimg) { Some(x) => x, None => panic("server image is not an ELF") }
     let mut b = Builder { id: i, ut: slot_untyped(i), next: slot_base(i), vs: 0 }
     // ---- オブジェクト ----
-    let cn = b.make(kura_abi.OBJ_CNODE, server.SERVER_CNODE_BITS)
+    let linux = p.linux_app.len() > 0
+    let cbits = if linux { server.LINUX_CNODE_BITS } else { server.SERVER_CNODE_BITS }
+    let cn = b.make(kura_abi.OBJ_CNODE, cbits)
     let cn_g = b.take()
-    // ガード（64 - 8 ビット）付きの CNode ケイパビリティ（CPtr = スロット番号）
-    check(inv.mint(ROOT_CN, cn_g, ROOT_CN, cn, kura_abi.R_ALL, (56u64 << 58)), "mint cnode guard")
+    // ガード（64 - スロット番号のビット数）付きの CNode ケイパビリティ（CPtr = スロット番号）
+    check(inv.mint(ROOT_CN, cn_g, ROOT_CN, cn, kura_abi.R_ALL, ((64 - cbits) << 58)), "mint cnode guard")
     b.vs = b.make(kura_abi.OBJ_VSPACE, 0)
     let tcb = b.make(kura_abi.OBJ_TCB, 0)
     let ipcbuf = b.make(kura_abi.OBJ_FRAME, 12)
@@ -280,6 +282,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.node = bi().core_node[core_of(&p) as usize] as u64
     // SAFETY: root task は単一スレッド
     info.mem_node = unsafe { MEM_NODE[i as usize] }
+    let mut la = 0
+    while la < 48 { info.linux_app[la] = if la < p.linux_app.len() && la < 47 { p.linux_app[la] } else { 0 }; la += 1 }
     // SAFETY: 同上
     b.fill(infof, unsafe { &INFO_PAGE }, 0)
     b.map(infof, server.INFO_VA, kura_abi.MAP_R)
@@ -308,12 +312,13 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         Some(a) => if a != i { check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, i + 1), "mint audit cap") }
         None => {}
     }
-    if p.test_privileges {
+    if p.test_privileges || linux {
         // 結合テスト用のプログラムには、自分の TCB・VSpace・Untyped・SchedControl を渡す
         check(inv.copy(cn, server.S_TCB, ROOT_CN, tcb, kura_abi.R_ALL), "copy tcb")
         check(inv.copy(cn, server.S_VSPACE, ROOT_CN, b.vs, kura_abi.R_ALL), "copy vspace")
         let u = b.take()
-        check(inv.retype(b.ut, kura_abi.OBJ_UNTYPED, 22, ROOT_CN, u, 1), "test untyped")
+        // Linux 互換レイヤはアプリのメモリもここから作る（16 MiB）
+        check(inv.retype(b.ut, kura_abi.OBJ_UNTYPED, if linux { 24 } else { 22 }, ROOT_CN, u, 1), "test untyped")
         check(inv.move_cap(cn, server.S_UNTYPED, ROOT_CN, u), "move test untyped")
         check(inv.copy(cn, server.S_SCHED_CONTROL, ROOT_CN, bi().sched_control_start, kura_abi.R_ALL), "sched control")
         let mut k: u64 = 0

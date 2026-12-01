@@ -27,6 +27,7 @@ const CAP_KEYS: u64 = server.S_POLICY_CAPS + 2
 const CAP_DRV: u64 = server.S_POLICY_CAPS + 3
 const CAP_ROOT: u64 = server.S_POLICY_CAPS + 4
 const CAP_AUDIT_Q: u64 = server.S_POLICY_CAPS + 5
+const CAP_LINUX: u64 = server.S_POLICY_CAPS + 6
 
 static mut NEXT: u64 = server.S_FREE
 static mut FAILS: u64 = 0
@@ -388,6 +389,20 @@ extern "C" fn _start(info: u64) -> ! {
     result("T-10", good, "20000 Call/ReplyRecv round trips correct")
 
     smp_tests()
+
+    // T-12：Linux の実行ファイル（静的、libc なし）が互換レイヤの上で試験に合格して終了する（最大 120 秒待つ）
+    let tl = sys.time_ns()
+    let mut st: [4]u64 = [0; 4]
+    while sys.time_ns() - tl < 120_000_000_000 {
+        let q = sys.call_timeout(CAP_LINUX, kura_abi.LINUX_STATUS, 1, [0; 4], 1_000_000_000)
+        st = [q.err(), q.mr(0), q.mr(1), q.mr(2)]
+        if st[0] == kura_abi.OK && st[2] == 1 { break }
+        busy_ns(100_000_000)
+    }
+    io.puts("KTEST: T-12 Linux application exit status ")
+    io.dec(st[3])
+    io.puts("\n")
+    result("T-12", st[0] == kura_abi.OK && st[2] == 1 && st[3] == 0, "static Linux binary (files, sockets, epoll, sendfile, io_uring, clone/futex) runs on the compat layer")
 
     // T-13（NUMA）：2 ノード以上のとき、自分のメモリ（root task が配った Untyped）が自分のコアのノードにある
     let inf = server.info()

@@ -1,0 +1,238 @@
+//! Linux 互換レイヤ（基本設計書 7.4、詳細設計書 9.3、FR-25）。
+//! アプリ（Linux の静的な x86-64 実行ファイル）と同じアドレス空間で動き、アプリのスレッドを「外部 ABI」にして、
+//! その syscall をカーネルからフォールトとして受け取り、各サーバへの IPC に変換して返す。カーネルには Linux 互換のコードを置かない。
+//! 互換レイヤのコードは 1 GiB に置き、アプリの領域（ELF・brk・mmap・スタック）と重ならない。
+
+use kura_linux.k
+use kura_linux.mem
+use kura_linux.st
+use kura_linux.calls
+use kura_linux.calls.Res
+use kura_libos.{io, sys, inv, server, rt}
+use kura_abi
+use kura_abi.boot
+use kura_abi.elf
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+fn initrd() -> &'static []u8 {
+    let n = server.info().initrd_len
+    // SAFETY: root task が initrd を読取専用でマップしている
+    unsafe { std.intrinsics.slice_from_raw_parts(server.INITRD_VA as *const u8, n as usize) }
+}
+
+fn find_app(name: &[]u8) -> Option[(usize, usize)] {
+    let img = initrd()
+    let cnt = boot.initrd_count(img)
+    let mut i: usize = 0
+    while i < cnt {
+        match boot.initrd_entry(img, i) {
+            Some((nl, off, len)) => {
+                let e = 16 + i * 64
+                if nl == name.len() {
+                    let mut same = true
+                    let mut j = 0
+                    while j < nl { if img[e + j] != name[j] { same = false }; j += 1 }
+                    if same { return Some((off, len)) }
+                }
+            }
+            None => return None
+        }
+        i += 1
+    }
+    None
+}
+
+/// ELF を読み込む：(入口, プログラムヘッダの位置, 個数)
+fn load(img: &[]u8) -> Option[(u64, u64, u64)] {
+    let e = elf.parse(img)?
+    let mut end: u64 = 0
+    let mut phdr_va: u64 = 0
+    let mut i: u64 = 0
+    while i < e.phnum {
+        let ph = elf.phdr(img, &e, i)?
+        if ph.kind == elf.PT_LOAD {
+            let w = ph.flags & elf.PF_W != 0
+            let x = ph.flags & elf.PF_X != 0
+            // 書込み可かつ実行可のセグメントは読み込まない（W^X）
+            if w && x { return None }
+            let mut prot = mem.PROT_READ
+            if w { prot |= mem.PROT_WRITE }
+            if x { prot |= mem.PROT_EXEC }
+            if ph.offset <= e.phoff && e.phoff < ph.offset + ph.filesz { phdr_va = ph.vaddr + e.phoff - ph.offset }
+            let mut va = ph.vaddr & !0xFFF
+            while va < ph.vaddr + ph.memsz {
+                let lo = if va > ph.vaddr { va } else { ph.vaddr }
+                let hi = if ph.vaddr + ph.filesz < va + 4096 { ph.vaddr + ph.filesz } else { va + 4096 }
+                let ok = if lo < hi {
+                    let s = (ph.offset + lo - ph.vaddr) as usize
+                    mem.new_page_with(va, prot, &img[s..s + (hi - lo) as usize], lo - va)
+                } else {
+                    mem.new_page_with(va, prot, "".as_bytes(), 0)
+                }
+                if !ok { return None }
+                va += 4096
+            }
+            if ph.vaddr + ph.memsz > end { end = ph.vaddr + ph.memsz }
+        }
+        i += 1
+    }
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe {
+        mem.BRK_START = (end + 0xFFF) & !0xFFF
+        mem.BRK = mem.BRK_START
+    }
+    Some((e.entry, phdr_va, e.phnum))
+}
+
+/// 最初のスタック：argc、argv、envp、補助ベクタ（AT_PHDR・AT_PHENT・AT_PHNUM・AT_PAGESZ・AT_ENTRY・AT_RANDOM）
+fn stack(entry: u64, phdr: u64, phnum: u64) -> u64 {
+    let top = mem.STACK_TOP
+    let mut va = top - 0x10_0000
+    while va < top {
+        mem.new_page(va, mem.PROT_READ | mem.PROT_WRITE)
+        va += 4096
+    }
+    // 文字列と乱数を上端に置く
+    let name = calls.app_name()
+    let mut p = top - 64
+    let argv0 = p
+    let mut i: u64 = 0
+    while i < name.len() as u64 && i < 47 { mem.w8(p + i, name[i as usize]); i += 1 }
+    mem.w8(p + i, 0)
+    p -= 16
+    let rnd = p
+    let r = sys.call(calls.CAP_KEYS, kura_abi.KEYS_RANDOM, 1, [16, 0, 0, 0])
+    i = 0
+    while i < 16 { mem.w8(rnd + i, sys.get_byte(i)); i += 1 }
+    let _ = r
+    let aux: [14]u64 = [3, phdr, 4, 56, 5, phnum, 6, 4096, 9, entry, 25, rnd, 0, 0]
+    // argc + argv[0] + NULL + envp の NULL + 補助ベクタ（14 ワード）＝ 18 ワード。16 バイト境界にそろえる
+    let sp = (p - 18 * 8) & !0xF
+    mem.w64(sp, 1)
+    mem.w64(sp + 8, argv0)
+    mem.w64(sp + 16, 0)
+    mem.w64(sp + 24, 0)
+    i = 0
+    while i < 14 { mem.w64(sp + 32 + 8 * i, aux[i as usize]); i += 1 }
+    sp
+}
+
+fn service_queries() {
+    // ktest などからのアプリの状態の問い合わせ（待たずに確かめる）
+    let q = sys.nbrecv(server.S_SERVICE, server.S_REPLY)
+    if q.err() == kura_abi.OK {
+        // SAFETY: 互換レイヤは単一スレッド
+        let (x, c) = unsafe { (st.EXITED, st.EXIT_CODE) }
+        sys.reply(server.S_REPLY, 0, 3, [kura_abi.OK, if x { 1 } else { 0 }, c, 0])
+    }
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let name = calls.app_name()
+    io.puts("linux: compat layer started for ")
+    io.put_bytes(name)
+    io.puts("\n")
+    // 標準入出力（コンソール）
+    let mut con = st.none_fd()
+    con.kind = st.F_CONSOLE
+    st.alloc_fd(con)
+    st.alloc_fd(con)
+    st.alloc_fd(con)
+    // 自分の Endpoint（アプリのスレッドの syscall を受ける）と Reply の置き場
+    let ep = k.make(kura_abi.OBJ_ENDPOINT, 0)
+    // SAFETY: 起動時に一度だけ書く
+    unsafe { calls.EP_SLOT = ep }
+    let mut i = 0
+    while i < 16 {
+        let r = k.make(kura_abi.OBJ_REPLY, 0)
+        calls.free_reply(r)
+        i += 1
+    }
+    let (off, len) = match find_app(name) {
+        Some(x) => x
+        None => {
+            k.log("application not found in initrd")
+            loop { service_queries(); sys.recv_timeout(ep, 0, 50_000_000) }
+        }
+    }
+    let img = &initrd()[off..off + len]
+    let (entry, phdr, phnum) = match load(img) {
+        Some(x) => x
+        None => {
+            k.log("cannot load the application (not a static x86-64 ELF, W+X segment, or out of memory)")
+            loop { service_queries(); sys.recv_timeout(ep, 0, 50_000_000) }
+        }
+    }
+    let sp = stack(entry, phdr, phnum)
+    let mut regs: [18]u64 = [0; 18]
+    regs[0] = entry
+    regs[1] = sp
+    if !calls.spawn_thread(0, &regs) {
+        k.log("cannot create the application thread")
+        loop { service_queries(); sys.recv_timeout(ep, 0, 50_000_000) }
+    }
+    loop {
+        service_queries()
+        let reply = calls.take_reply()
+        if reply == 0 { k.log("out of reply objects") }
+        let r = sys.recv_timeout(ep, reply, 2_000_000)
+        let now = sys.time_ns()
+        if r.err() == kura_abi.OK && r.label() == kura_abi.L_FAULT_SYSCALL {
+            let t = r.badge() - 1
+            // MR4 以降は IPC バッファにあるため、他の要求を出す前に読む
+            let nr = r.mr(0)
+            let a: [6]u64 = [r.mr(1), r.mr(2), r.mr(3), r.mr(4), r.mr(5), r.mr(6)]
+            match calls.handle(t, nr, a) {
+                Res.Done(v) => {
+                    sys.reply(reply, 0, 1, [v as u64, 0, 0, 0])
+                    calls.free_reply(reply)
+                }
+                Res.Defer(kind, deadline, args) => {
+                    let mut j: usize = 0
+                    while j < st.NPEND && st.pend(j).kind != st.P_NONE { j += 1 }
+                    if j == st.NPEND {
+                        sys.reply(reply, 0, 1, [(-11i64) as u64, 0, 0, 0])
+                        calls.free_reply(reply)
+                    } else {
+                        *st.pend(j) = st.Pend { kind: kind, thread: t, reply: reply, deadline: deadline, a: args }
+                    }
+                }
+                Res.Gone => calls.free_reply(reply)
+            }
+        } else if r.err() == kura_abi.OK && r.label() >= 0xF00 && r.label() < 0xF10 {
+            // アプリの例外（ページフォールトなど）：Linux ならシグナルで終わる。ここではプロセスを終了する（SIGSEGV = 139）
+            io.puts("linux: ")
+            io.put_bytes(name)
+            io.puts(" fault (label ")
+            io.hex(r.label())
+            io.puts(", address ")
+            io.hex(r.mr(0))
+            io.puts(", rip ")
+            io.hex(r.mr(2))
+            io.puts(")\n")
+            calls.exit_group(139)
+            calls.free_reply(reply)
+        } else {
+            calls.free_reply(reply)
+        }
+        // 待ちの要求を進める（期限・ソケットの状態・futex）
+        let mut j: usize = 0
+        while j < st.NPEND {
+            let p = *st.pend(j)
+            if p.kind != st.P_NONE {
+                match calls.retry(&p, now) {
+                    Some(v) => {
+                        sys.reply(p.reply, 0, 1, [v as u64, 0, 0, 0])
+                        calls.free_reply(p.reply)
+                        st.pend(j).kind = st.P_NONE
+                    }
+                    None => {}
+                }
+            }
+            j += 1
+        }
+    }
+}

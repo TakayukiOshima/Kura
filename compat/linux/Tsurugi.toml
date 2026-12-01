@@ -1,0 +1,15 @@
+[package]
+name = "kura_linux"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+std = "core"
+
+[target]
+kind = "freestanding"
+linker-script = "compat.ld"
+entry = "_start"
+
+[dependencies]
+kura_abi = { path = "../../abi" }
+kura_libos = { path = "../../libos" }

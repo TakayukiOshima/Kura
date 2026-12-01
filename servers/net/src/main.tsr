@@ -1,6 +1,7 @@
-//! ネットワークサーバ（基本設計書 7.3）。ソケットはケイパビリティとして発行し、ポートの待受はポリシーで許可された番号
-//! （Endpoint の badge の下位16ビット、9.1）だけ可能。この試作版は NIC ドライバを持たず、待受の権限管理と
-//! ループバックのソケット表だけを実装する（TCP/IP スタックは今後の版）。
+//! ネットワークサーバ（基本設計書 7.3）。ソケットはケイパビリティ（badge）に結び付けて発行し、ポートの待受は
+//! ポリシーで許可された番号（Endpoint の badge の下位16ビット、9.1）だけ可能。
+//! この試作版は NIC ドライバを持たず、ループバックのストリーム（同じ計算機の中の接続）だけを扱う。
+//! データは IPC バッファで運ぶ（1 回に最大 928 バイト）。TCP/IP スタックと virtio-net は今後の版。
 
 use kura_libos.{io, sys, server, rt}
 use kura_abi
@@ -8,54 +9,215 @@ use kura_abi
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
 
+const NSOCK: usize = 32
+const BUF: u64 = 4096
+const BACKLOG: usize = 8
+
+const FREE: u8 = 0
+const LISTEN: u8 = 1
+const STREAM: u8 = 2
+
 @derive(Clone, Copy)
 struct Sock {
+    kind: u8
+    /// 相手が閉じた（受信は残りを読み終えたら EOF）
+    peer_closed: bool
     port: u64
     owner: u64
-    used: bool
+    peer: u64
+    head: u64
+    len: u64
+    backlog: [8]u64
+    nback: u64
+}
+
+/// 各ソケットの受信バッファ（環状）
+static mut RX: [131072]u8 = [0; 131072]
+
+fn empty() -> Sock { Sock { kind: FREE, peer_closed: false, port: 0, owner: 0, peer: 0, head: 0, len: 0, backlog: [0; 8], nback: 0 } }
+
+fn rx_put(i: u64, b: u8, at: u64) {
+    // SAFETY: i < 32、at < 4096（RX はこのスレッドだけが使う）
+    unsafe { RX[(i * BUF + at) as usize] = b }
+}
+fn rx_get(i: u64, at: u64) -> u8 {
+    // SAFETY: 同上
+    unsafe { RX[(i * BUF + at) as usize] }
+}
+
+fn alloc(socks: &mut [32]Sock) -> Option[u64] {
+    let mut i: usize = 0
+    while i < NSOCK {
+        if socks[i].kind == FREE { return Some(i as u64) }
+        i += 1
+    }
+    None
+}
+
+fn owned(socks: &[32]Sock, s: u64, badge: u64) -> bool {
+    s < NSOCK as u64 && socks[s as usize].kind != FREE && socks[s as usize].owner == badge
+}
+
+fn audit_denied(what: u64, v: u64) {
+    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, what, v, 0])
+}
+
+fn close(socks: &mut [32]Sock, s: u64) {
+    let k = socks[s as usize].kind
+    if k == STREAM {
+        let p = socks[s as usize].peer
+        if p < NSOCK as u64 && socks[p as usize].kind == STREAM && socks[p as usize].peer == s { socks[p as usize].peer_closed = true; socks[p as usize].peer = 0xFFFF }
+    }
+    if k == LISTEN {
+        // まだ受け付けていない接続も閉じる
+        let mut b: u64 = 0
+        while b < socks[s as usize].nback {
+            let c = socks[s as usize].backlog[b as usize]
+            close(socks, c)
+            b += 1
+        }
+    }
+    socks[s as usize] = empty()
 }
 
 @export
 extern "C" fn _start(info: u64) -> ! {
-    io.puts("net: started (policy-checked sockets; no NIC driver in this prototype)\n")
-    let mut socks: [64]Sock = [Sock { port: 0, owner: 0, used: false }; 64]
+    io.puts("net: started (policy-checked sockets, loopback streams; no NIC driver in this prototype)\n")
+    let mut socks: [32]Sock = [empty(); 32]
     let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
     loop {
         let badge = r.badge()
+        let mut len: u64 = 2
         let out: [4]u64 = match r.label() {
             kura_abi.NET_LISTEN => {
                 let port = r.mr(0)
                 // 許可されたポート（badge の下位 16 ビット）以外は拒否し、監査に記録する（T-06）
                 if port == 0 || port > 65535 || (badge & 0xFFFF) != port {
-                    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, kura_abi.NET_LISTEN, port, 0])
+                    audit_denied(kura_abi.NET_LISTEN, port)
                     [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
                 } else {
-                    let mut s = 0
-                    let mut res: [4]u64 = [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
-                    while s < 64 {
-                        if socks[s].used && socks[s].port == port { res = [kura_abi.E_DELETE_FIRST, 0, 0, 0]; break }
-                        s += 1
-                    }
-                    if res[0] != kura_abi.E_DELETE_FIRST {
-                        s = 0
-                        while s < 64 {
-                            if !socks[s].used {
-                                socks[s] = Sock { port: port, owner: badge, used: true }
-                                res = [kura_abi.OK, s as u64, 0, 0]
-                                break
+                    let mut dup = false
+                    let mut i: usize = 0
+                    while i < NSOCK { if socks[i].kind == LISTEN && socks[i].port == port { dup = true }; i += 1 }
+                    if dup { [kura_abi.E_DELETE_FIRST, 0, 0, 0] } else {
+                        match alloc(&mut socks) {
+                            Some(s) => {
+                                socks[s as usize] = empty()
+                                socks[s as usize].kind = LISTEN
+                                socks[s as usize].port = port
+                                socks[s as usize].owner = badge
+                                [kura_abi.OK, s, 0, 0]
                             }
-                            s += 1
+                            None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
                         }
                     }
-                    res
+                }
+            }
+            kura_abi.NET_CONNECT => {
+                let port = r.mr(0)
+                let mut l: u64 = 0xFFFF
+                let mut i: usize = 0
+                while i < NSOCK { if socks[i].kind == LISTEN && socks[i].port == port { l = i as u64 }; i += 1 }
+                if l == 0xFFFF { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else if socks[l as usize].nback as usize >= BACKLOG { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
+                    match alloc(&mut socks) {
+                        Some(c) => {
+                            socks[c as usize] = empty()
+                            socks[c as usize].kind = STREAM
+                            socks[c as usize].owner = badge
+                            match alloc(&mut socks) {
+                                Some(sv) => {
+                                    socks[sv as usize] = empty()
+                                    socks[sv as usize].kind = STREAM
+                                    socks[sv as usize].owner = socks[l as usize].owner
+                                    socks[sv as usize].port = port
+                                    socks[sv as usize].peer = c
+                                    socks[c as usize].peer = sv
+                                    let nb = socks[l as usize].nback
+                                    socks[l as usize].backlog[nb as usize] = sv
+                                    socks[l as usize].nback = nb + 1
+                                    [kura_abi.OK, c, 0, 0]
+                                }
+                                None => {
+                                    socks[c as usize] = empty()
+                                    [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
+                                }
+                            }
+                        }
+                        None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
+                    }
+                }
+            }
+            kura_abi.NET_ACCEPT => {
+                let l = r.mr(0)
+                if !owned(&socks, l, badge) || socks[l as usize].kind != LISTEN { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if socks[l as usize].nback == 0 { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
+                    let s = socks[l as usize].backlog[0]
+                    let mut b: u64 = 1
+                    while b < socks[l as usize].nback { socks[l as usize].backlog[(b - 1) as usize] = socks[l as usize].backlog[b as usize]; b += 1 }
+                    socks[l as usize].nback -= 1
+                    [kura_abi.OK, s, 0, 0]
+                }
+            }
+            kura_abi.NET_SEND => {
+                let s = r.mr(0)
+                let want = r.mr(1)
+                if !owned(&socks, s, badge) || socks[s as usize].kind != STREAM { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if socks[s as usize].peer_closed { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] } else {
+                    let p = socks[s as usize].peer
+                    let space = BUF - socks[p as usize].len
+                    let mut n = if want < space { want } else { space }
+                    if n > sys.BYTES_MAX { n = sys.BYTES_MAX }
+                    if n == 0 && want > 0 { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
+                        let mut k: u64 = 0
+                        while k < n {
+                            let at = (socks[p as usize].head + socks[p as usize].len + k) % BUF
+                            rx_put(p, sys.get_byte(k), at)
+                            k += 1
+                        }
+                        socks[p as usize].len += n
+                        [kura_abi.OK, n, 0, 0]
+                    }
+                }
+            }
+            kura_abi.NET_RECV => {
+                let s = r.mr(0)
+                let max = r.mr(1)
+                if !owned(&socks, s, badge) || socks[s as usize].kind != STREAM { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if socks[s as usize].len == 0 {
+                    if socks[s as usize].peer_closed { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_TIMEOUT, 0, 0, 0] }
+                } else {
+                    let mut n = socks[s as usize].len
+                    if n > max { n = max }
+                    if n > sys.BYTES_MAX { n = sys.BYTES_MAX }
+                    let mut buf: [928]u8 = [0; 928]
+                    let mut k: u64 = 0
+                    while k < n {
+                        buf[k as usize] = rx_get(s, (socks[s as usize].head + k) % BUF)
+                        k += 1
+                    }
+                    socks[s as usize].head = (socks[s as usize].head + n) % BUF
+                    socks[s as usize].len -= n
+                    sys.put_bytes(&buf[0..n as usize])
+                    len = sys.words_for(n)
+                    [kura_abi.OK, n, 0, 0]
+                }
+            }
+            kura_abi.NET_POLL => {
+                let s = r.mr(0)
+                if !owned(&socks, s, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    let k = socks[s as usize]
+                    let mut bits: u64 = 0
+                    if k.kind == LISTEN && k.nback > 0 { bits |= kura_abi.NET_POLL_IN }
+                    if k.kind == STREAM {
+                        if k.len > 0 || k.peer_closed { bits |= kura_abi.NET_POLL_IN }
+                        if k.peer_closed { bits |= kura_abi.NET_POLL_HUP } else if socks[k.peer as usize].len < BUF { bits |= kura_abi.NET_POLL_OUT }
+                    }
+                    [kura_abi.OK, bits, 0, 0]
                 }
             }
             kura_abi.NET_CLOSE => {
-                let s = r.mr(0) as usize
-                if s < 64 && socks[s].used && socks[s].owner == badge { socks[s].used = false; [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+                let s = r.mr(0)
+                if owned(&socks, s, badge) { close(&mut socks, s); [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
             }
             _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
         }
-        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 2, out)
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)
     }
 }

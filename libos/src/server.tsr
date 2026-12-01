@@ -20,6 +20,8 @@ pub const S_POLICY_CAPS: u64 = 16
 /// 空きスロットの先頭（サーバが自由に使う）
 pub const S_FREE: u64 = 64
 pub const SERVER_CNODE_BITS: u64 = 8
+/// Linux 互換レイヤの CNode（アプリのページごとに Frame のスロットを使うため大きくする）
+pub const LINUX_CNODE_BITS: u64 = 12
 
 /// 起動情報のページ（BOOTINFO_VA に読取専用でマップ）
 pub const INFO_VA: u64 = 0x0000_7FFF_1000_1000
@@ -47,6 +49,8 @@ pub struct ServerInfo {
     pub numa_nodes: u64
     pub node: u64
     pub mem_node: u64
+    /// Linux 互換レイヤ：動かす Linux の実行ファイル（initrd 内の名前、NUL 終端）
+    pub linux_app: [48]u8
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 
