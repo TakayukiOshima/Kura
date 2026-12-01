@@ -273,6 +273,8 @@ pub fn release_insert(ci: u64, scp: u64) {
     s.release_next = cur
     if prev == 0 { c.release_head = scp } else { sched_context(prev).release_next = scp }
     s.in_release = 1
+    // 他のコアの補充待ちに入れたら、そのコアにタイマを設定し直してもらう（アイドルのままだと補充時刻に起きない）
+    smp.kick(ci)
 }
 
 pub fn release_remove(ci: u64, scp: u64) {
@@ -344,6 +346,8 @@ pub fn timeout_insert(tp: u64) {
     if cur != 0 { tcb(cur).timeout_prev = tp }
     if prev == 0 { c.timeout_head = tp } else { tcb(prev).timeout_next = tp }
     t.in_timeout = 1
+    // 同上：期限にそのコアのタイマが鳴るようにする
+    smp.kick(t.affinity as u64)
 }
 
 pub fn timeout_remove(tp: u64) {
