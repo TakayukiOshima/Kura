@@ -34,7 +34,7 @@ KEY = os.path.join(KURA, "keys", "dev_ed25519.pem")
 IMAGE_VERSION = 1
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("keys.elf", "servers/keys"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
+            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("keys.elf", "servers/keys"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
 
 
@@ -144,6 +144,103 @@ NUMA_ARGS = ["-object", "memory-backend-ram,size=512M,id=m0", "-object", "memory
              "-numa", "node,nodeid=0,cpus=0-1,memdev=m0", "-numa", "node,nodeid=1,cpus=2-3,memdev=m1"]
 
 
+DISK = os.path.join(BUILD, "disk.img")
+DISK_MIB = 64
+
+
+def new_disk():
+    """/data のディスク（空の 64 MiB。最初の起動でファイルサーバが KuraFS を作る）"""
+    os.makedirs(BUILD, exist_ok=True)
+    with open(DISK, "wb") as f:
+        f.truncate(DISK_MIB * 1024 * 1024)
+
+
+def ktest_pattern():
+    """ktest が /data/ktest.bin に書く内容（64 KiB）"""
+    return bytes((i * 13 + (i >> 8)) % 256 for i in range(64 * 1024))
+
+
+def disk_check():
+    """QEMU の終了後、ディスクの KuraFS をホストで読み、ゲストが書いたファイルとブロックの使用状況を確かめる"""
+    import struct
+    img = open(DISK, "rb").read()
+    out = []
+    magic, ver, nb, ni, bms, bmn, ins, inn, data = struct.unpack_from("<9Q", img, 0)
+    if magic != 0x31305346_4152554B:
+        return ["DISK-CHECK: FAIL no KuraFS on the disk"]
+
+    def blk(b):
+        return img[b * 4096:(b + 1) * 4096]
+
+    def inode(i):
+        o = ins * 4096 + i * 128
+        t, nl, size, mt = struct.unpack_from("<IIQQ", img, o)
+        direct = struct.unpack_from("<20I", img, o + 24)
+        ind = struct.unpack_from("<I", img, o + 104)[0]
+        return t, size, direct, ind
+
+    def blocks_of(i):
+        t, size, direct, ind = inode(i)
+        n = (size + 4095) // 4096
+        res = list(direct[:min(n, 20)])
+        if n > 20 and ind:
+            res += list(struct.unpack_from("<1024I", blk(ind)))[:n - 20]
+        meta = [ind] if ind else []
+        return res, meta
+
+    def data_of(i):
+        t, size, _, _ = inode(i)
+        bl, _ = blocks_of(i)
+        return b"".join(blk(b) if b else bytes(4096) for b in bl)[:size]
+
+    def entries(d):
+        raw = data_of(d)
+        for k in range(0, len(raw), 64):
+            ino = struct.unpack_from("<I", raw, k)[0]
+            if ino:
+                yield raw[k + 8:k + 8 + raw[k + 4]].decode(), ino
+
+    def lookup(path):
+        cur = 1
+        for part in path.strip("/").split("/"):
+            cur = dict(entries(cur)).get(part, 0)
+            if not cur:
+                return 0
+        return cur
+
+    expect = {"/linux.txt": b"written by a static Linux binary on Kura\n", "/ktest.bin": ktest_pattern()}
+    ok = True
+    for p, want in expect.items():
+        i = lookup(p)
+        got = data_of(i) if i else None
+        good = got == want
+        ok &= good
+        out.append("DISK-CHECK: /data%s %s (%s bytes)" % (p, "ok" if good else "MISMATCH", len(got) if got is not None else "missing"))
+    # 使用中のブロックはビットマップで使用中、二重に使われていない
+    used = {}
+    stack = [1]
+    seen = set()
+    while stack:
+        d = stack.pop()
+        if d in seen:
+            continue
+        seen.add(d)
+        bl, meta = blocks_of(d)
+        for b in bl + meta:
+            if b:
+                used[b] = used.get(b, 0) + 1
+        if inode(d)[0] == 2:
+            for _, ino in entries(d):
+                stack.append(ino)
+    bitmap = img[bms * 4096:(bms + bmn) * 4096]
+    bad = [b for b in used if not (bitmap[b // 8] >> (b % 8)) & 1]
+    dup = [b for b, c in used.items() if c > 1]
+    ok &= not bad and not dup
+    out.append("DISK-CHECK: %d files/directories, %d data blocks in use, %s" % (len(seen), len(used), "bitmap consistent" if not bad and not dup else "INCONSISTENT %r %r" % (bad[:5], dup[:5])))
+    out.append("DISK-CHECK: " + ("PASS" if ok else "FAIL"))
+    return out
+
+
 HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
 
 
@@ -151,7 +248,9 @@ def net_args():
     """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する"""
     return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % HTTP_PORT,
             "-device", "intel-iommu,intremap=off",
-            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on"]
+            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on",
+            "-drive", "file=%s,if=none,format=raw,id=d0" % DISK,
+            "-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on"]
 
 
 ECHO_TCP, ECHO_UDP = 17007, 17008
@@ -305,23 +404,42 @@ def main():
         build()
     elif cmd == "run":
         build()
+        # run はディスクを残す（前の起動で書いた /data が見える）
+        if not os.path.exists(DISK):
+            new_disk()
         qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "300")))
     elif cmd == "test":
         build()
+        new_disk()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+        dc = disk_check()
+        print("\n".join(dc))
         ok = ("KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
-              and "HOST-HTTP: PASS" in out)
+              and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc)
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "test-numa":
         build()
+        new_disk()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")), extra=NUMA_ARGS, mem="1G", smp="4")
         ok = ("KTEST: ALL PASSED" in out and "2 NUMA node(s)" in out and "HOST-HTTP: PASS" in out and "per-core data placement OK" in out
               and "NUMA MISMATCH" not in out)
         print("\nkura: T-13 (NUMA, 4 cores / 2 nodes)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
+    elif cmd == "test-persist":
+        # 同じディスクで 2 回起動する：2 回目は既存の KuraFS をマウントし、1 回目に書いたファイルを読み返す（F-0）
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        rc1, out1 = qemu(timeout=t)
+        rc2, out2 = qemu(timeout=t)
+        ok = ("KTEST: ALL PASSED" in out1 and "formatted a new disk" in out1 and "KTEST: ALL PASSED" in out2
+              and "formatted a new disk" not in out2 and "KTEST: F-0 PASS" in out2 and "DISK-CHECK: PASS" in "\n".join(disk_check()))
+        print("\nkura: persistence across reboot", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)
+        new_disk()
         rc, out = qemu(timeout=120)
         ok = "KURA-BOOT: REFUSED" in out and "kura: Kura microkernel" not in out
         print("\nkura: T-09 (unsigned root task is refused)", "PASSED" if ok else "FAILED")

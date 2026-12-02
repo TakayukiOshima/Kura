@@ -1,0 +1,108 @@
+//! virtio-blk ドライバ（基本設計書 7.3、FR-22）。非特権のサーバとして動き、root task から渡された BAR・MSI-X のベクタ・
+//! DMA 用メモリ（IOMMU があればそのデバイス専用の IOSpace の中）だけを使う。
+//! ファイルサーバからの要求（abi の BLK_*）を 1 つずつ処理する：記述子の鎖（ヘッダ・データのページごと・状態）を
+//! デバイスに渡し、割込みを待ってから返信する。データは共有の DMA 用メモリにあり、IPC では運ばない（ゼロコピー）。
+
+use kura_libos.{io, sys, server, rt, inv, virtio}
+use kura_libos.virtio.{r8, r32, w8, w32, w64, va, dma}
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+const NQ: u64 = 32
+const S_IRQ_NTFN: u64 = 64
+/// 要求のヘッダ（16 バイト）と状態（1 バイト）を置く位置
+const HDR_OFF: u64 = 2 * 4096
+const STATUS_OFF: u64 = 2 * 4096 + 64
+
+const T_IN: u64 = 0
+const T_OUT: u64 = 1
+const T_FLUSH: u64 = 4
+/// VIRTIO_BLK_F_FLUSH
+const F_FLUSH: u64 = 1 << 9
+
+fn fail(what: &str) -> ! {
+    io.puts("vblk: ")
+    io.puts(what)
+    io.puts("\n")
+    loop { sys.wait(server.S_NTFN) }
+}
+
+/// 1 つの要求をデバイスに渡して完了を待つ。戻り値は状態（0 = OK、0xFF = デバイスが答えない）
+fn request(q: &mut virtio.Vq, typ: u64, sector: u64, blocks: u64) -> u64 {
+    w32(va(HDR_OFF), typ)
+    w32(va(HDR_OFF + 4), 0)
+    w64(va(HDR_OFF + 8), sector)
+    w8(va(STATUS_OFF), 0xFF)
+    // 記述子 0：ヘッダ、1..：データ（ページごと。IOMMU がなければページは物理的に連続しない）、最後：状態
+    q.set_desc(0, dma(HDR_OFF), 16, virtio.D_NEXT, 1)
+    let mut i: u64 = 0
+    while i < blocks {
+        let flags = virtio.D_NEXT | if typ == T_IN { virtio.D_WRITE } else { 0 }
+        q.set_desc(1 + i, dma(kura_abi.BLKDRV_DATA_OFF + i * 4096), 4096, flags, 2 + i)
+        i += 1
+    }
+    q.set_desc(1 + blocks, dma(STATUS_OFF), 1, virtio.D_WRITE, 0)
+    q.push(0)
+    q.kick()
+    // 完了（使用済みリングに記述子 0 が戻る）を待つ。割込みは badge 1 で Notification に届く
+    let t0 = sys.time_ns()
+    loop {
+        match q.pop() {
+            Some((id, _)) => { if id == 0 { break } }
+            None => {
+                if sys.time_ns() - t0 > 10_000_000_000 { return 0xFF }
+                sys.wait(server.S_NTFN);
+            }
+        }
+    }
+    r8(va(STATUS_OFF))
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let inf = server.info()
+    if inf.dev_found == 0 { fail("no virtio-blk device was granted") }
+    if inf.dma_pages < kura_abi.BLKDRV_DMA_PAGES { fail("DMA memory is too small") }
+    let d = match virtio.probe() { Some(x) => x, None => fail("virtio capabilities not found (needs a modern virtio-blk-pci with MSI-X)") }
+    if d.devcfg_len < 8 { fail("device config is too small") }
+    let feat = match virtio.begin(&d, F_FLUSH, 0) { Ok(f) => f, Err(e) => fail(e) }
+    let mut q = match virtio.setup_queue(&d, 0, 0, NQ) { Ok(x) => x, Err(e) => fail(e) }
+    virtio.driver_ok(&d)
+    if inv.mint(server.S_CNODE, S_IRQ_NTFN, server.S_CNODE, server.S_NTFN, kura_abi.R_ALL, 1) != kura_abi.OK { fail("mint irq notification") }
+    if inv.irq_set_notification(server.S_IRQ, S_IRQ_NTFN) != kura_abi.OK { fail("irq set notification") }
+    // 容量（512 バイトのセクタの数）
+    let sectors = r32(d.devcfg) | (r32(d.devcfg + 4) << 32)
+    let blocks = sectors / 8
+    let can_flush = feat & F_FLUSH != 0
+    io.puts("vblk: virtio-blk ready, ")
+    io.dec(blocks * 4 / 1024)
+    io.puts(" MiB (")
+    io.dec(blocks)
+    io.puts(" blocks of 4 KiB)")
+    io.puts(if can_flush { ", write cache flush" } else { "" })
+    io.puts(", MSI-X vector ")
+    io.hex(inf.dev_vector)
+    io.puts("\n")
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        let label = r.label()
+        let out: [4]u64 = if label == kura_abi.BLK_INFO {
+            [kura_abi.OK, blocks, kura_abi.BLKDRV_MAX_BLOCKS, if can_flush { 1 } else { 0 }]
+        } else if label == kura_abi.BLK_READ || label == kura_abi.BLK_WRITE {
+            let b = r.mr(0)
+            let n = r.mr(1)
+            if n == 0 || n > kura_abi.BLKDRV_MAX_BLOCKS || b >= blocks || n > blocks - b { [kura_abi.E_RANGE, 0, 0, 0] } else {
+                let st = request(&mut q, if label == kura_abi.BLK_READ { T_IN } else { T_OUT }, b * 8, n)
+                if st == 0 { [kura_abi.OK, n, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, st, 0, 0] }
+            }
+        } else if label == kura_abi.BLK_FLUSH {
+            if !can_flush { [kura_abi.OK, 0, 0, 0] } else {
+                let st = request(&mut q, T_FLUSH, 0, 0)
+                if st == 0 { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, st, 0, 0] }
+            }
+        } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 4, out)
+    }
+}

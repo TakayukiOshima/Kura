@@ -57,6 +57,7 @@ fn dhcp_send(typ: u64) {
     pkt.put8(o, b, 1)
     pkt.put8(o, b + 1, 1)
     pkt.put8(o, b + 2, 6)
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     pkt.put32(o, b + 4, unsafe { DH_XID })
     pkt.put16(o, b + 10, 0x8000)
     pkt.put_mac(o, b + 28, ifc.mac())
@@ -64,7 +65,9 @@ fn dhcp_send(typ: u64) {
     let mut p = b + 240
     pkt.put8(o, p, 53); pkt.put8(o, p + 1, 1); pkt.put8(o, p + 2, typ); p += 3
     if typ == 3 {
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         pkt.put8(o, p, 50); pkt.put8(o, p + 1, 4); pkt.put32(o, p + 2, unsafe { DH_OFFER }); p += 6
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         pkt.put8(o, p, 54); pkt.put8(o, p + 1, 4); pkt.put32(o, p + 2, unsafe { DH_SERVER }); p += 6
     }
     pkt.put8(o, p, 55); pkt.put8(o, p + 1, 3); pkt.put8(o, p + 2, 1); pkt.put8(o, p + 3, 3); pkt.put8(o, p + 4, 6); p += 5
@@ -74,6 +77,7 @@ fn dhcp_send(typ: u64) {
 }
 
 fn dhcp_start(now: u64) {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         DH_STATE = DH_DISCOVER
         DH_XID = (sys.rdtsc() >> 3) & 0xFFFF_FFFF
@@ -83,6 +87,7 @@ fn dhcp_start(now: u64) {
 }
 
 fn configure(ip: u64, mask: u64, gw: u64, dns: u64, how: &str) {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         ifc.IP = ip
         ifc.MASK = mask
@@ -98,23 +103,29 @@ fn configure(ip: u64, mask: u64, gw: u64, dns: u64, how: &str) {
 
 /// DHCP の再送と、応答がないときの固定のアドレス（QEMU のユーザネットワークの既定）
 fn dhcp_timer(now: u64) -> u64 {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     let st = unsafe { DH_STATE }
     if st != DH_DISCOVER && st != DH_REQUEST { return 0 }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     if now < unsafe { DH_NEXT } { return unsafe { DH_NEXT } }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     let tries = unsafe { DH_TRIES }
     if tries >= 5 {
         configure(0x0A00_020F, 0xFFFF_FF00, 0x0A00_0202, 0x0A00_0203, "no DHCP answer, static address")
         return 0
     }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         DH_TRIES = tries + 1
         DH_NEXT = now + 1_000_000_000
     }
     if st == DH_DISCOVER { dhcp_send(1) } else { dhcp_send(3) }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe { DH_NEXT }
 }
 
 fn dhcp_input(f: &[1536]u8, b: usize, n: usize, now: u64) {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     if n < 240 || f[b] != 2 || pkt.get32(f, b + 4) != unsafe { DH_XID } || pkt.get_mac(f, b + 28) != ifc.mac() { return }
     if pkt.get32(f, b + 236) != 0x6382_5363 { return }
     let yi = pkt.get32(f, b + 16)
@@ -137,8 +148,10 @@ fn dhcp_input(f: &[1536]u8, b: usize, n: usize, now: u64) {
         if code == 54 && l >= 4 { sid = pkt.get32(f, p + 2) }
         p += 2 + l
     }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     let st = unsafe { DH_STATE }
     if st == DH_DISCOVER && typ == 2 {
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         unsafe {
             DH_OFFER = yi
             DH_SERVER = sid
@@ -165,6 +178,7 @@ static mut PING_PRINT: bool = false
 
 fn ping(dst: u64, print: bool) {
     let o = ifc.out()
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         PING_SEQ += 1
         PING_T0 = sys.time_ns()
@@ -176,6 +190,7 @@ fn ping(dst: u64, print: bool) {
     pkt.put8(o, L4 + 1, 0)
     pkt.put16(o, L4 + 2, 0)
     pkt.put16(o, L4 + 4, PING_ID)
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     pkt.put16(o, L4 + 6, unsafe { PING_SEQ })
     let mut k: usize = 0
     while k < 32 { o[L4 + 8 + k] = (k as u8) + 97; k += 1 }
@@ -197,15 +212,20 @@ fn icmp_input(f: &[1536]u8, l4: usize, n: usize, src: u64) {
         let c = pkt.fold(pkt.sum(0, o, L4, n))
         pkt.put16(o, L4 + 2, c)
         ifc.send_ip(src, 1, n)
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     } else if typ == 0 && pkt.get16(f, l4 + 4) == PING_ID && pkt.get16(f, l4 + 6) == unsafe { PING_SEQ } && src == unsafe { PING_DST } {
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         let rtt = (sys.time_ns() - unsafe { PING_T0 }) / 1000
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         unsafe { PING_RTT = if rtt == 0 { 1 } else { rtt } }
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         if unsafe { PING_PRINT } {
             io.puts("net: ping ")
             pkt.print_ip(src)
             io.puts(": reply in ")
             io.dec(rtt)
             io.puts(" us\n")
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
             unsafe { PING_PRINT = false }
         }
     }
@@ -263,6 +283,7 @@ fn udp_input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
 fn frame_input(idx: u64, n: u64, now: u64) -> bool {
     if idx >= kura_abi.NETDRV_NBUF || n < 14 || n > 1514 { return false }
     let base = server.SHM_VA + kura_abi.NETDRV_RX_BUF_OFF + idx * kura_abi.NETDRV_BUF_SIZE + kura_abi.NETDRV_HDR
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         let mut k: u64 = 0
         while k < n { RXF[k as usize] = *((base + k) as *const u8); k += 1 }
@@ -364,6 +385,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
     // ---- ドライバ ----
     if badge == kura_abi.NETDRV_BADGE {
         if label == kura_abi.NETDRV_HELLO {
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
             unsafe {
                 ifc.MAC = r.mr(0) & 0xFFFF_FFFF_FFFF
                 ifc.UP_DRIVER = true
@@ -374,11 +396,14 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
             let mut v: u64 = 0
             let mut k: u64 = 0
             while k < 6 { v = (v << 8) | ((m >> (8 * k)) & 0xFF); k += 1 }
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
             unsafe { ifc.MAC = v }
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
             if unsafe { DH_STATE } != DH_BOUND { dhcp_start(now) } else { ping(unsafe { ifc.GW }, false) }
             return ([kura_abi.OK, 0, 0, 0], 1)
         }
         // ネットワークサーバが再起動した後は、ドライバに Hello からやり直してもらう
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         if !unsafe { ifc.UP_DRIVER } { return ([kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0], 1) }
         if label == kura_abi.NETDRV_RX {
             frame_input(r.mr(0), r.mr(1), now);
@@ -510,6 +535,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         }
         kura_abi.NET_STATUS => {
             len = 4
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
             [kura_abi.OK, ifc.ip(), unsafe { ifc.GW }, unsafe { ifc.MASK }]
         }
         kura_abi.NET_UDP_BIND => {
@@ -589,6 +615,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
                 [kura_abi.OK, 0, 0, 0]
             }
         }
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         kura_abi.NET_PING_RESULT => [kura_abi.OK, unsafe { PING_RTT }, 0, 0]
         _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
     }

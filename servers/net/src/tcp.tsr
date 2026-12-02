@@ -415,6 +415,7 @@ pub fn connect(owner: u64, rip: u64, rport: u64, now: u64) -> Option[u64] {
             while port == 0 && tries < 16384 {
                 // SAFETY: 単一スレッド
                 let p = unsafe { EPHEMERAL }
+                // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
                 unsafe { EPHEMERAL = if p >= 65535 { 49152 } else { p + 1 } }
                 let mut used = false
                 let mut j: u64 = 0

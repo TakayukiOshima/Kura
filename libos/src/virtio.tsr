@@ -1,0 +1,180 @@
+//! virtio 1.0 の PCI デバイス（modern）の共通部分（FR-22）：ベンダ固有の capability の解析、初期化と機能の交渉、
+//! MSI-X、virtqueue（split ring）。ドライバ（servers/vnet・servers/vblk）が使う。
+//! 構成空間は root task が渡した写し（ServerInfo.dev_cfg）から読み、BAR はマップ済みの範囲だけを使う。
+//! DMA 用メモリは ServerInfo.dma_pa（IOMMU があれば IOVA）で、デバイスに渡すアドレスは dma(off) で求める。
+
+use kura_libos.{sys, server}
+
+pub const ST_ACK: u64 = 1
+pub const ST_DRIVER: u64 = 2
+pub const ST_DRIVER_OK: u64 = 4
+pub const ST_FEATURES_OK: u64 = 8
+/// 記述子の印
+pub const D_NEXT: u64 = 1
+pub const D_WRITE: u64 = 2
+
+// SAFETY（以下の読み書き）：a はマップ済みの BAR か DMA 用メモリの中（呼出し側が範囲を確かめる）
+pub fn r8(a: u64) -> u64 { unsafe { std.intrinsics.volatile_load(a as *const u8) as u64 } }
+// SAFETY: 同上
+pub fn r16(a: u64) -> u64 { unsafe { std.intrinsics.volatile_load(a as *const u16) as u64 } }
+// SAFETY: 同上
+pub fn r32(a: u64) -> u64 { unsafe { std.intrinsics.volatile_load(a as *const u32) as u64 } }
+// SAFETY: 同上
+pub fn r64(a: u64) -> u64 { unsafe { std.intrinsics.volatile_load(a as *const u64) } }
+// SAFETY: 同上
+pub fn w8(a: u64, v: u64) { unsafe { std.intrinsics.volatile_store(a as *mut u8, v as u8) } }
+// SAFETY: 同上
+pub fn w16(a: u64, v: u64) { unsafe { std.intrinsics.volatile_store(a as *mut u16, v as u16) } }
+// SAFETY: 同上
+pub fn w32(a: u64, v: u64) { unsafe { std.intrinsics.volatile_store(a as *mut u32, v as u32) } }
+// SAFETY: 同上
+pub fn w64(a: u64, v: u64) { unsafe { std.intrinsics.volatile_store(a as *mut u64, v) } }
+
+fn cfg8(i: u64) -> u64 { server.info().dev_cfg[(i & 255) as usize] as u64 }
+fn cfg32(i: u64) -> u64 { cfg8(i) | (cfg8(i + 1) << 8) | (cfg8(i + 2) << 16) | (cfg8(i + 3) << 24) }
+
+/// DMA 用メモリの中の位置 off の、ドライバの仮想アドレスとデバイスから見たアドレス
+pub fn va(off: u64) -> u64 { server.DMA_VA + off }
+pub fn dma(off: u64) -> u64 { server.info().dma_pa[((off / 4096) % 64) as usize] + off % 4096 }
+
+/// BAR bar の中の [off, off + len) をドライバの仮想アドレスにする（範囲外なら 0）
+fn bar_addr(bar: u64, off: u64, len: u64) -> u64 {
+    if bar >= 6 { return 0 }
+    let i = server.info()
+    let base = i.dev_bar_va[bar as usize]
+    let size = i.dev_bar_size[bar as usize]
+    if base == 0 || off > size || len > size - off { return 0 }
+    base + off
+}
+
+/// デバイスの構成情報の位置
+@derive(Clone, Copy)
+pub struct Dev {
+    pub common: u64
+    pub notify_base: u64
+    pub notify_mult: u64
+    pub notify_len: u64
+    pub devcfg: u64
+    pub devcfg_len: u64
+    pub msix_table: u64
+}
+
+/// virtio の capability（PCI の構成空間の写し）を読む。足りなければ None
+pub fn probe() -> Option[Dev] {
+    let mut d = Dev { common: 0, notify_base: 0, notify_mult: 0, notify_len: 0, devcfg: 0, devcfg_len: 0, msix_table: 0 }
+    if server.info().dev_found == 0 { return None }
+    let mut p = cfg8(0x34) & 0xFC
+    let mut guard = 0
+    while p != 0 && p < 0xF0 && guard < 48 {
+        let id = cfg8(p)
+        if id == 0x09 {
+            let typ = cfg8(p + 3)
+            let bar = cfg8(p + 4)
+            let off = cfg32(p + 8)
+            let len = cfg32(p + 12)
+            let a = bar_addr(bar, off, len)
+            if typ == 1 && len >= 0x38 { d.common = a }
+            if typ == 2 { d.notify_base = a; d.notify_mult = cfg32(p + 16); d.notify_len = len }
+            if typ == 4 { d.devcfg = a; d.devcfg_len = len }
+        }
+        if id == 0x11 {
+            let t = cfg32(p + 4)
+            d.msix_table = bar_addr(t & 7, t & !7, 16)
+        }
+        p = cfg8(p + 1) & 0xFC
+        guard += 1
+    }
+    if d.common == 0 || d.notify_base == 0 || d.devcfg == 0 || d.msix_table == 0 { return None }
+    Some(d)
+}
+
+/// 初期化（virtio 1.0 の 3.1.1）：リセットして、want_lo（機能の下位 32 ビットのうち使うもの）と、
+/// VERSION_1・出されていれば ACCESS_PLATFORM を受ける。need_lo が欠けていれば Err。戻り値は受けた下位 32 ビット
+pub fn begin(d: &Dev, want_lo: u64, need_lo: u64) -> Result[u64, &'static str] {
+    w8(d.common + 0x14, 0)
+    let mut spin = 0
+    while r8(d.common + 0x14) != 0 && spin < 10_000_000 { spin += 1 }
+    w8(d.common + 0x14, ST_ACK | ST_DRIVER)
+    w32(d.common + 0x00, 1)
+    let hi = r32(d.common + 0x04)
+    w32(d.common + 0x00, 0)
+    let lo = r32(d.common + 0x04)
+    if hi & 1 == 0 { return Err("device lacks VIRTIO_F_VERSION_1") }
+    if lo & need_lo != need_lo { return Err("device lacks a required feature") }
+    let acc = lo & want_lo
+    w32(d.common + 0x08, 0)
+    w32(d.common + 0x0C, acc)
+    // VIRTIO_F_ACCESS_PLATFORM（bit 33）：デバイスの DMA は IOMMU を通る（DMA 用メモリのアドレスは IOVA）
+    w32(d.common + 0x08, 1)
+    w32(d.common + 0x0C, 1 | (hi & 2))
+    w8(d.common + 0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK)
+    if r8(d.common + 0x14) & ST_FEATURES_OK == 0 { return Err("features not accepted") }
+    // MSI-X の表の 0 番：このコアの Local APIC へ、root task が割り当てたベクタで届ける。構成の変化の割込みは使わない
+    w32(d.msix_table, 0xFEE0_0000 | (sys.apic_id() << 12))
+    w32(d.msix_table + 4, 0)
+    w32(d.msix_table + 8, server.info().dev_vector)
+    w32(d.msix_table + 12, 0)
+    w16(d.common + 0x10, 0xFFFF)
+    Ok(acc)
+}
+
+pub fn driver_ok(d: &Dev) { w8(d.common + 0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK) }
+
+/// virtqueue（split ring）。desc と avail は DMA 用メモリのページ page、used はその次のページ
+pub struct Vq {
+    pub desc: u64
+    pub avail: u64
+    pub used: u64
+    pub notify: u64
+    pub q: u64
+    pub size: u64
+    pub avail_idx: u64
+    pub last_used: u64
+}
+
+/// キュー q を、DMA 用メモリのページ page・page + 1 に、大きさ size（2 の累乗）で作る（ページは先に 0 で埋める）
+pub fn setup_queue(d: &Dev, q: u64, page: u64, size: u64) -> Result[Vq, &'static str] {
+    let off = page * 4096
+    let mut z: u64 = 0
+    while z < 2 * 4096 { w64(va(off + z), 0); z += 8 }
+    w16(d.common + 0x16, q)
+    let max = r16(d.common + 0x18)
+    if max < size { return Err("virtqueue is too small") }
+    w16(d.common + 0x18, size)
+    w16(d.common + 0x1A, 0)
+    if r16(d.common + 0x1A) != 0 { return Err("MSI-X vector not accepted") }
+    w64(d.common + 0x20, dma(off))
+    w64(d.common + 0x28, dma(off + 2048))
+    w64(d.common + 0x30, dma(off + 4096))
+    let noff = r16(d.common + 0x1E)
+    // 通知の位置も、通知の領域（BAR の中）にあることを確かめる
+    if d.notify_mult > 0x1000 || noff > 0x100 || noff * d.notify_mult + 2 > d.notify_len { return Err("bad notify offset") }
+    w16(d.common + 0x1C, 1)
+    Ok(Vq { desc: va(off), avail: va(off + 2048), used: va(off + 4096), notify: d.notify_base + noff * d.notify_mult, q: q, size: size, avail_idx: 0, last_used: 0 })
+}
+
+impl Vq {
+    pub fn set_desc(&self, i: u64, addr: u64, len: u64, flags: u64, next: u64) {
+        let d = self.desc + (i % self.size) * 16
+        w64(d, addr)
+        w32(d + 8, len)
+        w16(d + 12, flags)
+        w16(d + 14, next)
+    }
+    pub fn push(&mut self, i: u64) {
+        w16(self.avail + 4 + (self.avail_idx % self.size) * 2, i)
+        self.avail_idx = (self.avail_idx + 1) & 0xFFFF
+        w16(self.avail + 2, self.avail_idx)
+    }
+    pub fn kick(&self) { w16(self.notify, self.q) }
+    /// 使用済みの次の要素（記述子の番号、長さ）。なければ None。値はデバイスが書くので、使う側が範囲を確かめる
+    pub fn pop(&mut self) -> Option[(u64, u64)] {
+        let idx = r16(self.used + 2)
+        if idx == self.last_used { return None }
+        let e = self.used + 4 + (self.last_used % self.size) * 8
+        let id = r32(e)
+        let len = r32(e + 4)
+        self.last_used = (self.last_used + 1) & 0xFFFF
+        Some((id, len))
+    }
+}

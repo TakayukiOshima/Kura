@@ -33,8 +33,9 @@ const CAP_HTTPD: u64 = server.S_POLICY_CAPS + 7
 const CAP_NET_OUT: u64 = server.S_POLICY_CAPS + 8
 /// ネットドライバ（vnet）の Notification（badge 4 で異常終了させる）と、root task から見た vnet の番号（policy.toml の順）
 const CAP_VNET_CRASH: u64 = server.S_POLICY_CAPS + 9
-const VNET_ID: u64 = 5
+const VNET_ID: u64 = 6
 const CAP_VNET_ROGUE: u64 = server.S_POLICY_CAPS + 10
+const CAP_FS_DATA: u64 = server.S_POLICY_CAPS + 11
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
 const HOST: u64 = 0x0A00_0202
 const ECHO_TCP: u64 = 17007
@@ -416,6 +417,7 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts("\n")
     result("T-12", st[0] == kura_abi.OK && st[2] == 1 && st[3] == 0, "static Linux binary (files, sockets, epoll, sendfile, io_uring, clone/futex) runs on the compat layer")
 
+    fs_tests()
     net_tests()
 
     // T-12（HTTP）：Linux の HTTP サーバが、ホストからの要求（TCP/IP スタック経由）に答えて終了する（最大 300 秒）
@@ -454,6 +456,119 @@ extern "C" fn _start(info: u64) -> ! {
     io.dec(fails)
     io.puts(")\n")
     sys.halt(1)
+}
+
+fn fsd(cap: u64, label: u64, path: &str, mr1: u64) -> sys.Regs {
+    let n = sys.put_bytes(path.as_bytes())
+    sys.call(cap, label, sys.words_for(n), [n, mr1, 0, 0])
+}
+
+/// ファイルに pattern(pos) を total バイト書く（1 回 900 バイト）。書けた数
+fn fs_fill(h: u64, total: u64, mul: u64) -> u64 {
+    let mut pos: u64 = 0
+    while pos < total {
+        let n = if total - pos > 900 { 900 } else { total - pos }
+        let mut buf: [900]u8 = [0; 900]
+        let mut k: u64 = 0
+        while k < n { let x = pos + k; buf[k as usize] = ((x * mul + (x >> 8)) % 256) as u8; k += 1 }
+        sys.put_bytes(&buf[0..n as usize])
+        let w = sys.call(CAP_FS_DATA, kura_abi.FS_WRITE, sys.words_for(n), [h, pos, n, 0])
+        if w.mr(0) != kura_abi.OK || w.mr(1) != n { return pos }
+        pos += n
+    }
+    pos
+}
+
+/// ファイルの内容が pattern と同じか
+fn fs_verify(h: u64, total: u64, mul: u64) -> bool {
+    let mut pos: u64 = 0
+    while pos < total {
+        let r = sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h, pos, 0, 900])
+        if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { return false }
+        let mut k: u64 = 0
+        while k < r.mr(1) { let x = pos + k; if sys.get_byte(k) != ((x * mul + (x >> 8)) % 256) as u8 { return false }; k += 1 }
+        pos += r.mr(1)
+    }
+    pos == total
+}
+
+/// 書き込めるファイルシステムの試験（FR-24：/data、virtio-blk の上の KuraFS）
+fn fs_tests() {
+    // F-0：前の起動で書いたファイルが残っていれば、内容を確かめる（tools/kura.py test-persist の 2 回目の起動）
+    let o0 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/ktest.bin", 0)
+    if o0.mr(0) == kura_abi.OK {
+        let same0 = o0.mr(2) == 65536 && fs_verify(o0.mr(1), 65536, 13)
+        sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [o0.mr(1), 0, 0, 0]);
+        result("F-0", same0, "a file written before the reboot is read back intact")
+    }
+    // F-1：ディレクトリを作り、200 KiB のファイル（間接ブロックを使う大きさ）を書いて読み返す
+    let md = fsd(CAP_FS_DATA, kura_abi.FS_MKDIR, "/data/k", 0).mr(0)
+    let o = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/k/big.bin", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE | kura_abi.FS_O_TRUNC)
+    let h = o.mr(1)
+    let total: u64 = 200 * 1024
+    let t0 = sys.time_ns()
+    let wrote = if o.mr(0) == kura_abi.OK { fs_fill(h, total, 7) } else { 0 }
+    let t1 = sys.time_ns()
+    let size1 = sys.call(CAP_FS_DATA, kura_abi.FS_STAT, 1, [h, 0, 0, 0]).mr(1)
+    let same = fs_verify(h, total, 7)
+    let t2 = sys.time_ns()
+    io.puts("KTEST: F-1 wrote ")
+    io.dec(wrote / 1024)
+    io.puts(" KiB in ")
+    io.dec((t1 - t0) / 1_000_000)
+    io.puts(" ms, read back in ")
+    io.dec((t2 - t1) / 1_000_000)
+    io.puts(" ms\n")
+    result("F-1", md == kura_abi.OK && o.mr(0) == kura_abi.OK && wrote == total && size1 == total && same, "create + write + read back 200 KiB on /data (virtio-blk)")
+    // F-2：切り詰めと、穴の空いた拡張（間は 0 で読める）
+    let tr = sys.call(CAP_FS_DATA, kura_abi.FS_TRUNCATE, 2, [h, 5000, 0, 0]).mr(0)
+    sys.put_bytes("Z".as_bytes())
+    let wz = sys.call(CAP_FS_DATA, kura_abi.FS_WRITE, sys.words_for(1), [h, 10000, 1, 0]).mr(0)
+    let size2 = sys.call(CAP_FS_DATA, kura_abi.FS_STAT, 1, [h, 0, 0, 0]).mr(1)
+    let rz = sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h, 4990, 0, 20])
+    let mut hole_ok = rz.mr(1) == 20
+    let mut k: u64 = 0
+    while k < 20 {
+        let x = 4990 + k
+        let want = if x < 5000 { ((x * 7 + (x >> 8)) % 256) as u8 } else { 0 }
+        if sys.get_byte(k) != want { hole_ok = false }
+        k += 1
+    }
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [h, 0, 0, 0]);
+    result("F-2", tr == kura_abi.OK && wz == kura_abi.OK && size2 == 10001 && hole_ok, "truncate, then extend: the gap reads as zeros")
+    // F-3：名前の変更・一覧・空でないディレクトリの削除の拒否・削除
+    let rn = {
+        let a = "/data/k/big.bin".as_bytes()
+        let b = "/data/k/b2.bin".as_bytes()
+        let mut both: [64]u8 = [0; 64]
+        let mut i: usize = 0
+        while i < a.len() { both[i] = a[i]; i += 1 }
+        let mut j: usize = 0
+        while j < b.len() { both[i + j] = b[j]; j += 1 }
+        let n = sys.put_bytes(&both[0..i + j])
+        sys.call(CAP_FS_DATA, kura_abi.FS_RENAME, sys.words_for(n), [a.len() as u64, b.len() as u64, 0, 0]).mr(0)
+    }
+    let old = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/k/big.bin", 0).mr(0)
+    let dh = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/k", kura_abi.FS_O_DIR).mr(1)
+    let e0 = sys.call(CAP_FS_DATA, kura_abi.FS_READDIR, 2, [0, dh, 0, 0])
+    let listed = e0.mr(0) == kura_abi.OK && e0.mr(1) == 6 && sys.get_byte(0) == 98 && sys.get_byte(1) == 50 && e0.mr(2) == 10001
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [dh, 0, 0, 0]);
+    let busy = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/k", 1).mr(0)
+    let ul = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/k/b2.bin", 0).mr(0)
+    let rd = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/k", 1).mr(0)
+    result("F-3", rn == kura_abi.OK && old == kura_abi.E_FAILED_LOOKUP && listed && busy == kura_abi.E_REVOKE_FIRST && ul == kura_abi.OK && rd == kura_abi.OK, "rename, readdir, rmdir of a non-empty directory refused, unlink, rmdir")
+    // F-4：権限。/srv/www の読取権では /data に触れず、/data の権限では /srv/www に触れない。.. で外へも出られない
+    let p1 = fsd(CAP_FS, kura_abi.FS_OPEN, "/data/x", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE).mr(0)
+    let p2 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/srv/www/index.html", 0).mr(0)
+    let p3 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/../srv/www/index.html", 0).mr(0)
+    let p4 = fsd(CAP_FS, kura_abi.FS_MKDIR, "/srv/www/new", 0).mr(0)
+    result("F-4", p1 == kura_abi.E_PERMISSION_DENIED && p2 == kura_abi.E_PERMISSION_DENIED && p3 == kura_abi.E_PERMISSION_DENIED && p4 == kura_abi.E_PERMISSION_DENIED, "badge decides which directories and whether writing is allowed")
+    // F-5：残すファイル（QEMU の終了後にホストがディスクから読んで確かめる）と fsync
+    let o5 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/ktest.bin", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE | kura_abi.FS_O_TRUNC)
+    let w5 = if o5.mr(0) == kura_abi.OK { fs_fill(o5.mr(1), 65536, 13) } else { 0 }
+    let fs5 = sys.call(CAP_FS_DATA, kura_abi.FS_FSYNC, 1, [o5.mr(1), 0, 0, 0]).mr(0)
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [o5.mr(1), 0, 0, 0]);
+    result("F-5", w5 == 65536 && fs5 == kura_abi.OK, "64 KiB file written and flushed (checked on the host after shutdown)")
 }
 
 /// TCP のソケットが状態 want（NET_POLL_* のどれか）になるまで待つ（最大 ms ミリ秒）。戻り値は最後の状態
