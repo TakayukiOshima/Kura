@@ -1,23 +1,47 @@
-//! ファイルサーバ（基本設計書 7.3、FR-24 の読取専用ルート FS）：initrd の www/ 以下を /srv/www として公開する。
-//! ディレクトリは Endpoint の badge で表し（下位12ビット：公開ディレクトリ番号、ビット12：読取、ビット13：書込、9.1）、
-//! パスを正規化した結果が badge の公開ディレクトリの外に出れば PermissionDenied を返す（T-07）。
+//! ファイルサーバ（基本設計書 7.3、FR-24）。2 つの公開ディレクトリを持つ：
+//!   /srv/www  署名済み initrd の www/ 以下（読取専用、改ざん検知はローダの署名検証）
+//!   /data     virtio-blk のディスクの上の KuraFS（読み書き、servers/fs/src/kfs.tsr）
+//! どちらを使えるかは Endpoint の badge で決まる（下位 12 ビット：公開ディレクトリのビット、ビット 12：読取、ビット 13：書込、9.1）。
+//! パスを正規化した結果が許された公開ディレクトリの外に出れば PermissionDenied を返し、監査に記録する（T-07）。
+//! ハンドルは開いた相手（badge）に結び付き、他の相手は使えない。
 
 use kura_libos.{io, sys, server, rt}
 use kura_abi
 use kura_abi.boot
+use kura_fs.kfs
 
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
 
-/// 公開ディレクトリ：番号 1 = /srv/www（initrd の "www/"）
-const DIR1_PATH: &str = "/srv/www"
-const DIR1_PREFIX: &str = "www/"
+const WWW: &str = "/srv/www"
+const WWW_PREFIX: &str = "www/"
+const DATA: &str = "/data"
+
+const H_FREE: u64 = 0
+const H_ROFILE: u64 = 1
+const H_WWWDIR: u64 = 2
+const H_FILE: u64 = 3
+const H_DIR: u64 = 4
+const NH: usize = 64
 
 @derive(Clone, Copy)
-struct File {
-    off: usize
-    len: usize
-    used: bool
+struct Handle {
+    kind: u64
+    owner: u64
+    /// initrd のファイル：位置と長さ。ディスク：inode
+    off: u64
+    len: u64
+    ino: u64
+    write: bool
+}
+
+fn free_h() -> Handle { Handle { kind: H_FREE, owner: 0, off: 0, len: 0, ino: 0, write: false } }
+
+static mut HS: [64]Handle = [Handle { kind: 0, owner: 0, off: 0, len: 0, ino: 0, write: false }; 64]
+
+fn h(i: u64) -> &'static mut Handle {
+    // SAFETY: ファイルサーバは単一スレッド
+    unsafe { &mut HS[(i as usize) % NH] }
 }
 
 fn initrd() -> &'static []u8 {
@@ -60,99 +84,190 @@ fn starts_with(a: &[]u8, b: &str) -> bool {
     true
 }
 
-fn open(badge: u64, path: &[]u8, files: &mut [32]File) -> (u64, u64) {
-    let mut norm: [256]u8 = [0; 256]
-    let n = match normalize(path, &mut norm) { Some(n) => n, None => return (kura_abi.E_PERMISSION_DENIED, 0) }
-    let p = &norm[0..n]
-    let dir = badge & 0xFFF
-    if dir != 1 || badge & kura_abi.FS_BADGE_READ == 0 { return (kura_abi.E_PERMISSION_DENIED, 0) }
-    // 公開ディレクトリの外（正規化後に /srv/www/ で始まらない）なら拒否する
-    if !starts_with(p, DIR1_PATH) || p.len() <= DIR1_PATH.len() || p[DIR1_PATH.len()] != 47 { return (kura_abi.E_PERMISSION_DENIED, 0) }
-    let rest = &p[DIR1_PATH.len() + 1..]
-    let mut name: [64]u8 = [0; 64]
-    let pre = DIR1_PREFIX.as_bytes()
-    if pre.len() + rest.len() > 47 { return (kura_abi.E_FAILED_LOOKUP, 0) }
-    let mut k = 0
-    while k < pre.len() { name[k] = pre[k]; k += 1 }
-    let mut j = 0
-    while j < rest.len() { name[k] = rest[j]; k += 1; j += 1 }
-    // SAFETY: name[0..k] は ASCII（パスのバイト列）
-    let nm = unsafe { std.intrinsics.str_from_utf8_unchecked(&name[0..k]) }
-    let (off, len) = match boot.initrd_find(initrd(), nm) { Some(x) => x, None => return (kura_abi.E_FAILED_LOOKUP, 0) }
-    let mut fd = 0
-    while fd < 32 {
-        if !files[fd].used {
-            files[fd] = File { off: off, len: len, used: true }
-            return (kura_abi.OK, fd as u64)
+/// p（正規化済み）が公開ディレクトリ d の中か。中なら d からの相対パス（d そのものなら空）の開始位置
+fn under(p: &[]u8, d: &str) -> Option[usize] {
+    let n = d.as_bytes().len()
+    if !starts_with(p, d) { return None }
+    if p.len() == n { return Some(n) }
+    if p[n] == 47 { Some(n + 1) } else { None }
+}
+
+const AREA_NONE: u64 = 0
+const AREA_WWW: u64 = 1
+const AREA_DATA: u64 = 2
+
+/// 要求のパス（IPC バッファの from から n バイト）を正規化し、公開ディレクトリと相対パスに分ける。
+/// 許されていなければ PermissionDenied。戻り値は（エラー、領域、相対パスの開始、長さ）。正規化したパスは out
+fn resolve(badge: u64, from: u64, n: u64, write: bool, out: &mut [256]u8) -> (u64, u64, usize, usize) {
+    let mut p: [256]u8 = [0; 256]
+    let mut i: u64 = 0
+    while i < n && i < 256 { p[i as usize] = sys.get_byte(from + i); i += 1 }
+    let k = match normalize(&p[0..i as usize], out) { Some(k) => k, None => return (kura_abi.E_PERMISSION_DENIED, AREA_NONE, 0, 0) }
+    if badge & kura_abi.FS_BADGE_READ == 0 { return (kura_abi.E_PERMISSION_DENIED, AREA_NONE, 0, 0) }
+    if write && badge & kura_abi.FS_BADGE_WRITE == 0 { return (kura_abi.E_PERMISSION_DENIED, AREA_NONE, 0, 0) }
+    let q = &out[0..k]
+    if badge & kura_abi.FS_DIR_WWW != 0 {
+        match under(q, WWW) {
+            // /srv/www は読取専用（署名済み initrd）
+            Some(s) => return (if write { kura_abi.E_PERMISSION_DENIED } else { kura_abi.OK }, AREA_WWW, s, k),
+            None => {}
         }
-        fd += 1
     }
-    (kura_abi.E_NOT_ENOUGH_MEMORY, 0)
+    if badge & kura_abi.FS_DIR_DATA != 0 {
+        match under(q, DATA) {
+            Some(s) => return (if kfs.mounted() { kura_abi.OK } else { kura_abi.E_FAILED_LOOKUP }, AREA_DATA, s, k),
+            None => {}
+        }
+    }
+    (kura_abi.E_PERMISSION_DENIED, AREA_NONE, 0, 0)
+}
+
+fn audit_denied(label: u64, badge: u64) {
+    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, label, badge, 0])
+}
+
+fn new_handle(x: Handle) -> Option[u64] {
+    let mut i: u64 = 1
+    while i < NH as u64 {
+        if h(i).kind == H_FREE { *h(i) = x; return Some(i) }
+        i += 1
+    }
+    None
+}
+
+fn owned(i: u64, badge: u64) -> bool { i > 0 && i < NH as u64 && h(i).kind != H_FREE && h(i).owner == badge }
+
+/// 消した inode を指しているハンドルを使えなくする
+fn forget_ino(ino: u64) {
+    let mut i: u64 = 1
+    while i < NH as u64 {
+        if (h(i).kind == H_FILE || h(i).kind == H_DIR) && h(i).ino == ino { *h(i) = free_h() }
+        i += 1
+    }
+}
+
+fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
+    let write = flags & (kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE | kura_abi.FS_O_TRUNC) != 0
+    let mut norm: [256]u8 = [0; 256]
+    let (e, area, s, k) = resolve(badge, 0, n, write, &mut norm)
+    if e != kura_abi.OK { return [e, 0, 0, 0] }
+    let rel = &norm[s..k]
+    if area == AREA_WWW {
+        if rel.len() == 0 {
+            return match new_handle(Handle { kind: H_WWWDIR, owner: badge, off: 0, len: 0, ino: 0, write: false }) {
+                Some(x) => [kura_abi.OK, x, 0, kfs.T_DIR]
+                None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
+            }
+        }
+        if flags & kura_abi.FS_O_DIR != 0 { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
+        let pre = WWW_PREFIX.as_bytes()
+        if pre.len() + rel.len() > 47 { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
+        let mut name: [64]u8 = [0; 64]
+        let mut j: usize = 0
+        while j < pre.len() { name[j] = pre[j]; j += 1 }
+        let mut m: usize = 0
+        while m < rel.len() { name[j] = rel[m]; j += 1; m += 1 }
+        // SAFETY: name[0..j] は ASCII（パスのバイト列）
+        let nm = unsafe { std.intrinsics.str_from_utf8_unchecked(&name[0..j]) }
+        let (off, len) = match boot.initrd_find(initrd(), nm) { Some(x) => x, None => return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
+        return match new_handle(Handle { kind: H_ROFILE, owner: badge, off: off as u64, len: len as u64, ino: 0, write: false }) {
+            Some(x) => [kura_abi.OK, x, len as u64, kfs.T_FILE]
+            None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
+        }
+    }
+    // /data
+    let mut ino = kfs.lookup(rel)
+    if ino == 0 {
+        if flags & kura_abi.FS_O_CREATE == 0 { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
+        let (ce, ci) = kfs.create(rel, kfs.T_FILE)
+        if ce != kura_abi.OK { return [ce, 0, 0, 0] }
+        ino = ci
+    } else if flags & kura_abi.FS_O_CREATE != 0 && flags & kura_abi.FS_O_EXCL != 0 {
+        return [kura_abi.E_DELETE_FIRST, 0, 0, 0]
+    }
+    let t = kfs.itype(ino)
+    if t == kfs.T_DIR {
+        if write { return [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+    } else if flags & kura_abi.FS_O_DIR != 0 {
+        return [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0]
+    }
+    if t == kfs.T_FILE && flags & kura_abi.FS_O_TRUNC != 0 {
+        kfs.truncate(ino, 0);
+        kfs.sync();
+    }
+    match new_handle(Handle { kind: if t == kfs.T_DIR { H_DIR } else { H_FILE }, owner: badge, off: 0, len: 0, ino: ino, write: write }) {
+        Some(x) => [kura_abi.OK, x, kfs.isize(ino), t]
+        None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
+    }
 }
 
 @export
 extern "C" fn _start(info: u64) -> ! {
-    io.puts("fs: started (read-only, /srv/www from initrd)\n")
-    let mut files: [32]File = [File { off: 0, len: 0, used: false }; 32]
+    io.puts("fs: started (/srv/www read-only from the signed initrd, /data read-write on virtio-blk)\n")
+    if server.info().policy_caps == 0 || server.info().shm_pages < kura_abi.BLKDRV_DMA_PAGES || !kfs.mount() {
+        io.puts("fs: /data is not available (no block device)\n")
+    }
     let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
     loop {
         let badge = r.badge()
-        let mut len: u64 = 2
-        let out: [4]u64 = match r.label() {
-            kura_abi.FS_OPEN => {
-                let n = r.mr(0)
-                let mut p: [256]u8 = [0; 256]
-                let mut i: u64 = 0
-                while i < n && i < 256 { p[i as usize] = sys.get_byte(i); i += 1 }
-                let (e, fd) = open(badge, &p[0..i as usize], &mut files)
-                if e == kura_abi.E_PERMISSION_DENIED {
-                    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, kura_abi.FS_OPEN, badge, 0])
-                }
-                [e, fd, 0, 0]
-            }
+        let label = r.label()
+        let mut len: u64 = 4
+        let mut out: [4]u64 = match label {
+            kura_abi.FS_OPEN => open(badge, r.mr(0), r.mr(1))
+            kura_abi.FS_OPENDIR => open(badge, r.mr(0), kura_abi.FS_O_DIR)
             kura_abi.FS_READ => {
-                let fd = r.mr(0) as usize
-                let pos = r.mr(1) as usize
-                let want = r.mr(3)
-                if fd >= 32 || !files[fd].used { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
-                    let f = files[fd]
+                let x = r.mr(0)
+                let pos = r.mr(1)
+                let mut want = r.mr(3)
+                if want > sys.BYTES_MAX { want = sys.BYTES_MAX }
+                if !owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if h(x).kind == H_ROFILE {
+                    let f = *h(x)
                     let avail = if pos < f.len { f.len - pos } else { 0 }
-                    let mut n = if (avail as u64) < want { avail as u64 } else { want }
-                    if n > sys.BYTES_MAX { n = sys.BYTES_MAX }
+                    let n = if avail < want { avail } else { want }
                     let img = initrd()
-                    sys.put_bytes(&img[f.off + pos..f.off + pos + n as usize])
+                    sys.put_bytes(&img[(f.off + pos) as usize..(f.off + pos + n) as usize])
                     len = sys.words_for(n)
                     [kura_abi.OK, n, 0, 0]
-                }
+                } else if h(x).kind == H_FILE {
+                    let mut buf: [928]u8 = [0; 928]
+                    let n = kfs.read_at(h(x).ino, pos, want, &mut buf)
+                    sys.put_bytes(&buf[0..n as usize])
+                    len = sys.words_for(n)
+                    [kura_abi.OK, n, 0, 0]
+                } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
             }
             kura_abi.FS_WRITE => {
-                if badge & kura_abi.FS_BADGE_WRITE == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
-            }
-            kura_abi.FS_STAT => {
-                let fd = r.mr(0) as usize
-                if fd >= 32 || !files[fd].used { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else { [kura_abi.OK, files[fd].len as u64, 0, 1] }
-            }
-            kura_abi.FS_OPENDIR => {
-                let n = r.mr(0)
-                let mut p: [256]u8 = [0; 256]
-                let mut i: u64 = 0
-                while i < n && i < 256 { p[i as usize] = sys.get_byte(i); i += 1 }
-                let mut norm: [256]u8 = [0; 256]
-                match normalize(&p[0..i as usize], &mut norm) {
-                    Some(k) => {
-                        let ok = badge & 0xFFF == 1 && badge & kura_abi.FS_BADGE_READ != 0 && k == DIR1_PATH.len() && starts_with(&norm[0..k], DIR1_PATH)
-                        if ok { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
-                    }
-                    None => [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+                let x = r.mr(0)
+                if badge & kura_abi.FS_BADGE_WRITE == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                else if !owned(x, badge) || h(x).kind != H_FILE || !h(x).write { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    let n = if r.mr(2) > sys.BYTES_MAX { sys.BYTES_MAX } else { r.mr(2) }
+                    let (e, w) = kfs.write_at(h(x).ino, r.mr(1), n)
+                    kfs.sync();
+                    [e, w, 0, 0]
                 }
             }
+            kura_abi.FS_STAT => {
+                let x = r.mr(0)
+                if !owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    let k = h(x).kind
+                    if k == H_ROFILE { [kura_abi.OK, h(x).len, 0, kfs.T_FILE] }
+                    else if k == H_WWWDIR { [kura_abi.OK, 0, 0, kfs.T_DIR] }
+                    else { [kura_abi.OK, kfs.isize(h(x).ino), kfs.imtime(h(x).ino), kfs.itype(h(x).ino)] }
+                }
+            }
+            kura_abi.FS_CLOSE => {
+                let x = r.mr(0)
+                if owned(x, badge) { *h(x) = free_h() }
+                [kura_abi.OK, 0, 0, 0]
+            }
             kura_abi.FS_READDIR => {
-                // 公開ディレクトリ（www/）の i 番目のファイル名
-                if badge & 0xFFF != 1 || badge & kura_abi.FS_BADGE_READ == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
-                    let want = r.mr(0)
+                let idx = r.mr(0)
+                let x = r.mr(1)
+                if !owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if h(x).kind == H_WWWDIR {
+                    // initrd の www/ の idx 番目のファイル
                     let img = initrd()
                     let cnt = boot.initrd_count(img)
-                    let pre = DIR1_PREFIX.as_bytes()
+                    let pre = WWW_PREFIX.as_bytes()
                     let mut seen: u64 = 0
                     let mut res: [4]u64 = [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
                     let mut i: usize = 0
@@ -160,11 +275,11 @@ extern "C" fn _start(info: u64) -> ! {
                         match boot.initrd_entry(img, i) {
                             Some((nl, _, flen)) => {
                                 let e = 16 + i * 64
-                                if nl > pre.len() && starts_with(&img[e..e + nl], DIR1_PREFIX) {
-                                    if seen == want {
+                                if nl > pre.len() && starts_with(&img[e..e + nl], WWW_PREFIX) {
+                                    if seen == idx {
                                         sys.put_bytes(&img[e + pre.len()..e + nl])
                                         len = sys.words_for((nl - pre.len()) as u64)
-                                        res = [kura_abi.OK, (nl - pre.len()) as u64, flen as u64, 0]
+                                        res = [kura_abi.OK, (nl - pre.len()) as u64, flen as u64, kfs.T_FILE]
                                         break
                                     }
                                     seen += 1
@@ -175,15 +290,63 @@ extern "C" fn _start(info: u64) -> ! {
                         i += 1
                     }
                     res
+                } else if h(x).kind == H_DIR {
+                    let mut name: [64]u8 = [0; 64]
+                    match kfs.dir_entry(h(x).ino, idx, &mut name) {
+                        Some((ino, l)) => {
+                            sys.put_bytes(&name[0..l as usize])
+                            len = sys.words_for(l)
+                            [kura_abi.OK, l, kfs.isize(ino), kfs.itype(ino)]
+                        }
+                        None => [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
+                    }
+                } else { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+            }
+            kura_abi.FS_TRUNCATE => {
+                let x = r.mr(0)
+                if !owned(x, badge) || h(x).kind != H_FILE || !h(x).write { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    let e = kfs.truncate(h(x).ino, r.mr(1))
+                    kfs.sync();
+                    [e, 0, 0, 0]
                 }
             }
-            kura_abi.FS_CLOSE => {
-                let fd = r.mr(0) as usize
-                if fd < 32 { files[fd].used = false }
-                [kura_abi.OK, 0, 0, 0]
+            kura_abi.FS_UNLINK | kura_abi.FS_MKDIR => {
+                let mut norm: [256]u8 = [0; 256]
+                let (e, area, s, k) = resolve(badge, 0, r.mr(0), true, &mut norm)
+                if e != kura_abi.OK { [e, 0, 0, 0] } else if area != AREA_DATA { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else if label == kura_abi.FS_MKDIR {
+                    let (ce, _) = kfs.create(&norm[s..k], kfs.T_DIR)
+                    [ce, 0, 0, 0]
+                } else {
+                    let (ue, ino) = kfs.remove(&norm[s..k], r.mr(1) == 1)
+                    if ue == kura_abi.OK { forget_ino(ino) }
+                    [ue, 0, 0, 0]
+                }
+            }
+            kura_abi.FS_RENAME => {
+                let n1 = r.mr(0)
+                let n2 = r.mr(1)
+                let mut a: [256]u8 = [0; 256]
+                let mut b: [256]u8 = [0; 256]
+                let (e1, ar1, s1, k1) = resolve(badge, 0, n1, true, &mut a)
+                let (e2, ar2, s2, k2) = resolve(badge, n1, n2, true, &mut b)
+                if e1 != kura_abi.OK { [e1, 0, 0, 0] } else if e2 != kura_abi.OK { [e2, 0, 0, 0] } else if ar1 != AREA_DATA || ar2 != AREA_DATA { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                    let (re, gone) = kfs.rename(&a[s1..k1], &b[s2..k2])
+                    if gone != 0 { forget_ino(gone) }
+                    [re, 0, 0, 0]
+                }
+            }
+            kura_abi.FS_FSYNC => {
+                let x = r.mr(0)
+                if !owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    let ok = kfs.sync() && kfs.flush()
+                    [if ok { kura_abi.OK } else { kura_abi.E_ILLEGAL_OPERATION }, 0, 0, 0]
+                }
             }
             _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
         }
+        if out[0] == kura_abi.E_PERMISSION_DENIED { audit_denied(label, badge) }
+        if out[0] != kura_abi.OK && len > 4 { len = 4 }
+        if out[0] == kura_abi.E_PERMISSION_DENIED && label == kura_abi.FS_WRITE { out[1] = 0 }
         r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)
     }
 }

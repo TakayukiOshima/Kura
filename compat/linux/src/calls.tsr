@@ -36,6 +36,12 @@ pub const EAFNOSUPPORT: i64 = 97
 pub const EADDRINUSE: i64 = 98
 pub const ENOTCONN: i64 = 107
 pub const ECONNREFUSED: i64 = 111
+pub const EEXIST: i64 = 17
+pub const ENOTDIR: i64 = 20
+pub const EFBIG: i64 = 27
+pub const ENOSPC: i64 = 28
+pub const ENOTEMPTY: i64 = 39
+pub const EIO: i64 = 5
 pub const ENETUNREACH: i64 = 101
 pub const ECONNRESET: i64 = 104
 pub const EINPROGRESS: i64 = 115
@@ -59,13 +65,66 @@ fn audit_unsupported(nr: u64) {
 
 // ---------------- サーバへの要求 ----------------
 
-fn fs_path(label: u64, p: &[]u8) -> sys.Regs {
+fn fs_path(label: u64, p: &[]u8, mr1: u64) -> sys.Regs {
     let n = sys.put_bytes(p)
-    sys.call(CAP_FS, label, sys.words_for(n), [n, 0, 0, 0])
+    sys.call(CAP_FS, label, sys.words_for(n), [n, mr1, 0, 0])
 }
 fn fs_err(e: u64) -> i64 {
-    if e == kura_abi.E_PERMISSION_DENIED { -EACCES } else if e == kura_abi.E_FAILED_LOOKUP { -ENOENT } else { -EINVAL }
+    match e {
+        kura_abi.E_PERMISSION_DENIED => -EACCES
+        kura_abi.E_FAILED_LOOKUP => -ENOENT
+        kura_abi.E_DELETE_FIRST => -EEXIST
+        kura_abi.E_ILLEGAL_OPERATION => -EISDIR
+        kura_abi.E_INVALID_ARGUMENT => -ENOTDIR
+        kura_abi.E_NOT_ENOUGH_MEMORY => -ENOSPC
+        kura_abi.E_REVOKE_FIRST => -ENOTEMPTY
+        kura_abi.E_RANGE => -EFBIG
+        _ => -EIO
+    }
 }
+
+/// パスを 1 つ取る操作（unlink・rmdir・mkdir）
+fn path_op(dirfd: i64, addr: u64, label: u64, mr1: u64) -> i64 {
+    let mut p: [256]u8 = [0; 256]
+    match path_arg(dirfd, addr, &mut p) {
+        Some(n) => {
+            let r = fs_path(label, &p[0..n], mr1)
+            if r.mr(0) == kura_abi.OK { 0 } else if label == kura_abi.FS_UNLINK && mr1 == 0 && r.mr(0) == kura_abi.E_ILLEGAL_OPERATION { -EISDIR } else if label == kura_abi.FS_UNLINK && mr1 == 1 && r.mr(0) == kura_abi.E_INVALID_ARGUMENT { -ENOTDIR } else { fs_err(r.mr(0)) }
+        }
+        None => -EFAULT
+    }
+}
+
+fn rename_op(d1: i64, a1: u64, d2: i64, a2: u64) -> i64 {
+    let mut p: [256]u8 = [0; 256]
+    let mut q: [256]u8 = [0; 256]
+    let n1 = match path_arg(d1, a1, &mut p) { Some(n) => n, None => return -EFAULT }
+    let n2 = match path_arg(d2, a2, &mut q) { Some(n) => n, None => return -EFAULT }
+    let mut both: [512]u8 = [0; 512]
+    let mut k: usize = 0
+    while k < n1 { both[k] = p[k]; k += 1 }
+    let mut j: usize = 0
+    while j < n2 { both[k] = q[j]; k += 1; j += 1 }
+    let n = sys.put_bytes(&both[0..k])
+    let r = sys.call(CAP_FS, kura_abi.FS_RENAME, sys.words_for(n), [n1 as u64, n2 as u64, 0, 0])
+    if r.mr(0) == kura_abi.OK { 0 } else { fs_err(r.mr(0)) }
+}
+
+/// ファイルの pos に、アプリのメモリ src の n バイトを書く。戻り値は書いた数かエラー
+fn fs_write_from(id: u64, pos: u64, src: u64, n: u64) -> i64 {
+    let mut done: u64 = 0
+    while done < n {
+        let chunk = if n - done > sys.BYTES_MAX { sys.BYTES_MAX } else { n - done }
+        sys.put_bytes(mem.bytes(src + done, chunk))
+        let r = sys.call(CAP_FS, kura_abi.FS_WRITE, sys.words_for(chunk), [id, pos + done, chunk, 0])
+        if r.mr(0) != kura_abi.OK { return if done > 0 { done as i64 } else { fs_err(r.mr(0)) } }
+        done += r.mr(1)
+        if r.mr(1) < chunk { break }
+    }
+    done as i64
+}
+
+fn fs_size(id: u64) -> u64 { sys.call(CAP_FS, kura_abi.FS_STAT, 1, [id, 0, 0, 0]).mr(1) }
 /// ファイルの pos から最大 n バイトを dst（アプリのメモリ）へ読む
 fn fs_read_into(id: u64, pos: u64, dst: u64, n: u64) -> i64 {
     let mut done: u64 = 0
@@ -133,7 +192,7 @@ pub fn close(i: i64) -> i64 {
     let f = *fd(u)
     if !shared(u) {
         match f.kind {
-            F_FILE => { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [f.id, 0, 0, 0]); }
+            F_FILE | F_DIR => { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [f.id, 0, 0, 0]); }
             F_LISTEN | F_STREAM => { net1(kura_abi.NET_CLOSE, f.id); }
             F_EPOLL => { st.ep(f.id).used = false }
             F_URING => { st.ur(f.id).used = false }
@@ -185,38 +244,52 @@ fn write(i: i64, buf: u64, n: u64) -> i64 {
             n as i64
         }
         F_STREAM => if f.closed_wr { -EPIPE } else { stream_send(f.id, buf, n) }
-        F_FILE | F_DIR => -EBADF
+        F_FILE => {
+            if f.oflags & 1 == 0 { return -EBADF }
+            let id = f.id
+            let at = if f.oflags & 2 != 0 { fs_size(id) } else { f.pos }
+            let w = fs_write_from(id, at, buf, n)
+            let g = fd(i as u64)
+            if w > 0 {
+                g.pos = at + w as u64
+                if g.pos > g.size { g.size = g.pos }
+            }
+            w
+        }
+        F_DIR => -EISDIR
         _ => -EINVAL
     }
 }
 
 fn open(path: &[]u8, flags: u64) -> i64 {
-    // 書込み用の open は読取専用のルート FS（FR-24）では EROFS
-    if flags & 3 != 0 || flags & 0x40 != 0 { return -EROFS }
-    let r = fs_path(kura_abi.FS_OPEN, path)
+    // Linux の open のフラグをファイルサーバのフラグに直す
+    let acc = flags & 3
+    let mut ff: u64 = 0
+    if acc != 0 { ff |= kura_abi.FS_O_WRITE }
+    if flags & 0x40 != 0 { ff |= kura_abi.FS_O_CREATE }
+    if flags & 0x80 != 0 { ff |= kura_abi.FS_O_EXCL }
+    if flags & 0x200 != 0 && acc != 0 { ff |= kura_abi.FS_O_TRUNC }
+    if flags & 0x10000 != 0 { ff |= kura_abi.FS_O_DIR }
+    let r = fs_path(kura_abi.FS_OPEN, path, ff)
     let e = r.mr(0)
-    if e == kura_abi.OK && flags & 0x10000 == 0 {
-        let id = r.mr(1)
-        let s = sys.call(CAP_FS, kura_abi.FS_STAT, 1, [id, 0, 0, 0])
-        let mut f = st.none_fd()
-        f.kind = F_FILE
-        f.id = id
-        f.size = s.mr(1)
-        return st.alloc_fd(f)
-    }
-    if e == kura_abi.OK {
-        sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [r.mr(1), 0, 0, 0]);
-    }
-    if e == kura_abi.E_PERMISSION_DENIED && flags & 0x10000 == 0 {
-        // ファイルとして開けなければ、公開ディレクトリそのものか確かめる
-        let d = fs_path(kura_abi.FS_OPENDIR, path)
-        if d.mr(0) != kura_abi.OK { return -EACCES }
-    } else if e != kura_abi.OK || flags & 0x10000 != 0 {
-        let d = fs_path(kura_abi.FS_OPENDIR, path)
-        if d.mr(0) != kura_abi.OK { return if e == kura_abi.E_PERMISSION_DENIED || d.mr(0) == kura_abi.E_PERMISSION_DENIED { -EACCES } else { fs_err(e) } }
+    if e != kura_abi.OK {
+        // 署名済みの /srv/www への書込みは読取専用の FS として扱う
+        if e == kura_abi.E_PERMISSION_DENIED && ff & (kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE) != 0 {
+            let t = fs_path(kura_abi.FS_OPEN, path, 0)
+            if t.mr(0) == kura_abi.OK {
+                sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [t.mr(1), 0, 0, 0]);
+                return -EROFS
+            }
+        }
+        if e == kura_abi.E_ILLEGAL_OPERATION { return -EISDIR }
+        if e == kura_abi.E_INVALID_ARGUMENT { return -ENOTDIR }
+        return fs_err(e)
     }
     let mut f = st.none_fd()
-    f.kind = F_DIR
+    f.kind = if r.mr(3) == 2 { F_DIR } else { F_FILE }
+    f.id = r.mr(1)
+    f.size = r.mr(2)
+    f.oflags = (if acc != 0 { 1 } else { 0 }) | (if flags & 0x400 != 0 { 2 } else { 0 })
     st.alloc_fd(f)
 }
 
@@ -240,8 +313,13 @@ fn stat_into(i: u64, sb: u64) -> i64 {
     let f = *fd(i)
     let mut z2: u64 = 0
     while z2 < 144 { mem.w64(sb + z2, 0); z2 += 8 }
+    let mut mtime: u64 = 0
     let (mode, size): (u32, u64) = match f.kind {
-        F_FILE => (0o100444, f.size)
+        F_FILE => {
+            let s = sys.call(CAP_FS, kura_abi.FS_STAT, 1, [f.id, 0, 0, 0])
+            mtime = s.mr(2)
+            (if f.oflags & 1 != 0 { 0o100644 } else { 0o100444 }, s.mr(1))
+        }
         F_DIR => (0o040555, 4096)
         F_CONSOLE => (0o020620, 0)
         _ => (0o140777, 0)
@@ -252,6 +330,11 @@ fn stat_into(i: u64, sb: u64) -> i64 {
     mem.w64(sb + 48, size)
     mem.w64(sb + 56, 4096)
     mem.w64(sb + 64, (size + 511) / 512)
+    // 更新時刻（st_mtim）：起動からの時間に、CLOCK_REALTIME と同じ起点を足す
+    if mtime != 0 {
+        mem.w64(sb + 88, EPOCH_BASE + mtime / 1_000_000_000)
+        mem.w64(sb + 96, mtime % 1_000_000_000)
+    }
     0
 }
 
@@ -262,7 +345,7 @@ fn getdents(i: i64, buf: u64, cnt: u64) -> i64 {
     let mut used: u64 = 0
     loop {
         let idx = fd(i as u64).pos
-        let r = sys.call(CAP_FS, kura_abi.FS_READDIR, 1, [idx, 0, 0, 0])
+        let r = sys.call(CAP_FS, kura_abi.FS_READDIR, 2, [idx, fd(i as u64).id, 0, 0])
         if r.mr(0) != kura_abi.OK { break }
         let nl = r.mr(1)
         let reclen = (19 + nl + 1 + 7) & !7
@@ -274,7 +357,7 @@ fn getdents(i: i64, buf: u64, cnt: u64) -> i64 {
         mem.w64(d, idx + 2)
         mem.w64(d + 8, idx + 1)
         mem.w16(d + 16, reclen as u16)
-        mem.w8(d + 18, 8)
+        mem.w8(d + 18, if r.mr(3) == 2 { 4 } else { 8 })
         let mut k: u64 = 0
         while k < nl { mem.w8(d + 19 + k, sys.get_byte(k)); k += 1 }
         while 19 + k < reclen { mem.w8(d + 19 + k, 0); k += 1 }
@@ -676,6 +759,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             if !st.valid(i0) { -EBADF } else {
                 let f = fd(a[0])
                 if f.kind != F_FILE { -ESPIPE } else {
+                    if a[2] == 2 { f.size = fs_size(f.id) }
                     let base: i64 = match a[2] { 0 => 0, 1 => f.pos as i64, 2 => f.size as i64, _ => -1 }
                     let np = base + a[1] as i64
                     if base < 0 || np < 0 { -EINVAL } else { f.pos = np as u64; np }
@@ -985,6 +1069,36 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         }
         229 => write_ts(a[1], 1)
         217 => getdents(i0, a[1], a[2])
+        18 => {
+            // pwrite64
+            if !st.valid(i0) || fd(a[0]).kind != F_FILE { -ESPIPE } else if fd(a[0]).oflags & 1 == 0 { -EBADF } else if !mem.ok(a[1], a[2], false) { -EFAULT } else {
+                let w = fs_write_from(fd(a[0]).id, a[3], a[1], a[2])
+                if w > 0 && a[3] + w as u64 > fd(a[0]).size { fd(a[0]).size = a[3] + w as u64 }
+                w
+            }
+        }
+        74 | 75 => {
+            // fsync / fdatasync
+            if !st.valid(i0) { -EBADF } else if fd(a[0]).kind != F_FILE && fd(a[0]).kind != F_DIR { -EINVAL } else {
+                let r = sys.call(CAP_FS, kura_abi.FS_FSYNC, 1, [fd(a[0]).id, 0, 0, 0])
+                if r.mr(0) == kura_abi.OK { 0 } else { -EIO }
+            }
+        }
+        77 => {
+            // ftruncate
+            if !st.valid(i0) || fd(a[0]).kind != F_FILE || fd(a[0]).oflags & 1 == 0 { -EINVAL } else {
+                let r = sys.call(CAP_FS, kura_abi.FS_TRUNCATE, 2, [fd(a[0]).id, a[1], 0, 0])
+                if r.mr(0) == kura_abi.OK { fd(a[0]).size = a[1]; 0 } else { fs_err(r.mr(0)) }
+            }
+        }
+        87 => path_op(-100, a[0], kura_abi.FS_UNLINK, 0)
+        84 => path_op(-100, a[0], kura_abi.FS_UNLINK, 1)
+        83 => path_op(-100, a[0], kura_abi.FS_MKDIR, 0)
+        258 => path_op(i0, a[1], kura_abi.FS_MKDIR, 0)
+        263 => path_op(i0, a[1], kura_abi.FS_UNLINK, if a[2] & 0x200 != 0 { 1 } else { 0 })
+        82 => rename_op(-100, a[0], -100, a[1])
+        264 => rename_op(i0, a[1], a[2] as i64, a[3])
+        316 => if a[4] != 0 { -EINVAL } else { rename_op(i0, a[1], a[2] as i64, a[3]) }
         232 | 281 => {
             let n = epoll_collect(i0, a[1], a[2])
             let to = a[3] as i32 as i64

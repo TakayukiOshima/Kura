@@ -29,6 +29,7 @@ enum {
     SYS_set_tid_address = 218, SYS_clock_gettime = 228, SYS_exit_group = 231, SYS_epoll_wait = 232, SYS_epoll_ctl = 233,
     SYS_openat = 257, SYS_accept4 = 288, SYS_epoll_create1 = 291, SYS_getrandom = 318, SYS_futex = 202, SYS_arch_prctl = 158,
     SYS_io_uring_setup = 425, SYS_io_uring_enter = 426, SYS_gettid = 186,
+    SYS_pwrite64 = 18, SYS_fsync = 74, SYS_ftruncate = 77, SYS_rename = 82, SYS_mkdir = 83, SYS_rmdir = 84, SYS_unlink = 87,
 };
 #define AT_FDCWD (-100)
 #define EAGAIN 11
@@ -36,6 +37,9 @@ enum {
 #define EPERM 1
 #define EINPROGRESS 115
 #define ENOSYS 38
+#define EROFS 30
+#define ENOENT 2
+#define EEXIST 17
 
 static void out(const char *s) { u64 n = 0; while (s[n]) n++; SC(SYS_write, 1, s, n); }
 static void outn(i64 v) {
@@ -158,6 +162,48 @@ void _start_c(void) {
     i64 dn = SC(SYS_getdents64, dfd, dents, sizeof dents);
     result("getdents64", dfd >= 0 && dn > 0 && contains(dents, dn, "index.html"), 0);
     SC(SYS_close, dfd);
+
+    /* 書き込めるファイルシステム（/data、virtio-blk の上の KuraFS）。Linux 上では /data がないので Kura でだけ試す */
+    if (on_kura) {
+        i64 md = SC(SYS_mkdir, "/data/t", 0755);
+        i64 md2 = SC(SYS_mkdir, "/data/t", 0755);
+        i64 wf = SC(SYS_openat, AT_FDCWD, "/data/t/hello.txt", 0x41 | 0x200 /* WRONLY|CREAT|TRUNC */, 0644);
+        const char *msg = "hello, kura disk\n";
+        i64 w1 = SC(SYS_write, wf, msg, 17);
+        i64 w2 = SC(SYS_pwrite64, wf, "KURA", 4, 7);
+        i64 fs = SC(SYS_fsync, wf);
+        SC(SYS_close, wf);
+        i64 rf = SC(SYS_openat, AT_FDCWD, "/data/t/hello.txt", 0);
+        char rb2[64]; memset_(rb2, 0, sizeof rb2);
+        i64 rn2 = SC(SYS_read, rf, rb2, sizeof rb2);
+        struct stat s2; SC(SYS_fstat, rf, &s2);
+        SC(SYS_close, rf);
+        result("disk: mkdir+create+write+pwrite+fsync+read", md == 0 && md2 == -EEXIST && wf >= 0 && w1 == 17 && w2 == 4 && fs == 0 && rn2 == 17 && contains(rb2, 17, "hello, KURA disk") && s2.size == 17, 0);
+        /* 追記・切り詰め・名前の変更・一覧・削除 */
+        i64 af = SC(SYS_openat, AT_FDCWD, "/data/t/hello.txt", 0x401 /* WRONLY|APPEND */);
+        i64 w3 = SC(SYS_write, af, "more\n", 5);
+        i64 tr = SC(SYS_ftruncate, af, 10);
+        SC(SYS_close, af);
+        i64 rnm = SC(SYS_rename, "/data/t/hello.txt", "/data/t/renamed.txt");
+        i64 gone = SC(SYS_openat, AT_FDCWD, "/data/t/hello.txt", 0);
+        i64 dfd2 = SC(SYS_openat, AT_FDCWD, "/data/t", 0x10000);
+        char dents2[512];
+        i64 dn2 = SC(SYS_getdents64, dfd2, dents2, sizeof dents2);
+        SC(SYS_close, dfd2);
+        struct stat s3; i64 rf2 = SC(SYS_openat, AT_FDCWD, "/data/t/renamed.txt", 0); SC(SYS_fstat, rf2, &s3); SC(SYS_close, rf2);
+        i64 rmne = SC(SYS_rmdir, "/data/t");
+        i64 ul = SC(SYS_unlink, "/data/t/renamed.txt");
+        i64 rm = SC(SYS_rmdir, "/data/t");
+        result("disk: append+ftruncate+rename+getdents+unlink+rmdir", w3 == 5 && tr == 0 && rnm == 0 && gone == -ENOENT && dn2 > 0 && contains(dents2, dn2, "renamed.txt") && s3.size == 10 && rmne == -39 && ul == 0 && rm == 0, 0);
+        /* 署名済みの /srv/www には書けない */
+        i64 ro = SC(SYS_openat, AT_FDCWD, "/srv/www/index.html", 1 /* WRONLY */);
+        result("disk: /srv/www stays read-only", ro == -EROFS, 0);
+        /* 残しておくファイル（QEMU の終了後にホストがディスクの中身を確かめる） */
+        i64 kf = SC(SYS_openat, AT_FDCWD, "/data/linux.txt", 0x41 | 0x200, 0644);
+        SC(SYS_write, kf, "written by a static Linux binary on Kura\n", 41);
+        SC(SYS_fsync, kf);
+        SC(SYS_close, kf);
+    }
 
     /* writev */
     struct iovec iov[2] = {{"LINUX-TEST: writev ", 19}, {"ok\n", 3}};

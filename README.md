@@ -7,8 +7,8 @@
 UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W^X のページテーブル）
         └▶ kernel（特権モード：ケイパビリティ・IPC・スケジューラ・メモリ管理・割込み転送）
              └▶ root task ─ policy.toml に従って配布・起動・監視・再起動
-                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（読取専用 /srv/www）  ├ net（TCP/IP スタック・ソケットの権限）
-                  ├ vnet（virtio-net ドライバ）    ├ keys（鍵の代行処理・乱数）├ drv（再起動の試験用）
+                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（/srv/www 読取専用・/data 読み書き）  ├ net（TCP/IP スタック・ソケットの権限）
+                  ├ vblk（virtio-blk ドライバ）    ├ vnet（virtio-net ドライバ）├ keys（鍵の代行処理・乱数）├ drv（再起動の試験用）
                   ├ linux・httpd（Linux 互換レイヤ＋Linux の実行ファイル）      └ ktest（結合テスト）
 ```
 
@@ -39,12 +39,21 @@ python3 tools/kura.py test
 python3 tools/kura.py test-unsigned
 ```
 
+```bash
+python3 tools/kura.py test-persist
+```
+
 `build` は全パッケージをビルドし、initrd（サーバの ELF・policy.toml・/srv/www）を作り、カーネルと initrd のハッシュに開発用の鍵で
 Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `keys/` に作られ、
 公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
 
 結合テストでは、Linux の静的な実行ファイル（`tests/linux/hello.c` を clang でビルドしたもの）を Linux 互換レイヤの上で動かし、`LINUX-TEST: done, 0 failure(s)` で終わることも確かめる。
 同じ実行ファイルは Linux の上でもそのまま動く（`/srv/www/index.html` を用意して実行する）。
+
+ディスクは `build/disk.img`（64 MiB、virtio-blk）。`test` は毎回空のディスクから始め、最初の起動でファイルサーバが KuraFS を作る。
+QEMU の終了後に `tools/kura.py` がディスクの中身をホストで読み、ゲストが書いたファイル（`/data/linux.txt`・`/data/ktest.bin`）と
+ブロックのビットマップの整合を確かめる（`DISK-CHECK: PASS`）。`test-persist` は同じディスクで 2 回起動し、1 回目に書いたファイルを 2 回目に読み返す。
+`run` はディスクを残す。
 
 ネットワークは QEMU のユーザネットワーク（10.0.2.0/24）と virtio-net（`disable-legacy=on,iommu_platform=on`）、IOMMU は QEMU の `intel-iommu`（VT-d）で、ホストの 127.0.0.1:18080（環境変数 `KURA_HTTP_PORT`）を
 ゲストの 80 番へ転送する。結合テストでは Linux の HTTP サーバ（`tests/linux/httpd.c`）が 80 番で待ち、`tools/kura.py` がホストから
@@ -66,13 +75,15 @@ QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`p
 | `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 4,832（うちテスト 233）＋ asm 769 |
 | `boot/` | UEFI ブートローダ | 586 |
 | `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 検証（カーネルには入れない、SR-09） | 735 |
-| `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力） | 530 |
+| `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力・virtio の PCI デバイスと virtqueue） | 721 |
 | `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動・PCI デバイスの割当て `root/src/dev.tsr`） | 1,210 |
 | `servers/net` | TCP/IP スタック：Ethernet・ARP・IPv4・ICMP・UDP・TCP・DHCP クライアント、ソケットの権限検査、ループバック | 1,597 |
-| `servers/vnet` | virtio-net ドライバ（virtio 1.0 の PCI、MSI-X、VIRTIO_F_ACCESS_PLATFORM、DMA 用メモリの共有でゼロコピー） | 300 |
-| `servers/` の他 | audit・fs・keys・drv | 397 |
-| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する） | 1,785 |
-| `tests/ktest` | 結合テスト | 751 |
+| `servers/vnet` | virtio-net ドライバ（virtio 1.0 の PCI、MSI-X、VIRTIO_F_ACCESS_PLATFORM、DMA 用メモリの共有でゼロコピー） | 145 |
+| `servers/vblk` | virtio-blk ドライバ（読み・書き・Flush、ファイルサーバとは DMA 用メモリの共有でデータを受け渡す） | 108 |
+| `servers/fs` | ファイルサーバ：/srv/www（署名済み initrd、読取専用）と /data（KuraFS：スーパーブロック・ビットマップ・inode・ディレクトリ、書込みはライトスルー） | 979 |
+| `servers/` の他 | audit・keys・drv | 208 |
+| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する） | 1,901 |
+| `tests/ktest` | 結合テスト | 888 |
 | `tests/linux` | 互換レイヤの試験用の Linux 実行ファイル（C、libc なし。Linux 上と Kura 上で同じ結果になる）：`hello.c`（機能の試験）、`httpd.c`（HTTP サーバ） | — |
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
 | `tools/kura.py` | ビルド・イメージ作成・署名・QEMU 実行・テスト判定 | — |
@@ -111,6 +122,19 @@ SMP の試験（FR-10）：
 | S-5 | 別のコアで読み続けているページの Unmap | 合格（TLB シュートダウンにより直ちに読めなくなる） |
 | S-6 | 別のコアで動いている最中のスレッドを Untyped ごと消し、メモリを再利用 | 合格（退避の要求により、解放後のメモリに書き込まれない） |
 
+ファイルシステムの試験（FR-22・FR-24、virtio-blk の上の /data）：
+
+| ID | 内容 | 結果 |
+|---|---|---|
+| F-0 | 前の起動で書いたファイルを読む（`test-persist` の 2 回目） | 合格（既存の KuraFS をマウントし、64 KiB が一致） |
+| F-1 | ディレクトリを作り、200 KiB（間接ブロックを使う大きさ）を書いて読み返す | 合格（TCG で 書込み 約 1.4 秒、読込み 約 1 秒） |
+| F-2 | 切り詰めてから、離れた位置に書いて伸ばす | 合格（間は 0 で読める） |
+| F-3 | 名前の変更・一覧・空でないディレクトリの削除・削除 | 合格（空でなければ拒否） |
+| F-4 | badge による権限 | 合格（/srv/www の権限では /data に触れず、/data の権限では /srv/www に触れない。.. でも出られない。PermissionDenied は監査に記録） |
+| F-5 | 64 KiB を書いて fsync | 合格（QEMU の終了後、ホストがディスクから読んで一致を確認） |
+| LINUX-TEST disk | Linux の実行ファイルから mkdir・open（O_CREAT・O_TRUNC・O_APPEND）・write・pwrite64・fsync・read・fstat・ftruncate・rename・getdents64・unlink・rmdir | 合格（/srv/www への書込みは EROFS） |
+| DISK-CHECK | QEMU の終了後にホストでディスクを検査 | 合格（ファイルの内容、使用中のブロックがビットマップと一致し二重使用なし） |
+
 ネットワークの試験（FR-22・FR-23）：
 
 | ID | 内容 | 結果 |
@@ -145,9 +169,9 @@ SMP の試験（FR-10）：
 | FR-10 | ○ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA：SRAT を読み、各コアのカーネルデータ（スケジューラの状態・コアごとの領域・スタック）をそのコアのノードに置き、Untyped をノードの境界で分けてノード番号付きで渡す。root task はサーバのメモリをそのサーバのコアのノードから取る |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
-| FR-22 | △ | virtio-net ドライバ（`servers/vnet`、非特権、virtio 1.0 の PCI・MSI-X）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。virtio-blk・console・NVMe・実機 NIC はない |
+| FR-22 | △ | virtio-net（`servers/vnet`）と virtio-blk（`servers/vblk`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。virtio-console・NVMe・実機 NIC はない |
 | FR-23 | △ | TCP/IP スタック（`servers/net`、Tsurugi で新規に実装）：Ethernet・ARP・IPv4・ICMP・UDP・TCP・DHCP。ソケットは badge に結び付け、待受ポート・外への接続・UDP はポリシーで許可したものだけ。パケットフィルタは既定で全拒否。IPv6・マルチキュー・輻輳制御・SACK・ウィンドウスケール・IP の断片化はない。ゼロコピーはドライバとスタックの間（共有 DMA メモリ）まで |
-| FR-24 | △ | 改ざん検知付きの読取専用ルート FS（署名済み initrd）。書込み領域・tmpfs はない |
+| FR-24 | △ | 改ざん検知付きの読取専用 FS（/srv/www、署名済み initrd）と、書き込める FS（/data、virtio-blk の上の KuraFS：ファイル・ディレクトリ・作成・書込み・切り詰め・名前の変更・削除・fsync）。どのディレクトリに触れるか・書けるかは badge で決まる。/data の暗号化・改ざん検知（ブロックサーバ）、ジャーナル、tmpfs、パーミッション・所有者・ハードリンク・シンボリックリンクはない。ファイルは最大 約 4 MiB（直接 20 ＋ 間接 1,024 ブロック） |
 | FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 80 の syscall（ファイル・ソケット・epoll・io_uring のサブセット・mmap/brk/mprotect・clone（スレッド）・futex・時刻・乱数など）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。要件の約 150 には未達で、対応一覧は nginx の実測で確定する予定（9.3） |
 | FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
 | FR-27 | △ | 監査ログの収集のみ |
@@ -176,6 +200,8 @@ SMP の試験（FR-10）：
 | 項目 | 設計書 | この実装 | 理由 |
 |---|---|---|---|
 | Linux の syscall の捕捉 | 互換レイヤが syscall 命令を捕捉する | カーネルはスレッドごとの「外部 ABI」の印（TCB の SetForeignAbi）を見て、その syscall を解釈せずに全引数付きのフォールト（L_FAULT_SYSCALL）として同じアドレス空間の互換レイヤのスレッドへ送り、返信の MR0 を戻り値にする | カーネルに Linux 固有のコードを置かずに捕捉できる |
+| ブロックサーバ | ファイルサーバ → ブロックサーバ（暗号化・整合性検証）→ ディスクドライバ | ファイルサーバが直接 virtio-blk ドライバを呼ぶ。データはドライバの DMA 用メモリを共有して運ぶ（1 回 4 KiB × 最大 16 ブロック） | ディスクの暗号化と改ざん検知は今後（ブロックサーバを間に入れる） |
+| 書込みの一貫性 | （記載なし） | ライトスルー：操作ごとに、汚れたブロックを汚した順（データ → inode → ディレクトリ）に書く。ビットマップを先に書くので、途中で止まってもブロックを二重に使わない（使われないブロックが残ることはある）。ジャーナルはない | 試作版の簡略化 |
 | ソケットのデータ | 共有リング | アプリとネットワークサーバの間は IPC バッファ（1 回 928 バイトまで）。ドライバとネットワークサーバの間は、ドライバの DMA 用メモリを共有し、IPC では番号と長さだけを渡す | アプリ側の共有リングは今後 |
 | ドライバとネットワークサーバ | ネットドライバへの Endpoint | 呼ぶのはいつもドライバ（受信の受け渡し・送信の引取り）。ネットワークサーバは送るものができたらドライバの Notification を signal するだけで、ドライバを待たない | 互いに Call しあう行き詰まりを作らない |
 | DMA | IOSpace に MapDMA（ドライバが DMA 範囲を設定する） | root task が IOSpace を作ってデバイスに割り当て（IOSpace の Assign、制御用の IOSpace で）、ドライバの DMA 用メモリを MapDMA してから IOVA をドライバに渡す。ドライバ自身は IOSpace を持たない。IOMMU がなければ物理アドレス（Frame の GetAddress）に戻し、警告を出す | ドライバが DMA の範囲を広げられないようにする（権限を最小にする）。DMA 用メモリは root task が持ち続け、再起動しても同じマップのまま |
@@ -198,7 +224,7 @@ SMP の試験（FR-10）：
 ## 今後の作業
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、KPTI と PCID、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
-virtio-blk、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
+/data の暗号化と改ざん検知（ブロックサーバ）・ジャーナル・大きなファイル、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
 Linux 互換（nginx の実測による syscall の確定、UDP ソケット、glibc / musl の動的リンク、シグナルの配送）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
 
 ## 履歴
