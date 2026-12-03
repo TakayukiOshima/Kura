@@ -35,6 +35,8 @@ pub struct Server {
     pub dma_kib: u64
     /// 機械の秘密を渡す（鍵管理サーバだけ）
     pub machine_key: bool
+    /// TPM のレジスタ（locality 0）を渡す（TPM サーバだけ）
+    pub tpm: bool
     pub caps: [MAX_CAPS]CapSpec
     pub ncaps: usize
     /// 必須キーが揃っているかの印（ビット）
@@ -46,7 +48,7 @@ pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes()
 pub fn empty_server() -> Server {
     Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, core: 0,
-        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(), pci_vendor: 0, pci_device: 0, dma_kib: 0, machine_key: false,
+        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(), pci_vendor: 0, pci_device: 0, dma_kib: 0, machine_key: false, tpm: false,
         caps: [empty_cap(); 16], ncaps: 0, seen: 0,
     }
 }
@@ -244,6 +246,7 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
                 else if eq(k, "audit_ring") { s.audit_ring = x }
                 else if eq(k, "test_privileges") { s.test_privileges = x }
                 else if eq(k, "machine_key") { s.machine_key = x }
+                else if eq(k, "tpm") { s.tpm = x }
                 else { return Err(p.line) }
             }
             Val.Arr => {

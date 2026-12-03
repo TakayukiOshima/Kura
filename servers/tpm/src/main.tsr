@@ -1,0 +1,228 @@
+//! TPM サーバ（SR-07・SR-08）。TPM 2.0 のレジスタ（TIS、locality 0）を持つ唯一のサーバで、ほかのサーバには
+//! 決まった操作だけを IPC で出す：PCR を読む（計測ブートの結果の確認）、/data の単調カウンタを読む・進める（ブロックサーバだけ）。
+//! 封印した鍵と版の記録は PCR 8 が閉じているため、このサーバからも読み書きできない（ブートローダの中でだけ）。
+//! TIS：ACCESS で locality を取り、STS の commandReady → FIFO へ書く → tpmGo → dataAvail の間 FIFO から読む。
+
+use kura_libos.{io, sys, server, rt}
+use kura_libos.virtio.{r8, r32, w8}
+use kura_abi
+use kura_abi.boot
+use kura_abi.tpm
+use kura_abi.tpm.Buf
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
+
+const ACCESS: u64 = 0x00
+const STS: u64 = 0x18
+const FIFO: u64 = 0x24
+const DID_VID: u64 = 0xF00
+
+const ACC_VALID: u64 = 0x80
+const ACC_ACTIVE: u64 = 0x20
+const ACC_REQUEST: u64 = 0x02
+const STS_VALID: u64 = 0x80
+const STS_READY: u64 = 0x40
+const STS_GO: u64 = 0x20
+const STS_AVAIL: u64 = 0x10
+const STS_EXPECT: u64 = 0x08
+
+/// 1 つのコマンドの待ち時間の上限
+const TIMEOUT_NS: u64 = 5_000_000_000
+
+static mut REGS: u64 = 0
+static mut SENT: u64 = 0
+static mut FAILS: u64 = 0
+
+fn reg(off: u64) -> u64 {
+    // SAFETY: 起動時に一度だけ書かれる
+    unsafe { REGS + off }
+}
+
+/// cond が真になるまで待つ（上限つき）
+fn wait_sts(mask: u64, want: u64) -> bool {
+    let t0 = sys.time_ns()
+    loop {
+        if r8(reg(STS)) & mask == want { return true }
+        if sys.time_ns() - t0 > TIMEOUT_NS { return false }
+        sys.yield_now()
+    }
+}
+
+fn burst() -> u64 { (r32(reg(STS)) >> 8) & 0xFFFF }
+
+fn locality() -> bool {
+    w8(reg(ACCESS), ACC_REQUEST)
+    let t0 = sys.time_ns()
+    loop {
+        if r8(reg(ACCESS)) & (ACC_VALID | ACC_ACTIVE) == ACC_VALID | ACC_ACTIVE { return true }
+        if sys.time_ns() - t0 > TIMEOUT_NS { return false }
+        sys.yield_now()
+    }
+}
+
+/// コマンドを送り、応答を r に受ける。応答の長さ（失敗なら 0）
+fn transmit(c: &Buf, r: &mut [1024]u8) -> usize {
+    // SAFETY: 単一スレッド
+    unsafe { SENT += 1 }
+    let n = transmit1(c, r)
+    // SAFETY: 同上
+    if n == 0 { unsafe { FAILS += 1 } }
+    n
+}
+
+fn transmit1(c: &Buf, r: &mut [1024]u8) -> usize {
+    w8(reg(STS), STS_READY)
+    if !wait_sts(STS_READY, STS_READY) { return 0 }
+    let mut i: usize = 0
+    while i < c.n {
+        let t0 = sys.time_ns()
+        while burst() == 0 {
+            if sys.time_ns() - t0 > TIMEOUT_NS { return 0 }
+            sys.yield_now()
+        }
+        let mut b = burst()
+        while b > 0 && i < c.n { w8(reg(FIFO), c.b[i] as u64); i += 1; b -= 1 }
+    }
+    // 全部受け取ったら Expect が落ちる
+    if !wait_sts(STS_VALID | STS_EXPECT, STS_VALID) { return 0 }
+    w8(reg(STS), STS_GO)
+    if !wait_sts(STS_VALID | STS_AVAIL, STS_VALID | STS_AVAIL) { return 0 }
+    let mut n: usize = 0
+    let mut want: usize = 10
+    while n < want && n < 1024 {
+        if r8(reg(STS)) & STS_AVAIL == 0 { break }
+        r[n] = r8(reg(FIFO)) as u8
+        n += 1
+        if n == 6 { want = tpm.be(r, 2, 4) as usize; if want > 1024 { want = 1024 } }
+    }
+    w8(reg(STS), STS_READY)
+    if n < 10 || n != want { 0 } else { n }
+}
+
+fn run(c: &Buf, r: &mut [1024]u8) -> (u64, usize) {
+    let n = transmit(c, r)
+    if n == 0 { return (0xFFFF_FFFF, 0) }
+    (tpm.rc(&r[0..n]), n)
+}
+
+fn pcr(i: u64, out: &mut [32]u8) -> bool {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    tpm.pcr_read(&mut c, i)
+    let (rc, n) = run(&c, &mut r)
+    rc == 0 && tpm.pcr_value(&r[0..n], out)
+}
+
+/// カウンタの値と、まだ進めていないか
+fn counter() -> (u64, bool, u64) {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    tpm.nv_read(&mut c, tpm.NV_DISK_COUNTER, 0, 8, 0)
+    let (rc, n) = run(&c, &mut r)
+    if tpm.rc_base(rc) == tpm.RC_NV_UNINITIALIZED { return (0, true, 0) }
+    if rc != 0 { return (0, false, rc) }
+    match tpm.nv_data(&r[0..n]) {
+        Some((at, l)) => if l == 8 { (tpm.be(&r, at, 8), false, 0) } else { (0, false, 0xFFFF_FFFF) }
+        None => (0, false, 0xFFFF_FFFF)
+    }
+}
+
+fn advance() -> u64 {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    tpm.nv_increment(&mut c, tpm.NV_DISK_COUNTER, 0)
+    let (rc, _) = run(&c, &mut r)
+    rc
+}
+
+/// 封印した鍵が閉じているか：PolicyPCR を満たしたセッションで読もうとして、TPM がポリシーの不一致で拒むこと
+fn sealed_closed() -> bool {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    let nonce: [16]u8 = [0x4B; 16]
+    tpm.start_policy_session(&mut c, &nonce)
+    let (rc, n) = run(&c, &mut r)
+    if rc != 0 { return false }
+    let s = tpm.session_handle(&r[0..n])
+    tpm.policy_pcr(&mut c, s, tpm.pcr_mask(&tpm.SEAL_PCRS))
+    let (rc2, _) = run(&c, &mut r)
+    let mut closed = false
+    if rc2 == 0 {
+        tpm.nv_read(&mut c, tpm.NV_MACHINE_KEY, s, 32, 0)
+        let (rc3, _) = run(&c, &mut r)
+        closed = tpm.rc_base(rc3) == tpm.RC_POLICY_FAIL
+    }
+    tpm.flush_context(&mut c, s)
+    run(&c, &mut r);
+    closed
+}
+
+fn hex8(b: &[32]u8) {
+    let d = "0123456789abcdef".as_bytes()
+    let mut i = 0
+    while i < 8 { io.putc(d[(b[i] >> 4) as usize]); io.putc(d[(b[i] & 15) as usize]); i += 1 }
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let inf = server.info()
+    let flags = inf.tpm
+    // SAFETY: 起動時（単一スレッド）
+    unsafe { REGS = inf.tpm_regs }
+    let ok = inf.tpm_regs != 0 && locality()
+    let mut closed = false
+    if ok {
+        let id = r32(reg(DID_VID))
+        io.puts("tpm: TPM 2.0 (TIS, vendor ")
+        io.hex(id & 0xFFFF)
+        io.puts(")")
+        let mut v: [32]u8 = [0; 32]
+        if pcr(tpm.PCR_IMAGES, &mut v) { io.puts(", PCR9 "); hex8(&v); io.puts("..") }
+        let (cv, fresh, _) = counter()
+        io.puts(", disk counter ")
+        if fresh { io.puts("unused") } else { io.dec(cv) }
+        closed = sealed_closed()
+        io.puts(if closed { ", sealed secrets closed (PCR 8 capped)\n" } else { ", WARNING: sealed secrets are readable\n" })
+    } else {
+        io.puts("tpm: no TPM; measured boot, sealing and rollback detection are off\n")
+    }
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        let badge = r.badge()
+        let mut len: u64 = 4
+        let out: [4]u64 = if !ok { if r.label() == kura_abi.TPM_STATUS { [kura_abi.OK, flags, 0, 0] } else { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } } else {
+            match r.label() {
+                kura_abi.TPM_PCR_READ => {
+                    let mut v: [32]u8 = [0; 32]
+                    if r.mr(0) > 23 || !pcr(r.mr(0), &mut v) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                        sys.put_bytes(&v)
+                        len = sys.words_for(32)
+                        [kura_abi.OK, 32, 0, 0]
+                    }
+                }
+                kura_abi.TPM_COUNTER => {
+                    let (v, fresh, rc) = counter()
+                    if rc != 0 { [kura_abi.E_FAILED_LOOKUP, rc, 0, 0] } else { [kura_abi.OK, v, if fresh { 1 } else { 0 }, 0] }
+                }
+                kura_abi.TPM_ADVANCE => {
+                    if badge & kura_abi.TPM_BADGE_COUNTER == 0 {
+                        sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, kura_abi.TPM_ADVANCE, badge, 0])
+                        [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+                    } else {
+                        let rc = advance()
+                        let (v, _, rc2) = counter()
+                        if rc != 0 || rc2 != 0 { [kura_abi.E_FAILED_LOOKUP, rc, 0, 0] } else { [kura_abi.OK, v, 0, 0] }
+                    }
+                }
+                kura_abi.TPM_STATUS => {
+                    // SAFETY: 単一スレッド
+                    let (s, f) = unsafe { (SENT, FAILS) }
+                    [kura_abi.OK, flags | if closed { kura_abi.TPM_SEALED_CLOSED } else { 0 }, s, f]
+                }
+                _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
+            }
+        }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)
+    }
+}

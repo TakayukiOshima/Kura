@@ -1,0 +1,321 @@
+//! ブートローダの TPM（SR-07・SR-08）。UEFI の TCG2 プロトコルで TPM 2.0 を使う：
+//!   - 計測ブート：カーネル・initrd・署名ファイルを PCR 9 に記録する（ファームウェアがイベントログにも残す）
+//!   - 版の巻き戻しの検知：起動した版の最大値を TPM の NV に置き、それより古い版を拒否する
+//!   - 鍵の封印：機械の秘密を TPM の NV に置き、PCR 0・2・4・7・8 が封印したときと同じ値のときだけ読める（PolicyPCR）。
+//!     書いた後は書込みを永久に禁止する。PCR 8 はこのブートローダが最後に「終わり」を記録するので、
+//!     カーネル以降（と、別のブートローダ）は鍵も版の記録も読み書きできない
+//!   - /data の単調カウンタ（NV のカウンタ）を用意する（進めるのは TPM サーバ）
+//! TPM がなければ何もせず、従来どおり ESP の \kura\machine.key を使う。
+
+use kura_boot.efi
+use kura_boot.efi.{Efi, rd, call3, call5}
+use kura_boot.serial
+use kura_abi.boot
+use kura_abi.tpm
+use kura_abi.tpm.Buf
+use kura_crypto.sha256
+
+const BS_LOCATE_PROTOCOL: u64 = 320
+const TCG2_HASH_LOG_EXTEND: u64 = 16
+const TCG2_SUBMIT: u64 = 24
+/// EV_IPL（ブートローダが読み込んだもの）
+const EV_IPL: u64 = 0xD
+/// EV_SEPARATOR
+const EV_SEPARATOR: u64 = 0x4
+
+pub struct Tpm {
+    pub p: u64
+    pub nonce: u64
+    pub r: [1024]u8
+    pub rn: usize
+}
+
+/// TCG2 プロトコルを探し、TPM が答えるか（PCR 0 を読めるか）確かめる
+pub fn open(e: &Efi, nonce: u64) -> Option[Tpm] {
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    efi.guid(gp, 0x607f766c, 0x7455, 0x42be, [0x93, 0x0b, 0xe4, 0xd7, 0x6d, 0xb2, 0x72, 0x0f])
+    let mut iface: u64 = 0
+    if call3(rd(e.bs + BS_LOCATE_PROTOCOL), gp, 0, &mut iface as *mut u64 as u64) != efi.EFI_SUCCESS || iface == 0 { return None }
+    let mut t = Tpm { p: iface, nonce: nonce, r: [0; 1024], rn: 0 }
+    let mut v: [32]u8 = [0; 32]
+    if !t.pcr(0, &mut v) { return None }
+    Some(t)
+}
+
+impl Tpm {
+    /// コマンドを送って応答を self.r に受ける。rc を返す
+    pub fn run(&mut self, c: &Buf) -> u64 {
+        self.rn = 0
+        let out = &mut self.r as *mut [1024]u8 as u64
+        let r = call5(rd(self.p + TCG2_SUBMIT), self.p, c.n as u64, &c.b as *const [1024]u8 as u64, 1024, out)
+        if r != efi.EFI_SUCCESS { return 0xFFFF_FFFF }
+        let n = tpm.be(&self.r, 2, 4) as usize
+        if n < 10 || n > 1024 { return 0xFFFF_FFFF }
+        self.rn = n
+        tpm.rc(&self.r[0..n])
+    }
+
+    fn resp(&self) -> &[]u8 { &self.r[0..self.rn] }
+
+    pub fn pcr(&mut self, i: u64, out: &mut [32]u8) -> bool {
+        let mut c = Buf.new()
+        tpm.pcr_read(&mut c, i)
+        if self.run(&c) != 0 { return false }
+        tpm.pcr_value(&self.r[0..self.rn], out)
+    }
+
+    /// data（物理アドレス addr、len バイト）のハッシュを PCR pcr に記録し、説明 desc をイベントログに残す
+    pub fn measure(&mut self, pcr: u64, typ: u64, addr: u64, len: u64, desc: &str) -> bool {
+        // EFI_TCG2_EVENT（詰めた構造）：Size(4) | HeaderSize(4)=14 | HeaderVersion(2)=1 | PCRIndex(4) | EventType(4) | Event
+        let d = desc.as_bytes()
+        let mut ev: [128]u8 = [0; 128]
+        let n = if d.len() > 100 { 100 } else { d.len() }
+        let total = 18 + n
+        put_le(&mut ev, 0, total as u64, 4)
+        put_le(&mut ev, 4, 14, 4)
+        put_le(&mut ev, 8, 1, 2)
+        put_le(&mut ev, 10, pcr, 4)
+        put_le(&mut ev, 14, typ, 4)
+        let mut i = 0
+        while i < n { ev[18 + i] = d[i]; i += 1 }
+        call5(rd(self.p + TCG2_HASH_LOG_EXTEND), self.p, 0, addr, len, &ev as *const [128]u8 as u64) == efi.EFI_SUCCESS
+    }
+
+    /// 封印のポリシー（PCR 0・2・4・7・8 の今の値での PolicyPCR）の policyDigest
+    pub fn seal_policy(&mut self) -> Option[[32]u8] {
+        let mut vals: [160]u8 = [0; 160]
+        let mut k = 0
+        while k < 5 {
+            let mut v: [32]u8 = [0; 32]
+            if !self.pcr(tpm.SEAL_PCRS[k], &mut v) { return None }
+            let mut j = 0
+            while j < 32 { vals[k * 32 + j] = v[j]; j += 1 }
+            k += 1
+        }
+        let pd = sha256.hash(&vals)
+        let mut c = Buf.new()
+        tpm.policy_pcr_prefix(&mut c, tpm.pcr_mask(&tpm.SEAL_PCRS))
+        // policyDigest = H(0^32 || CC_PolicyPCR || pcrs || H(PCR の値の連結))
+        let mut m: [96]u8 = [0; 96]
+        let mut i = 0
+        while i < c.n { m[32 + i] = c.b[i]; i += 1 }
+        let mut j = 0
+        while j < 32 { m[32 + c.n + j] = pd[j]; j += 1 }
+        Some(sha256.hash(&m[0..32 + c.n + 32]))
+    }
+
+    /// ポリシーのセッションを始めて PolicyPCR を満たす。できなければ 0
+    pub fn policy_session(&mut self) -> u64 {
+        let mut nonce: [16]u8 = [0; 16]
+        let mut i = 0
+        while i < 16 { nonce[i] = (self.nonce >> (8 * (i as u64 % 8))) as u8 ^ (i as u8); i += 1 }
+        let mut c = Buf.new()
+        tpm.start_policy_session(&mut c, &nonce)
+        if self.run(&c) != 0 { return 0 }
+        let s = tpm.session_handle(self.resp())
+        if s == 0 { return 0 }
+        tpm.policy_pcr(&mut c, s, tpm.pcr_mask(&tpm.SEAL_PCRS))
+        if self.run(&c) != 0 { self.flush(s); return 0 }
+        s
+    }
+
+    pub fn flush(&mut self, h: u64) {
+        let mut c = Buf.new()
+        tpm.flush_context(&mut c, h)
+        self.run(&c);
+    }
+
+    /// NV があれば属性を返す
+    pub fn nv_attrs(&mut self, index: u64) -> Option[u64] {
+        let mut c = Buf.new()
+        tpm.nv_read_public(&mut c, index)
+        if self.run(&c) != 0 { return None }
+        tpm.nv_public_attrs(self.resp())
+    }
+
+    pub fn nv_define(&mut self, index: u64, attrs: u64, policy: &[]u8, size: u64) -> u64 {
+        let mut c = Buf.new()
+        tpm.nv_define(&mut c, index, attrs, policy, size)
+        self.run(&c)
+    }
+
+    /// ポリシー（policy = true）か空のパスワードで NV を読む。rc を返す
+    pub fn nv_read(&mut self, index: u64, policy: bool, out: &mut []u8) -> u64 {
+        let s = if policy { self.policy_session() } else { 0 }
+        if policy && s == 0 { return tpm.RC_POLICY_FAIL }
+        let mut c = Buf.new()
+        tpm.nv_read(&mut c, index, s, out.len() as u64, 0)
+        let rc = self.run(&c)
+        let mut res: u64 = rc
+        if rc == 0 {
+            res = match tpm.nv_data(self.resp()) {
+                Some((at, n)) => {
+                    if n != out.len() { 0xFFFF_FFFF } else {
+                        let mut i = 0
+                        while i < n { out[i] = self.r[at + i]; i += 1 }
+                        0
+                    }
+                }
+                None => 0xFFFF_FFFF
+            }
+        }
+        // セッションを閉じる（応答の入れ物を使うので、読んだ後に）
+        if s != 0 { self.flush(s) }
+        res
+    }
+
+    pub fn nv_write(&mut self, index: u64, policy: bool, data: &[]u8) -> u64 {
+        let s = if policy { self.policy_session() } else { 0 }
+        if policy && s == 0 { return tpm.RC_POLICY_FAIL }
+        let mut c = Buf.new()
+        tpm.nv_write(&mut c, index, s, data, 0)
+        let rc = self.run(&c)
+        if s != 0 { self.flush(s) }
+        rc
+    }
+
+    pub fn nv_write_lock(&mut self, index: u64) -> u64 {
+        let s = self.policy_session()
+        if s == 0 { return tpm.RC_POLICY_FAIL }
+        let mut c = Buf.new()
+        tpm.nv_write_lock(&mut c, index, s)
+        let rc = self.run(&c)
+        self.flush(s)
+        rc
+    }
+
+    pub fn random(&mut self, out: &mut [32]u8) -> bool {
+        let mut c = Buf.new()
+        tpm.get_random(&mut c, 32)
+        if self.run(&c) != 0 { return false }
+        match tpm.random_data(self.resp()) {
+            Some((at, n)) => {
+                if n != 32 { return false }
+                let mut i = 0
+                while i < 32 { out[i] = self.r[at + i]; i += 1 }
+                true
+            }
+            None => false
+        }
+    }
+}
+
+fn put_le(b: &mut [128]u8, at: usize, v: u64, n: usize) {
+    let mut i = 0
+    while i < n { b[at + i] = (v >> (8 * i as u64)) as u8; i += 1 }
+}
+
+fn le8(b: &[8]u8) -> u64 {
+    let mut v: u64 = 0
+    let mut i = 0
+    while i < 8 { v |= (b[i] as u64) << (8 * i as u64); i += 1 }
+    v
+}
+
+/// 計測ブート：カーネル・initrd・署名ファイルを PCR 9 に記録する
+pub fn measure_images(t: &mut Tpm, k: (u64, u64), i: (u64, u64), s: (u64, u64)) -> bool {
+    let (ka, kl) = k
+    let (ia, il) = i
+    let (sa, sl) = s
+    let a = t.measure(tpm.PCR_IMAGES, EV_IPL, ka, kl, "kura: kernel.elf")
+    let b = t.measure(tpm.PCR_IMAGES, EV_IPL, ia, il, "kura: initrd.img")
+    let c = t.measure(tpm.PCR_IMAGES, EV_IPL, sa, sl, "kura: boot.sig")
+    a && b && c
+}
+
+/// 版の巻き戻しの検知。TPM が覚えている最大の版より古ければ false（起動を拒否する）。新しければ記録を進める
+pub fn check_version(t: &mut Tpm, version: u64, policy: &[32]u8) -> (bool, u64) {
+    let idx = tpm.NV_IMAGE_VERSION
+    let attrs = tpm.NV_POLICYREAD | tpm.NV_POLICYWRITE | tpm.NV_NO_DA
+    if t.nv_attrs(idx).is_none() {
+        let rc = t.nv_define(idx, attrs, policy, 8)
+        if rc != 0 { serial.puts("KURA-BOOT: TPM: cannot create the image version record (rc "); serial.hex(rc); serial.puts(")\n"); return (true, 0) }
+    }
+    let mut cur: [8]u8 = [0; 8]
+    let rc = t.nv_read(idx, true, &mut cur)
+    // まだ書いていない記録は 0 とみなす
+    let stored = if rc == 0 { le8(&cur) } else if tpm.rc_base(rc) == tpm.RC_NV_UNINITIALIZED { 0 } else {
+        serial.puts("KURA-BOOT: TPM: cannot read the image version record (rc ")
+        serial.hex(rc)
+        serial.puts(")\n")
+        return (true, 0)
+    }
+    if version < stored { return (false, stored) }
+    if version > stored || rc != 0 {
+        let mut nv: [8]u8 = [0; 8]
+        let mut i = 0
+        while i < 8 { nv[i] = (version >> (8 * i as u64)) as u8; i += 1 }
+        let w = t.nv_write(idx, true, &nv)
+        if w != 0 { serial.puts("KURA-BOOT: TPM: cannot update the image version record (rc "); serial.hex(w); serial.puts(")\n") }
+    }
+    (true, stored)
+}
+
+/// 機械の秘密を TPM から取り出す（なければ file_key か TPM の乱数で作って封印する）。戻り値は Handoff.tpm に加える旗
+pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], policy: &[32]u8, out: &mut [32]u8) -> u64 {
+    let idx = tpm.NV_MACHINE_KEY
+    match t.nv_attrs(idx) {
+        Some(a) => {
+            if a & tpm.NV_WRITTEN == 0 {
+                serial.puts("KURA-BOOT: TPM: the sealed machine key was never written; storage is unavailable\n")
+                return boot.TPM_KEY_REFUSED
+            }
+            let rc = t.nv_read(idx, true, out)
+            if rc != 0 {
+                serial.puts("KURA-BOOT: TPM refused to unseal the machine key (rc ")
+                serial.hex(rc)
+                serial.puts("): firmware or boot loader differs from the sealed state; storage is unavailable\n")
+                return boot.TPM_KEY_REFUSED
+            }
+            if file_key.is_some() {
+                serial.puts("KURA-BOOT: TPM: the machine key is sealed in the TPM; \\kura\\machine.key on the ESP is ignored (remove it)\n")
+            }
+            serial.puts("KURA-BOOT: TPM: machine key unsealed (PCR 0, 2, 4, 7, 8 match)\n")
+            boot.TPM_KEY_SEALED
+        }
+        None => {
+            // 初回：ESP の鍵（なければ TPM の乱数）を封印する
+            let from_file = match file_key {
+                Some((a, l)) => {
+                    if l >= 32 {
+                        let mut i: u64 = 0
+                        // SAFETY: a..a+l はブートローダが読み込んだファイルの領域
+                        while i < 32 { out[i as usize] = unsafe { *((a + i) as *const u8) }; i += 1 }
+                        true
+                    } else { false }
+                }
+                None => false
+            }
+            if !from_file && !t.random(out) { serial.puts("KURA-BOOT: TPM: GetRandom failed\n"); return 0 }
+            let attrs = tpm.NV_POLICYREAD | tpm.NV_POLICYWRITE | tpm.NV_WRITEDEFINE | tpm.NV_NO_DA
+            let mut rc = t.nv_define(idx, attrs, policy, 32)
+            if rc == 0 { rc = t.nv_write(idx, true, out) }
+            if rc == 0 { rc = t.nv_write_lock(idx) }
+            if rc != 0 {
+                serial.puts("KURA-BOOT: TPM: sealing the machine key failed (rc ")
+                serial.hex(rc)
+                serial.puts(")\n")
+                return if from_file { 0 } else { boot.TPM_KEY_REFUSED }
+            }
+            serial.puts(if from_file { "KURA-BOOT: TPM: machine key from \\kura\\machine.key sealed to PCR 0, 2, 4, 7, 8 (write-locked)\n" } else { "KURA-BOOT: TPM: new machine key from the TPM's RNG sealed to PCR 0, 2, 4, 7, 8 (write-locked)\n" })
+            boot.TPM_KEY_SEALED | boot.TPM_KEY_PROVISIONED
+        }
+    }
+}
+
+/// /data の単調カウンタを用意する（なければ作る。空のパスワード：進めるのは TPM を持つ TPM サーバだけ）
+pub fn disk_counter(t: &mut Tpm) -> bool {
+    if t.nv_attrs(tpm.NV_DISK_COUNTER).is_some() { return true }
+    let attrs = tpm.NV_COUNTER | tpm.NV_AUTHWRITE | tpm.NV_AUTHREAD | tpm.NV_NO_DA
+    let e: [0]u8 = []
+    let rc = t.nv_define(tpm.NV_DISK_COUNTER, attrs, &e, 8)
+    if rc != 0 { serial.puts("KURA-BOOT: TPM: cannot create the disk counter (rc "); serial.hex(rc); serial.puts(")\n") }
+    rc == 0
+}
+
+/// ブートローダの終わりを PCR 8 に記録する（以後、封印した鍵と版の記録は読み書きできない）
+pub fn cap(t: &mut Tpm) -> bool {
+    let msg = "kura: boot loader done"
+    t.measure(tpm.PCR_CAP, EV_SEPARATOR, msg.as_bytes().as_ptr() as u64, msg.len() as u64, msg)
+}

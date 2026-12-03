@@ -65,6 +65,9 @@ pub struct ServerInfo {
     /// 機械の秘密（policy の machine_key = true のサーバ、つまり鍵管理サーバだけ。それ以外は 0）
     pub has_machine_key: u64
     pub machine_key: [32]u8
+    /// TPM の状態（kura_abi.boot.TPM_* の旗）。policy の tpm = true のサーバには、TPM のレジスタ（locality 0）が DEV_VA にある
+    pub tpm: u64
+    pub tpm_regs: u64
 }
 /// PCI デバイスの BAR をマップする位置（BAR i は DEV_VA + i × 1 MiB）
 pub const DEV_VA: u64 = 0x0000_7FFC_0000_0000

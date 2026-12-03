@@ -3,12 +3,14 @@
 //!   2. 署名（Ed25519）とハッシュ（SHA-256）を検証し、古い版を拒否する（SR-07、T-09）
 //!   3. カーネルを乱数で選んだ位置に置いて再配置し（KASLR、SR-04）、物理メモリの写像の位置も乱数で決める（詳細設計書 6.4）
 //!   4. W^X のページテーブルを作り、ブートサービスを終えてカーネルへ移る
-//! TPM の PCR への計測とモノトニックカウンタは、この試作版では MIN_IMAGE_VERSION との比較で代える（README 参照）。
+//!   5. TPM があれば（boot/src/tpm.tsr）：イメージを PCR 9 に記録し、版の巻き戻しを TPM の記録で拒否し、
+//!      TPM に封印した機械の秘密を取り出し、最後に PCR 8 へ「終わり」を記録する（SR-07・SR-08）
 
 use kura_boot.efi
 use kura_boot.efi.{Efi, rd, wr, call2, call3, call5}
 use kura_boot.serial
 use kura_boot.pubkey
+use kura_boot.tpm
 use kura_abi.boot
 use kura_abi.boot.{Handoff, MemRegion, le64}
 use kura_abi.elf
@@ -221,6 +223,39 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     serial.dec(version)
     serial.puts("\n")
 
+    // ---- 2b. TPM：計測ブート・版の巻き戻しの検知・鍵の封印（SR-07・SR-08） ----
+    let mut tpm_flags: u64 = 0
+    let mut tkey: [32]u8 = [0; 32]
+    match tpm.open(&e, random()) {
+        Some(t0) => {
+            let mut t = t0
+            tpm_flags |= boot.TPM_PRESENT
+            if tpm.measure_images(&mut t, (kaddr, klen), (iaddr, ilen), (saddr, slen)) {
+                tpm_flags |= boot.TPM_MEASURED
+                serial.puts("KURA-BOOT: TPM: kernel, initrd and boot.sig measured into PCR 9\n")
+            } else {
+                serial.puts("KURA-BOOT: TPM: measuring into PCR 9 failed\n")
+            }
+            match t.seal_policy() {
+                Some(pol) => {
+                    let (ok, stored) = tpm.check_version(&mut t, version, &pol)
+                    if !ok {
+                        serial.puts("KURA-BOOT: TPM has seen image version ")
+                        serial.dec(stored)
+                        serial.puts("\n")
+                        refuse("image version is older than the version recorded in the TPM (rollback)")
+                    }
+                    tpm_flags |= boot.TPM_VERSION_CHECKED
+                    tpm_flags |= tpm.machine_key(&mut t, mkey, &pol, &mut tkey)
+                    if tpm.disk_counter(&mut t) { tpm_flags |= boot.TPM_DISK_COUNTER }
+                }
+                None => serial.puts("KURA-BOOT: TPM: cannot read the PCRs\n")
+            }
+            if tpm.cap(&mut t) { tpm_flags |= boot.TPM_CAPPED } else { refuse("cannot extend PCR 8 to close the TPM secrets") }
+        }
+        None => serial.puts("KURA-BOOT: no TPM (TCG2 protocol not found); no measured boot, key from \\kura\\machine.key\n")
+    }
+
     // ---- 3. カーネルの配置と再配置（KASLR） ----
     let el = match elf.parse(kimg) { Some(x) => x, None => refuse("kernel is not an x86-64 ELF") }
     let mut vmin: u64 = 0xFFFF_FFFF_FFFF_FFFF
@@ -348,7 +383,19 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     h.random_seed = random()
     h.verified = 3
     h.image_version = version
-    match mkey {
+    h.tpm = tpm_flags
+    if tpm_flags & boot.TPM_PRESENT != 0 {
+        // TPM があれば、鍵は TPM に封印したものだけを使う（ESP のファイルの写しは消す）
+        if tpm_flags & boot.TPM_KEY_SEALED != 0 {
+            let mut q = 0
+            while q < 32 { h.machine_key[q] = tkey[q]; tkey[q] = 0; q += 1 }
+            h.has_machine_key = 1
+        }
+        match mkey {
+            Some((ma, ml)) => { let mut z: u64 = 0; while z < ml { efi.wr8(ma + z, 0); z += 1 } }
+            None => {}
+        }
+    } else { match mkey {
         Some((ma, ml)) => {
             if ml >= 32 {
                 let mb = bytes(ma, 32)
@@ -361,7 +408,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
             }
         }
         None => serial.puts("KURA-BOOT: no machine key (\\kura\\machine.key); encrypted storage is unavailable\n")
-    }
+    } }
     efi.guid(gp, 0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81])
     // EFI_ACPI_20_TABLE_GUID（RSDP、MADT からコアの一覧を得るのに使う）
     h.rsdp_phys = e.config_table(gp)

@@ -260,6 +260,8 @@ pub struct BootInfo {
     /// 機械の秘密（Handoff から写す。root task は policy の machine_key = true のサーバにだけ渡す）
     pub has_machine_key: u64
     pub machine_key: [32]u8
+    /// TPM の状態（kura_abi.boot.TPM_* の旗。ブートローダが決める）
+    pub tpm: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------
@@ -389,6 +391,18 @@ pub const BLKDRV_MAX_BLOCKS: u64 = 16
 /// DMA 用メモリの配置：virtqueue（ページ 0・1）、要求のヘッダと状態（ページ 2）、データ（ページ 3 から 16 ページ）
 pub const BLKDRV_DATA_OFF: u64 = 3 * 4096
 pub const BLKDRV_DMA_PAGES: u64 = 19
+// TPM サーバ（servers/tpm、SR-07・SR-08）：TPM のレジスタを持つ唯一のサーバ。
+//   PcrRead   MR0 PCR の番号 → IPC バッファに SHA-256 の値（32 バイト）、MR1 = 32
+//   Counter   → MR1 /data の単調カウンタの値、MR2 まだ一度も進めていなければ 1
+//   Advance   カウンタを 1 進める → MR1 新しい値（badge に TPM_BADGE_COUNTER が要る）
+//   Status    → MR1 TPM の状態（kura_abi.boot.TPM_*）、MR2 送ったコマンドの数、MR3 失敗の数
+pub const TPM_PCR_READ: u64 = 0x800
+pub const TPM_COUNTER: u64 = 0x801
+pub const TPM_ADVANCE: u64 = 0x802
+pub const TPM_STATUS: u64 = 0x803
+pub const TPM_BADGE_COUNTER: u64 = 1
+/// TPM_STATUS の MR1 に TPM サーバが加える旗：封印した鍵を PolicyPCR で読もうとして TPM に拒まれた（PCR 8 が閉じている）
+pub const TPM_SEALED_CLOSED: u64 = 0x100
 pub const ROOT_EXIT: u64 = 0x600
 /// root task への問い合わせ：サーバの再起動回数（結合テスト T-05 用）
 pub const ROOT_STATUS: u64 = 0x601

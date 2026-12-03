@@ -301,6 +301,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.has_machine_key = if p.machine_key { bi().has_machine_key } else { 0 }
     let mut mk = 0
     while mk < 32 { info.machine_key[mk] = if p.machine_key { bi().machine_key[mk] } else { 0 }; mk += 1 }
+    info.tpm = bi().tpm
+    info.tpm_regs = if p.tpm && g.mmio { g.bar_va[0] } else { 0 }
     let mut q = 0
     while q < p.ncaps {
         if eq(p.caps[q].kind, "shared") {
@@ -348,8 +350,10 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
             b.map(d, g.page_va[k], kura_abi.MAP_RW)
             k += 1
         }
-        check(inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, g.vector, cn, server.S_IRQ), "irq get")
-        dev.bus_master(g, true)
+        if !g.mmio {
+            check(inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, g.vector, cn, server.S_IRQ), "irq get")
+            dev.bus_master(g, true)
+        }
     }
     // DMA 用のメモリ（root が持ち続け、再起動のたびに同じページを渡す）
     let mut k3: u64 = 0
@@ -520,6 +524,19 @@ extern "C" fn _start(bootinfo: u64) -> ! {
                 g.dma_slot[g.ndma as usize] = s
                 g.dma_pa[g.ndma as usize] = inv.frame_address(s)
                 g.ndma += 1
+            }
+        }
+        if sp.tpm {
+            // SAFETY: root task は単一スレッド
+            let g = unsafe { &mut GRANTS[i as usize] }
+            if bi().tpm & boot.TPM_PRESENT != 0 && dev.grant_tpm(g) {
+                io.puts("root: TPM registers (locality 0, 0xfed40000) -> ")
+                io.put_bytes(sp.name)
+                io.puts("\n")
+            } else {
+                io.puts("root: no TPM for ")
+                io.put_bytes(sp.name)
+                io.puts("\n")
             }
         }
         if sp.pci_vendor != 0 {

@@ -6,6 +6,8 @@
   python3 tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
   python3 tools/kura.py test-numa        # 4 コア・2 NUMA ノードで結合テストと NUMA の配置の検査を行う（T-13）
   python3 tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
+  python3 tools/kura.py test-tpm-seal    # 封印した鍵：ESP の鍵なしで読めること、ブートローダを変えると TPM が出さないこと
+  python3 tools/kura.py test-rollback    # ディスク全体を古い写しに戻すと検知すること、古い版のイメージを拒むこと（TPM）
 
 QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
 
@@ -42,10 +44,10 @@ def machine_key():
             f.write(os.urandom(32))
         os.chmod(MACHINE_KEY, 0o600)
     return open(MACHINE_KEY, "rb").read()[:32]
-IMAGE_VERSION = 1
+IMAGE_VERSION = int(os.environ.get("KURA_IMAGE_VERSION", "1"))
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
+            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("tpm.elf", "servers/tpm"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
 
 
@@ -199,9 +201,40 @@ DISK = os.path.join(BUILD, "disk.img")
 DISK_MIB = 64
 
 
+TPM_DIR = os.path.join(BUILD, "tpm")
+
+
+def use_tpm():
+    """TPM（swtpm）を付けるか。KURA_TPM=0 で外す"""
+    return os.environ.get("KURA_TPM", "1") != "0" and shutil.which("swtpm") is not None
+
+
+def new_tpm():
+    """TPM を工場出荷の状態に戻す（封印した鍵・版の記録・ディスクのカウンタを消す）"""
+    shutil.rmtree(TPM_DIR, ignore_errors=True)
+
+
+def start_swtpm():
+    """swtpm（TPM 2.0 のエミュレータ）を起動し、QEMU に渡す引数を返す。状態は build/tpm に残る（再起動をまたぐ）"""
+    if not use_tpm():
+        return [], None
+    os.makedirs(TPM_DIR, exist_ok=True)
+    sock = os.path.join(TPM_DIR, "swtpm.sock")
+    if os.path.exists(sock):
+        os.unlink(sock)
+    p = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + TPM_DIR, "--ctrl", "type=unixio,path=" + sock,
+                          "--terminate"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        if os.path.exists(sock):
+            break
+        time.sleep(0.05)
+    return ["-chardev", "socket,id=chrtpm,path=" + sock, "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-tis,tpmdev=tpm0"], p
+
+
 def new_disk():
-    """/data のディスク（空の 64 MiB。最初の起動でファイルサーバが KuraFS を作る）"""
+    """/data のディスク（空の 64 MiB。最初の起動でファイルサーバが KuraFS を作る）。TPM も新しくする（ディスクのカウンタはディスクと対）"""
     os.makedirs(BUILD, exist_ok=True)
+    new_tpm()
     with open(DISK, "wb") as f:
         f.truncate(DISK_MIB * 1024 * 1024)
 
@@ -227,7 +260,7 @@ def decrypt_disk(raw):
     magic, ver, p, n, js, jn, hls, nhl, ms, nm, ds, gen = struct.unpack_from("<12Q", raw, 0)
     if magic != 0x3154_4C42_4152_554B:
         return None, ["DISK-CHECK: FAIL no block-server header"]
-    if not hm.compare_digest(mac_of(mac, raw[0:128]), raw[128:160]):
+    if not hm.compare_digest(mac_of(mac, raw[0:136]), raw[136:168]):
         return None, ["DISK-CHECK: FAIL header MAC mismatch"]
     jcount = struct.unpack_from("<Q", raw, js * 4096 + 16)[0]
     hl = raw[hls * 4096:(hls + nhl) * 4096]
@@ -498,6 +531,8 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + net_args() + list(extra)
+    tpm_args, tpm_proc = start_swtpm()
+    cmd += tpm_args
     if os.path.exists("/dev/kvm"):
         cmd[1:1] = ["-enable-kvm"]
     start_echo_servers()
@@ -535,8 +570,38 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
     finally:
         p.wait()
         timer.cancel()
+        if tpm_proc is not None:
+            try:
+                tpm_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                tpm_proc.kill()
     # isa-debug-exit：書いた値 v に対して終了コード (v << 1) | 1
     return p.returncode, out.decode("utf-8", "replace") + "\n" + "\n".join(host_lines)
+
+
+def pcr9_check(out):
+    """ゲストが読んだ PCR 9 を、ESP のカーネル・initrd・署名ファイルの SHA-256 から計算した値と比べる（計測ブート、SR-08）"""
+    import re
+    m = re.search(r"KTEST: TPM PCR9 ([0-9a-f]{64})", out)
+    if not m:
+        return ["TPM-CHECK: FAIL no PCR 9 value from the guest"]
+    pcr = bytes(32)
+    for f in ("kernel.elf", "initrd.img", "boot.sig"):
+        d = hashlib.sha256(open(os.path.join(BUILD, "esp", "kura", f), "rb").read()).digest()
+        pcr = hashlib.sha256(pcr + d).digest()
+    if m.group(1) != pcr.hex():
+        return ["TPM-CHECK: FAIL PCR 9 %s, expected %s" % (m.group(1), pcr.hex())]
+    return ["TPM-CHECK: PASS PCR 9 = SHA-256 chain of kernel.elf, initrd.img, boot.sig (%s..)" % pcr.hex()[:16]]
+
+
+def patch_loader():
+    """ブートローダの 1 バイト（起動時の表示の文字）を変える：別のブートローダを模す（PCR 4 が変わる）"""
+    p = os.path.join(BUILD, "esp", "EFI", "BOOT", "BOOTX64.EFI")
+    b = bytearray(open(p, "rb").read())
+    i = b.find(b"Kura boot loader")
+    assert i >= 0
+    b[i + 15] = ord("R")
+    open(p, "wb").write(bytes(b))
 
 
 def main():
@@ -555,8 +620,12 @@ def main():
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         dc = disk_check()
         print("\n".join(dc))
+        if use_tpm():
+            dc += pcr9_check(out)
+            print(dc[-1])
         ok = ("KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
-              and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out)
+              and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
+              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "test-numa":
@@ -598,6 +667,61 @@ def main():
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "1200")))
         ok = "FUZZ: PASS" in out and "LFUZZ: done" in out and "PANIC" not in out.upper().replace("ON_PANIC", "")
         print("\nkura: fuzzing", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-tpm-seal":
+        # SR-07：1 回目に ESP の鍵を TPM に封印する。2 回目は ESP に鍵がなくても /data を読める（鍵は TPM から）。
+        # 3 回目はブートローダを 1 バイト変えて起動する：PCR 4 が違うので TPM は鍵を出さず、ESP に鍵があっても使わない
+        if not use_tpm():
+            sys.exit("kura: test-tpm-seal needs swtpm")
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        rc1, out1 = qemu(timeout=t)
+        os.unlink(os.path.join(BUILD, "esp", "kura", "machine.key"))
+        print("\nkura: removed \\kura\\machine.key from the ESP")
+        rc2, out2 = qemu(timeout=t)
+        open(os.path.join(BUILD, "esp", "kura", "machine.key"), "wb").write(machine_key())
+        patch_loader()
+        print("\nkura: put \\kura\\machine.key back and changed one byte of the boot loader")
+        rc3, out3 = qemu(timeout=t)
+        ok = ("machine key from \\kura\\machine.key sealed" in out1 and "KTEST: ALL PASSED" in out1
+              and "machine key unsealed" in out2 and "KTEST: F-0 PASS" in out2 and "KTEST: ALL PASSED" in out2
+              and "TPM refused to unseal the machine key" in out3 and "storage is unavailable" in out3
+              and "KTEST: F-0 PASS" not in out3)
+        print("\nkura: TPM key sealing", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-rollback":
+        # SR-08：(1) ディスク全体を前の起動の後の写しに戻すと、ブロックサーバが TPM のカウンタとの違いで検知する。
+        # (2) 版 2 のイメージで起動した後、版 1 のイメージはブートローダが拒む（TPM の記録）
+        if not use_tpm():
+            sys.exit("kura: test-rollback needs swtpm")
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        rc1, out1 = qemu(timeout=t)
+        old = DISK + ".old"
+        shutil.copy(DISK, old)
+        rc2, out2 = qemu(timeout=t)
+        shutil.copy(old, DISK)
+        os.unlink(old)
+        print("\nkura: replaced the disk with the copy taken after the first boot")
+        rc3, out3 = qemu(timeout=t)
+        disk_ok = ("KTEST: ALL PASSED" in out1 and "KTEST: ALL PASSED" in out2 and "ROLLBACK DETECTED" in out3
+                   and "KTEST: F-0 PASS" not in out3)
+        global IMAGE_VERSION
+        IMAGE_VERSION = 2
+        build()
+        new_disk()
+        rc4, out4 = qemu(timeout=t)
+        IMAGE_VERSION = 1
+        build()
+        print("\nkura: booting image version 1 after version 2")
+        rc5, out5 = qemu(timeout=120)
+        ver_ok = ("image version 2" in out4 and "KTEST: ALL PASSED" in out4
+                  and "older than the version recorded in the TPM" in out5 and "kura: Kura microkernel" not in out5)
+        print("\nkura: disk rollback", "detected" if disk_ok else "NOT detected", "/ image version rollback", "refused" if ver_ok else "NOT refused")
+        ok = disk_ok and ver_ok
+        print("kura: rollback detection", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)
