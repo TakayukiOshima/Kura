@@ -60,6 +60,19 @@ extern "C" fn kura_main(handoff: u64) {
     // NUMA：SRAT を読み、BSP のカーネルデータを BSP のノードのメモリに置いてから、コアの設定を行う
     numa.init(h)
     numa.place_core(h, 0, apic.id())
+    // KPTI：カーネルの最上位の表を CR3 のビット 12 が 0 の位置へ写し（入口はビット 12 でカーネル用・ユーザ用を切り替える）、
+    // ユーザ用の表のひな形と CPU の入口の領域を作る（コアの設定より前）
+    let kpt = match numa.alloc(h, numa.ANY, 11 * 4096) { Some(p) => p, None => panic("no memory for the KPTI page tables") }
+    let kpml4 = if (kpt + 0x9000) & 0x1000 == 0 { kpt + 0x9000 } else { kpt + 0xA000 }
+    let mut e: u64 = 0
+    while e < 512 { phys.wr64(kpml4 + e * 8, phys.rd64(h.pml4_phys + e * 8)); e += 1 }
+    // SAFETY: 単一コア・割込み禁止の起動処理
+    unsafe {
+        vspace.KERNEL_PML4 = kpml4
+        smp.KERNEL_CR3 = kpml4
+    }
+    cpu.write_cr3(kpml4)
+    kura_kernel.arch.kpti.init(h, gdt.idt_va(), kpt)
     gdt.init_core(0)
     // SAFETY: 起動時に BSP だけが実行する。CLEAN_FPU は fxsave に必要な 16 バイト境界の 512 バイトの静的領域
     unsafe {
@@ -90,7 +103,8 @@ extern "C" fn kura_main(handoff: u64) {
     }
     boot.init(h)
     // CR3 を読み直して恒等写像を外した表を有効にする
-    cpu.write_cr3(h.pml4_phys)
+    // SAFETY: 起動時に書かれた値を読む
+    cpu.write_cr3(unsafe { vspace.KERNEL_PML4 })
     console.puts("kura: entering user space\n")
     // SAFETY: root task を実行可能にした。entry.S が次のスレッドを選んで戻る
     unsafe { kura_return_to_user() }

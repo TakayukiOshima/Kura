@@ -517,7 +517,7 @@ def main():
         dc = disk_check()
         print("\n".join(dc))
         ok = ("KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
-              and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc)
+              and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out)
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "test-numa":

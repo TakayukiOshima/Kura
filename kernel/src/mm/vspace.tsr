@@ -52,7 +52,9 @@ pub fn asid_lookup(asid: u64) -> u64 {
 
 /// VSpace を初期化する：ユーザ半分を空にし、カーネル半分（256〜511）をカーネルの表から写す
 pub fn init_vspace(pml4: u64) {
-    phys.zero(pml4, 4096)
+    phys.zero(pml4, 8192)
+    // ユーザ用の表（+4 KiB、KPTI）の上半分：入口のコードと CPU の入口の領域だけ
+    kura_kernel.arch.kpti.init_user_upper(pml4 + 4096)
     // SAFETY: 起動時に一度だけ書かれる
     let k = unsafe { KERNEL_PML4 }
     if k != 0 {
@@ -194,6 +196,8 @@ pub fn map_table(pt_slot: u64, vs: &Cap, vaddr: u64) -> u64 {
         if e & PTE_P == 0 {
             let tpa = p.obj()
             phys.wr64(ep, tpa | PTE_P | PTE_W | PTE_U)
+            // 最上位の表のユーザの半分は、ユーザ用の表（KPTI、+4 KiB）にも同じものを置く
+            if level == 4 { phys.wr64(ep + 4096, tpa | PTE_P | PTE_W | PTE_U) }
             let asid = vs.w1 & 0xFFF
             let c = &mut cte(pt_slot).cap
             c.w0 = (c.w0 & !(63u64 << 48)) | ((level - 1) << 48)
@@ -224,7 +228,10 @@ pub fn unmap_table(pt_slot: u64) -> u64 {
         }
         if table != 0 {
             let ep = table + idx(vaddr, level + 1) * 8
-            if phys.rd64(ep) & ADDR_MASK == p.obj() { phys.wr64(ep, 0) }
+            if phys.rd64(ep) & ADDR_MASK == p.obj() {
+                phys.wr64(ep, 0)
+                if level == 3 { phys.wr64(ep + 4096, 0) }
+            }
         }
         flush(pml4, vaddr)
     }
