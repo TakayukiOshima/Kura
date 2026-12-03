@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Kura の CI（NR-03）。GitHub Actions（.github/workflows/ci.yml）と手元の両方で同じものを動かす。
+#   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号。ファジング 3 種を含む）と unsafe の監査
+#   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・1 コア・2 コア）
+#   tools/ci.sh fuzz         QEMU でのファジング（カーネル・IPC・サーバと Linux 互換レイヤ）
+#   tools/ci.sh all          全部
+# Tsurugi コンパイラは環境変数 TSR、PATH の tsr、../tsurugi/target/release/tsr の順に探す（tools/kura.py と同じ）。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+KURA=$(pwd)
+
+if [ -z "${TSR:-}" ]; then
+    if command -v tsr >/dev/null; then TSR=$(command -v tsr)
+    elif [ -x ../tsurugi/target/release/tsr ]; then TSR=$(cd ../tsurugi/target/release && pwd)/tsr
+    else echo "ci: Tsurugi compiler (tsr) not found; set TSR" >&2; exit 2; fi
+fi
+export TSR
+
+PACKAGES="abi boot compat/linux crypto kernel libos root servers/audit servers/blk servers/drv servers/fs servers/keys
+servers/net servers/vblk servers/vnet tests/fuzz tests/ktest"
+
+unit() {
+    for p in kernel abi crypto; do
+        echo "== tsr test: $p"
+        (cd "$KURA/$p" && "$TSR" test)
+    done
+    echo "== tsr audit: every unsafe site has a SAFETY comment"
+    local bad=0
+    for p in $PACKAGES; do
+        local out
+        out=$(cd "$KURA/$p" && "$TSR" audit 2>&1) || { echo "$out"; echo "ci: tsr audit failed in $p" >&2; bad=1; continue; }
+        # 「N unsafe site(s), M with a SAFETY comment」で N != M なら不合格
+        if echo "$out" | grep -E '^[a-z_]+: [0-9]+ unsafe site' | awk '{ if ($2 != $5) bad=1 } END { exit bad }'; then :; else
+            echo "$out" | grep -E 'unsafe site'
+            echo "ci: unsafe without SAFETY comment in $p" >&2; bad=1
+        fi
+    done
+    return $bad
+}
+
+integration() {
+    python3 tools/kura.py test
+    for i in 1 2 3; do python3 tools/kura.py test-numa; done
+    python3 tools/kura.py test-persist
+    python3 tools/kura.py test-tamper
+    python3 tools/kura.py test-unsigned
+    KURA_SMP=1 python3 tools/kura.py test
+    KURA_SMP=2 python3 tools/kura.py test
+}
+
+fuzz() {
+    python3 tools/kura.py test-fuzz
+}
+
+case "${1:-all}" in
+    unit) unit ;;
+    integration) integration ;;
+    fuzz) fuzz ;;
+    all) unit; integration; fuzz ;;
+    *) echo "usage: tools/ci.sh [unit|integration|fuzz|all]" >&2; exit 2 ;;
+esac
+echo "ci: ${1:-all} PASSED"

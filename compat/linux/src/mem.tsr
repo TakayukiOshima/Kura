@@ -107,6 +107,7 @@ pub fn free_page(va: u64) {
 /// [addr, addr+len) のページの権限を変える。W と X の同時指定は EACCES
 pub fn protect(addr: u64, len: u64, prot: u64) -> i64 {
     if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 { return -13 }
+    if bad_range(addr, len) { return -12 }
     let mut va = addr & !0xFFF
     while va < addr + len {
         match find(va) {
@@ -125,10 +126,13 @@ pub fn protect(addr: u64, len: u64, prot: u64) -> i64 {
     0
 }
 
+/// [addr, addr+len) がユーザの空間に収まらない（足すと桁あふれするものも含む）
+fn bad_range(addr: u64, len: u64) -> bool { len > kura_abi.USER_MAX || addr > kura_abi.USER_MAX - len }
+
 /// [addr, addr+len) がアプリのメモリとして読める（write なら書ける）か
 pub fn ok(addr: u64, len: u64, write: bool) -> bool {
     if len == 0 { return true }
-    if addr == 0 || addr > kura_abi.USER_MAX - len { return false }
+    if addr == 0 || len > kura_abi.USER_MAX || addr > kura_abi.USER_MAX - len { return false }
     let mut va = addr & !0xFFF
     while va < addr + len {
         match find(va) {
@@ -210,8 +214,10 @@ pub fn brk(want: u64) -> u64 {
 /// 匿名の mmap：新しい範囲に prot のゼロのページを作る
 pub fn mmap_anon(len: u64, prot: u64) -> i64 {
     if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 { return -13 }
+    if len == 0 { return -22 }
+    // 表に入る数より多いページは作れない
+    if len > (NP as u64) * 4096 { return -12 }
     let n = (len + 0xFFF) & !0xFFF
-    if n == 0 { return -22 }
     // SAFETY: 同上
     let base = unsafe { MMAP_NEXT }
     let mut va = base
@@ -225,7 +231,18 @@ pub fn mmap_anon(len: u64, prot: u64) -> i64 {
 }
 
 pub fn munmap(addr: u64, len: u64) -> i64 {
-    if addr & 0xFFF != 0 { return -22 }
+    if addr & 0xFFF != 0 || bad_range(addr, len) { return -22 }
+    if len / 4096 > NP as u64 {
+        // 大きな範囲：表の中の、範囲に入るページだけを外す
+        let mut i: usize = 0
+        while i < NP {
+            // SAFETY: 互換レイヤは単一スレッド
+            let v = unsafe { PVA[i] }
+            if v > 1 && v >= addr && v < addr + len { free_page(v) }
+            i += 1
+        }
+        return 0
+    }
     let mut va = addr
     while va < addr + len {
         free_page(va)

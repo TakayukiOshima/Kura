@@ -116,15 +116,54 @@ def big_file():
     return bytes((i * 7 + (i >> 9)) % 251 for i in range(256 * 1024))
 
 
-def build(tamper=False):
+FUZZ_SERVER = """
+# ファジング（tools/kura.py test-fuzz だけ）：syscall・invocation・IPC を乱数で出す。結合テスト（ktest）の代わりに動く
+[[server]]
+name = "fuzz"
+image = "fuzz.elf"
+priority = 100
+budget_us = 8000
+period_us = 10000
+memory_mib = 16
+core = 3
+test_privileges = true
+caps = [
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3003 },
+  { to = "net",   kind = "endpoint", rights = "W", badge = 0 },
+  { to = "keys",  kind = "endpoint", rights = "W", badge = 1 },
+  { to = "audit", kind = "endpoint", rights = "W", badge = 99 },
+  { to = "root",  kind = "endpoint", rights = "W" },
+  { to = "linux", kind = "endpoint", rights = "W" },
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x1001 },
+]
+"""
+
+
+def fuzz_policy(text):
+    """ファジング用のポリシー：ktest を fuzz に、hello-linux を fuzz-linux に置き換える（他のサーバはそのまま）"""
+    i = text.index('[[server]]\nname = "ktest"')
+    j = text.rfind("\n# ", 0, i)
+    head = text[:j if j > 0 and "[[server]]" not in text[j:i] else i]
+    return head.replace('linux_app = "hello-linux"', 'linux_app = "fuzz-linux"') + FUZZ_SERVER
+
+
+def build(tamper=False, fuzz=False):
     k = key()
     kernel = os.path.join(build_pkg("kernel"), "kura_kernel")
     loader = os.path.join(build_pkg("boot"), "kura_boot.efi")
     files = []
     for name, d in PROGRAMS:
         files.append((name, open(os.path.join(build_pkg(d), "kura_" + os.path.basename(d)), "rb").read()))
+    # ファジングのサーバは毎回ビルドだけする（壊れていないことを確かめる）。initrd に入れるのは test-fuzz のときだけ
+    fuzz_elf = open(os.path.join(build_pkg("tests/fuzz"), "kura_fuzz"), "rb").read()
+    if fuzz:
+        files.append(("fuzz.elf", fuzz_elf))
+        files.append(("fuzz-linux", open(build_linux_test("fuzz"), "rb").read()))
     for name, p in EXTRA:
-        files.append((name, open(os.path.join(KURA, p), "rb").read()))
+        data = open(os.path.join(KURA, p), "rb").read()
+        if fuzz and name == "policy.toml":
+            data = fuzz_policy(data.decode()).encode()
+        files.append((name, data))
     files.append(("hello-linux", open(build_linux_test(), "rb").read()))
     files.append(("httpd-linux", open(build_linux_test("httpd"), "rb").read()))
     files.append(("www/big.bin", big_file()))
@@ -551,6 +590,14 @@ def main():
         ok = ("KTEST: ALL PASSED" in out1 and "integrity check failed: data block was modified (block %d)" % l in out2
               and "KTEST: F-0 PASS" not in out2 and "KTEST: F-0 FAIL" in out2)
         print("\nkura: tamper detection", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-fuzz":
+        # syscall・invocation・IPC と Linux 互換レイヤのファジング（NR-03）
+        build(fuzz=True)
+        new_disk()
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "1200")))
+        ok = "FUZZ: PASS" in out and "LFUZZ: done" in out and "PANIC" not in out.upper().replace("ON_PANIC", "")
+        print("\nkura: fuzzing", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)

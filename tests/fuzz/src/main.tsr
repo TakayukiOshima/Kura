@@ -1,0 +1,336 @@
+//! syscall・invocation・IPC のファジング（NR-03）。tools/kura.py test-fuzz で ktest の代わりに動く。
+//!   - 被験スレッドは自分専用の CSpace（砂場の CNode：Untyped・Endpoint・Notification・Reply・Frame・PageTable・VSpace・TCB・
+//!     SchedContext と、実際のファイル・ネットワーク・鍵管理・監査のサーバへの送信権）だけを持ち、乱数で作った syscall
+//!     （番号・CPtr・ラベル・長さ・MR・IPC バッファ・追加のケイパビリティ・Reply・タイムアウト）を出し続ける
+//!   - 1 回ごとに、砂場を作った Untyped を revoke して全部を壊す（ランダムなオブジェクトの組合せの破棄を試す）
+//!   - 毎回、カーネルが動き続け、どのサーバも異常終了（再起動）せず、ファイルサーバが答えることを確かめる
+//! 被験スレッドが例外を起こすのはカーネルの不具合（レジスタや記憶を壊した）なので失敗とする。
+//! 最後に Linux 互換レイヤのファジング（tests/linux/fuzz.c）の終了を待ち、"FUZZ: PASS" を出して止める。
+
+use kura_libos.{io, sys, inv, server, rt}
+use kura_abi
+use std.intrinsics
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
+
+const CN: u64 = server.S_CNODE
+const VS: u64 = server.S_VSPACE
+const UT: u64 = server.S_UNTYPED
+const CAP_FS: u64 = server.S_POLICY_CAPS
+const CAP_NET: u64 = server.S_POLICY_CAPS + 1
+const CAP_KEYS: u64 = server.S_POLICY_CAPS + 2
+const CAP_AUDIT: u64 = server.S_POLICY_CAPS + 3
+const CAP_ROOT: u64 = server.S_POLICY_CAPS + 4
+const CAP_LINUX: u64 = server.S_POLICY_CAPS + 5
+/// 健全性の確認に使う、被験スレッドとは別の badge のファイルサーバへの送信権
+const CAP_FS_CHECK: u64 = server.S_POLICY_CAPS + 6
+
+const ROUNDS: u64 = 40
+const CALLS: u64 = 2500
+/// 1 回あたりの時間の上限
+const ROUND_NS: u64 = 3_000_000_000
+/// 被験スレッドのスタック・IPC バッファ・進み具合の数
+const V_STACK: u64 = 0x0000_6300_0000_0000
+const V_IPC: u64 = 0x0000_6300_0010_0000
+const V_COUNTER: u64 = 0x0000_6300_0020_0000
+/// 砂場の CNode の大きさ（2^6 = 64 スロット）
+const SBX_BITS: u64 = 6
+
+static mut NEXT: u64 = server.S_FREE
+
+fn slot() -> u64 {
+    // SAFETY: 単一スレッド（被験スレッドはこの関数を使わない）
+    unsafe {
+        let s = NEXT
+        NEXT += 1
+        s
+    }
+}
+
+fn check(e: u64, what: &str) {
+    if e != kura_abi.OK {
+        io.puts("FUZZ: setup failed: ")
+        io.puts(what)
+        io.puts(": ")
+        io.puts(kura_abi.error_name(e))
+        io.puts("\n")
+        sys.halt(1)
+    }
+}
+
+fn new_obj(ut: u64, t: u64, bits: u64) -> u64 {
+    let s = slot()
+    check(inv.retype(ut, t, bits, CN, s, 1), "retype")
+    s
+}
+
+fn map(frame: u64, va: u64) {
+    let mut k = 0
+    loop {
+        let e = inv.frame_map(frame, VS, va, kura_abi.MAP_RW)
+        if e == kura_abi.OK { return }
+        if e != kura_abi.E_FAILED_LOOKUP || k > 3 { check(e, "map") }
+        let pt = new_obj(UT, kura_abi.OBJ_PAGE_TABLE, 0)
+        inv.pt_map(pt, VS, va)
+        k += 1
+    }
+}
+
+fn rd(va: u64) -> u64 {
+    // SAFETY: マップ済みのアドレス
+    unsafe { intrinsics.volatile_load(va as *const u64) }
+}
+fn wr(va: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { intrinsics.volatile_store(va as *mut u64, v) }
+}
+
+fn fnaddr2(f: extern "C" fn(u64, u64)) -> u64 {
+    // SAFETY: 関数ポインタを整数として扱うだけ
+    unsafe { intrinsics.transmute[extern "C" fn(u64, u64), u64](f) }
+}
+
+// ---------------- 被験スレッド ----------------
+
+fn rnd(x: &mut u64) -> u64 {
+    let mut v = *x
+    v ^= v << 13
+    v ^= v >> 7
+    v ^= v << 17
+    *x = v
+    v
+}
+
+/// 意味のありそうな値を多めに混ぜる
+fn word(x: &mut u64) -> u64 {
+    let r = rnd(x)
+    match r % 12 {
+        0 => 0
+        1 => 1
+        2 => rnd(x) % 64
+        3 => rnd(x) % 70
+        4 => if rnd(x) % 2 == 0 { 12 } else { 21 }
+        5 => 0xFFFF_FFFF_FFFF_FFFF
+        6 => 0x0000_7000_0000_0000 + (rnd(x) % 64) * 4096
+        7 => 0x0000_8000_0000_0000
+        8 => rnd(x) % 4
+        9 => (rnd(x) % 16) << 4
+        10 => rnd(x) & 0xFFFF
+        _ => rnd(x)
+    }
+}
+
+/// 砂場の CNode のスロット番号が多め。ときどき範囲の外やガードの合わない値
+fn cptr(x: &mut u64) -> u64 {
+    let r = rnd(x) % 16
+    if r < 13 { rnd(x) % 24 } else if r < 15 { rnd(x) % 128 } else { rnd(x) }
+}
+
+const LABELS: [48]u64 = [
+    0x01, 0x10, 0x11, 0x12, 0x13, 0x14, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x30,
+    0x31, 0x40, 0x41, 0x42, 0x43, 0x44, 0x50, 0x51, 0x52, 0x60, 0x61, 0x62, 0x63, 0x100, 0x102, 0x103,
+    0x104, 0x105, 0x106, 0x109, 0x10A, 0x10B, 0x200, 0x201, 0x202, 0x206, 0x208, 0x209, 0x20A, 0x300, 0x301, 0x400,
+]
+
+extern "C" fn victim(seed: u64, counter: u64) {
+    let mut x = seed | 1
+    loop {
+        // 番号：たいていは本物の syscall（1〜8）、ときどき範囲の外（デバッグ用の 0xFF00〜 は使わない：止める syscall があるため）
+        let num = if rnd(&mut x) % 8 != 0 { 1 + rnd(&mut x) % 8 } else { rnd(&mut x) % 0x40 }
+        let label = if rnd(&mut x) % 6 != 0 { LABELS[(rnd(&mut x) % 48) as usize] } else { rnd(&mut x) & 0xFFFFF }
+        let len = if rnd(&mut x) % 4 != 0 { rnd(&mut x) % 8 } else { rnd(&mut x) % 128 }
+        let tag = if rnd(&mut x) % 16 != 0 { kura_abi.tag(label, len, rnd(&mut x) % 4) } else { rnd(&mut x) }
+        // IPC バッファ（MR4 以降・追加のケイパビリティの CPtr）を乱数で埋める
+        let mut i: u64 = 4
+        while i < 16 {
+            // SAFETY: V_IPC はこのスレッドの IPC バッファ（4 KiB）
+            unsafe { intrinsics.volatile_store((V_IPC + 8 * i) as *mut u64, if i >= 12 { cptr(&mut x) } else { word(&mut x) }) }
+            i += 1
+        }
+        let mut r = sys.Regs.new(num, cptr(&mut x), tag)
+        r.rdx = word(&mut x)
+        r.r8 = word(&mut x)
+        r.r9 = word(&mut x)
+        r.r10 = word(&mut x)
+        r.r12 = cptr(&mut x)
+        // 待つ syscall は短いタイムアウトで（ずっと止まらないように）
+        r.r13 = 1_000_000 + rnd(&mut x) % 4_000_000
+        sys.syscall(&mut r)
+        // SAFETY: V_COUNTER は試験側と共有するページ
+        unsafe { intrinsics.volatile_store(counter as *mut u64, intrinsics.volatile_load(counter as *const u64) + 1) }
+    }
+}
+
+// ---------------- 試験側 ----------------
+
+fn restarts(id: u64) -> u64 { sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [id, 0, 0, 0]).mr(1) }
+
+/// ファイルサーバが答えるか（/srv/www/index.html を開いて読む）
+fn fs_alive() -> bool {
+    let p = "/srv/www/index.html".as_bytes()
+    let n = sys.put_bytes(p)
+    let r = sys.call_timeout(CAP_FS_CHECK, kura_abi.FS_OPEN, sys.words_for(n), [n, 0, 0, 0], 2_000_000_000)
+    if r.err() != kura_abi.OK || r.mr(0) != kura_abi.OK { return false }
+    let h = r.mr(1)
+    let rr = sys.call_timeout(CAP_FS_CHECK, kura_abi.FS_READ, 4, [h, 0, 0, 16], 2_000_000_000)
+    sys.call(CAP_FS_CHECK, kura_abi.FS_CLOSE, 1, [h, 0, 0, 0]);
+    rr.err() == kura_abi.OK && rr.mr(0) == kura_abi.OK && rr.mr(1) > 0
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let seed0 = sys.rdtsc() | 1
+    io.puts("FUZZ: syscall / invocation / IPC fuzzing, seed ")
+    io.hex(seed0)
+    io.puts("\n")
+    // 調べるサーバ（root task から見た番号、policy.toml の順）
+    let watch: [7]u64 = [1, 3, 4, 5, 6, 7, 8]
+    let mut base: [7]u64 = [0; 7]
+    let mut w = 0
+    while w < 7 { base[w] = restarts(watch[w]); w += 1 }
+    // 試験の間ずっと使う物：被験スレッドのスタック・IPC バッファ・数、フォールトを受ける Endpoint と Reply、砂場の元の Untyped
+    let mut k: u64 = 0
+    while k < 2 { let f = new_obj(UT, kura_abi.OBJ_FRAME, 12); map(f, V_STACK - (k + 1) * 4096); k += 1 }
+    let ipcf = new_obj(UT, kura_abi.OBJ_FRAME, 12)
+    map(ipcf, V_IPC)
+    let cf = new_obj(UT, kura_abi.OBJ_FRAME, 12)
+    map(cf, V_COUNTER)
+    let fep = new_obj(UT, kura_abi.OBJ_ENDPOINT, 0)
+    let frep = new_obj(UT, kura_abi.OBJ_REPLY, 0)
+    let u = new_obj(UT, kura_abi.OBJ_UNTYPED, 20)
+    // SAFETY: 単一スレッド（被験者は NEXT に触れない）
+    let per_round_base = unsafe { NEXT }
+    let mut seed = seed0
+    let mut total: u64 = 0
+    let mut faults: u64 = 0
+    let mut bad_nr: u64 = 0
+    let mut stalls: u64 = 0
+    let mut unhealthy: u64 = 0
+    let mut round: u64 = 0
+    while round < ROUNDS {
+        // ---- 砂場を作る（すべて u から：revoke で一度に消える） ----
+        // SAFETY: 単一スレッド
+        unsafe { NEXT = per_round_base }
+        let sbx = new_obj(u, kura_abi.OBJ_CNODE, SBX_BITS)
+        let sbx_g = slot()
+        check(inv.mint(CN, sbx_g, CN, sbx, kura_abi.R_ALL, (64 - SBX_BITS) << 58), "guard")
+        check(inv.copy(sbx, 1, CN, sbx_g, kura_abi.R_ALL), "sandbox self")
+        check(inv.retype(u, kura_abi.OBJ_UNTYPED, 17, sbx, 2, 1), "sandbox untyped")
+        let objs: [10]u64 = [kura_abi.OBJ_ENDPOINT, kura_abi.OBJ_NOTIFICATION, kura_abi.OBJ_REPLY, kura_abi.OBJ_FRAME, kura_abi.OBJ_FRAME,
+                             kura_abi.OBJ_PAGE_TABLE, kura_abi.OBJ_PAGE_TABLE, kura_abi.OBJ_VSPACE, kura_abi.OBJ_TCB, kura_abi.OBJ_SCHED_CONTEXT]
+        let mut o: u64 = 0
+        while o < 10 {
+            let t = objs[o as usize]
+            check(inv.retype(u, t, if t == kura_abi.OBJ_FRAME { 12 } else { 0 }, sbx, 3 + o, 1), "sandbox object")
+            o += 1
+        }
+        // 実際のサーバへの送信権（ファイル：/srv/www と /data の読み書き、ネットワーク：外への接続なし、鍵管理、監査）
+        check(inv.copy(sbx, 13, CN, CAP_FS, kura_abi.R_WRITE), "fs cap")
+        check(inv.copy(sbx, 14, CN, CAP_NET, kura_abi.R_WRITE), "net cap")
+        check(inv.copy(sbx, 15, CN, CAP_KEYS, kura_abi.R_WRITE), "keys cap")
+        check(inv.copy(sbx, 16, CN, CAP_AUDIT, kura_abi.R_WRITE), "audit cap")
+        check(inv.mint(sbx, 17, sbx, 3, kura_abi.R_ALL, 0x55), "badged endpoint")
+        // ---- 被験スレッド ----
+        let vt = new_obj(u, kura_abi.OBJ_TCB, 0)
+        let ff = slot()
+        check(inv.mint(CN, ff, CN, fep, kura_abi.R_WRITE, round + 1), "fault ep")
+        check(inv.tcb_configure(vt, ff, V_IPC, sbx_g, VS, ipcf), "tcb configure")
+        check(inv.tcb_set_priority(vt, server.S_TCB, 90, 90), "priority")
+        let vsc = new_obj(u, kura_abi.OBJ_SCHED_CONTEXT, 0)
+        check(inv.sc_configure(vsc, server.S_SCHED_CONTROLS + server.info().core, 3_000_000, 10_000_000), "sc")
+        check(inv.sc_bind(vsc, vt), "sc bind")
+        wr(V_COUNTER, 0)
+        seed = rnd(&mut seed)
+        check(inv.tcb_write_registers5(vt, true, fnaddr2(victim), V_STACK - 8, seed, V_COUNTER), "start")
+        // ---- 進み具合を見る（例外が来るか、決めた数に達するか、時間切れまで） ----
+        // タイムアウトのない待ち（相手のいない Endpoint への Send など）で止まったら、同じ砂場で新しい乱数から始め直す
+        let mut done: u64 = 0
+        let mut last: u64 = 0
+        let t0 = sys.time_ns()
+        let mut last_t = t0
+        loop {
+            let r = sys.recv_timeout(fep, frep, 10_000_000)
+            if r.err() == kura_abi.OK && r.label() == kura_abi.L_FAULT_BAD_SYSCALL {
+                // 知らない syscall 番号：カーネルは正しく故障として届ける。続けさせる
+                bad_nr += 1
+                sys.reply(frep, 0, 1, [0, 0, 0, 0])
+                continue
+            }
+            if r.err() == kura_abi.OK {
+                faults += 1
+                io.puts("FUZZ: victim fault in round ")
+                io.dec(round)
+                io.puts(" (label ")
+                io.hex(r.label())
+                io.puts(", addr ")
+                io.hex(r.mr(0))
+                io.puts(", rip ")
+                io.hex(r.mr(2))
+                io.puts(")\n")
+                break
+            }
+            let c = rd(V_COUNTER)
+            if done + c >= CALLS { break }
+            let now = sys.time_ns()
+            if now - t0 > ROUND_NS { break }
+            if c != last { last = c; last_t = now } else if now - last_t > 50_000_000 {
+                stalls += 1
+                inv.tcb_suspend(vt)
+                done += rd(V_COUNTER)
+                wr(V_COUNTER, 0)
+                last = 0
+                last_t = now
+                seed = rnd(&mut seed)
+                check(inv.tcb_write_registers5(vt, true, fnaddr2(victim), V_STACK - 8, seed, V_COUNTER), "restart")
+            }
+        }
+        inv.tcb_suspend(vt)
+        total += done + rd(V_COUNTER)
+        // ---- 砂場を全部壊す ----
+        check(inv.revoke(CN, u), "revoke sandbox")
+        inv.delete(CN, sbx_g)
+        inv.delete(CN, ff)
+        // ---- 健全性：サーバが再起動しておらず、ファイルサーバが答える ----
+        let mut ok = fs_alive()
+        w = 0
+        while w < 7 { if restarts(watch[w]) != base[w] { ok = false }; w += 1 }
+        if !ok {
+            unhealthy += 1
+            io.puts("FUZZ: a server crashed or stopped answering after round ")
+            io.dec(round)
+            io.puts("\n")
+        }
+        round += 1
+    }
+    io.puts("FUZZ: kernel/IPC: ")
+    io.dec(ROUNDS)
+    io.puts(" rounds, ")
+    io.dec(total)
+    io.puts(" random syscalls, victim faults ")
+    io.dec(faults)
+    io.puts(", unknown syscall numbers reported as faults ")
+    io.dec(bad_nr)
+    io.puts(", restarts after a blocking wait ")
+    io.dec(stalls)
+    io.puts(", unhealthy rounds ")
+    io.dec(unhealthy)
+    io.puts("\n")
+    // Linux 互換レイヤのファジングの終わりを待つ（最大 600 秒）
+    let tl = sys.time_ns()
+    let mut st: [4]u64 = [0; 4]
+    while sys.time_ns() - tl < 600_000_000_000 {
+        let q = sys.call_timeout(CAP_LINUX, kura_abi.LINUX_STATUS, 1, [0; 4], 1_000_000_000)
+        st = [q.err(), q.mr(0), q.mr(1), q.mr(2)]
+        if st[0] == kura_abi.OK && st[2] == 1 { break }
+        let t0 = sys.time_ns()
+        while sys.time_ns() - t0 < 100_000_000 { sys.yield_now() }
+    }
+    let lin_ok = st[0] == kura_abi.OK && st[2] == 1 && st[3] == 0
+    io.puts("FUZZ: Linux compat: fuzzer exit status ")
+    io.dec(st[3])
+    io.puts(if st[2] == 1 { "\n" } else { " (did not finish)\n" })
+    let pass = faults == 0 && unhealthy == 0 && total > ROUNDS * CALLS / 2 && lin_ok
+    io.puts(if pass { "FUZZ: PASS\n" } else { "FUZZ: FAIL\n" })
+    sys.halt(if pass { 0 } else { 1 })
+}

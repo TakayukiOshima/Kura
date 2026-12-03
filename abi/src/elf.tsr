@@ -59,3 +59,71 @@ pub fn phdr(img: &[]u8, e: &Elf, i: u64) -> Option[Phdr] {
     if p.vaddr > 0xFFFF_FFFF_FFFF_FFFF - p.memsz { return None }
     Some(p)
 }
+
+fn xs(x: &mut u64) -> u64 {
+    let mut v = *x
+    v ^= v << 13
+    v ^= v >> 7
+    v ^= v << 17
+    *x = v
+    v
+}
+
+@test
+fn fuzz_elf_parser() {
+    // 正しい ELF ヘッダとプログラムヘッダ 2 つをランダムに壊し、parse と phdr が範囲の外を読まないことを確かめる
+    let mut base: [512]u8 = [0; 512]
+    base[0] = 0x7f
+    base[1] = 0x45
+    base[2] = 0x4c
+    base[3] = 0x46
+    base[4] = 2
+    base[5] = 1
+    base[16] = 2
+    base[18] = 62
+    base[32] = 64
+    base[54] = 56
+    base[56] = 2
+    // 1 つ目：位置 0・大きさ 200、2 つ目：位置 300・大きさ 100
+    base[64] = 1
+    base[64 + 32] = 200
+    base[64 + 40] = 200
+    base[120] = 1
+    base[120 + 8] = 0x2c
+    base[120 + 9] = 1
+    base[120 + 32] = 100
+    base[120 + 40] = 100
+    match parse(&base) {
+        Some(e) => assert(e.phnum == 2 && phdr(&base, &e, 1).is_some())
+        None => assert(false)
+    }
+    let mut seed: u64 = 0xDEAD_BEEF_0123_4567
+    let mut round = 0
+    while round < 20000 {
+        let mut img = base
+        let muts = 1 + xs(&mut seed) % 8
+        let mut m: u64 = 0
+        while m < muts {
+            let at = (xs(&mut seed) % 192) as usize
+            img[at] = (xs(&mut seed) & 0xFF) as u8
+            m += 1
+        }
+        let len = (xs(&mut seed) % 513) as usize
+        let s = &img[0..len]
+        match parse(s) {
+            Some(e) => {
+                assert(e.phoff <= len as u64 && e.phnum * 56 <= len as u64 - e.phoff)
+                let mut i: u64 = 0
+                while i < e.phnum + 1 {
+                    match phdr(s, &e, i) {
+                        Some(p) => assert(p.offset <= len as u64 && p.filesz <= len as u64 - p.offset && p.filesz <= p.memsz)
+                        None => {}
+                    }
+                    i += 1
+                }
+            }
+            None => {}
+        }
+        round += 1
+    }
+}

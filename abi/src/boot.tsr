@@ -102,7 +102,10 @@ pub fn initrd_entry(img: &[]u8, i: usize) -> Option[(usize, usize, usize)] {
 
 pub fn initrd_count(img: &[]u8) -> usize {
     if img.len() < 16 || le64(img, 0) != INITRD_MAGIC { return 0 }
-    le32(img, 8) as usize
+    // 壊れた件数（最大 2^32）で長く回らないように、イメージに収まる数までにする（ファジングで見つけた）
+    let n = le32(img, 8) as usize
+    let fit = (img.len() - 16) / 64
+    if n < fit { n } else { fit }
 }
 
 /// 名前が name のファイルを探す：(内容の先頭, 長さ)
@@ -134,4 +137,60 @@ pub fn initrd_find(img: &[]u8, name: &str) -> Option[(usize, usize)] {
 @test
 fn handoff_fits_in_a_page() {
     assert(std.intrinsics.size_of[Handoff]() <= 4096)
+}
+
+/// ファジング用の xorshift64（決まった種から同じ並び）
+fn xs(x: &mut u64) -> u64 {
+    let mut v = *x
+    v ^= v << 13
+    v ^= v >> 7
+    v ^= v << 17
+    *x = v
+    v
+}
+
+@test
+fn fuzz_initrd_parser() {
+    // 正しい initrd（2 件）をランダムに壊し、件数・項目・検索が範囲の外を読まず、返す範囲がイメージに収まることを確かめる
+    let mut base: [512]u8 = [0; 512]
+    let mut i: usize = 0
+    while i < 8 { base[i] = ((INITRD_MAGIC >> (8 * i as u64)) & 0xFF) as u8; i += 1 }
+    base[8] = 2
+    // 項目 0："a"、位置 192、長さ 10。項目 1："bb"、位置 256、長さ 100
+    base[16] = 97
+    base[16 + 48] = 192
+    base[16 + 56] = 10
+    base[80] = 98
+    base[81] = 98
+    base[80 + 48] = 0
+    base[80 + 49] = 1
+    base[80 + 56] = 100
+    assert(initrd_find(&base, "bb") == Some((256, 100)))
+    let mut seed: u64 = 0x1234_5678_9ABC_DEF1
+    let mut round = 0
+    while round < 20000 {
+        let mut img = base
+        let muts = 1 + xs(&mut seed) % 8
+        let mut m: u64 = 0
+        while m < muts {
+            let at = (xs(&mut seed) % 512) as usize
+            img[at] = (xs(&mut seed) & 0xFF) as u8
+            m += 1
+        }
+        // 長さもいろいろに切る
+        let len = (16 + xs(&mut seed) % 497) as usize
+        let s = &img[0..len]
+        let n = initrd_count(s)
+        assert(n <= len / 64)
+        let mut k: usize = 0
+        while k < n + 2 {
+            match initrd_entry(s, k) {
+                Some((nl, off, l)) => assert(nl <= INITRD_NAME_LEN && off <= len && l <= len - off)
+                None => {}
+            }
+            k += 1
+        }
+        match initrd_find(s, "bb") { Some((off, l)) => assert(off <= len && l <= len - off), None => {} }
+        round += 1
+    }
 }

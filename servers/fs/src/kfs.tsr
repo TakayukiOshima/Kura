@@ -98,6 +98,7 @@ fn write_slot(slot: usize) -> bool {
 pub fn sync() -> bool {
     let mut any = false
     let mut d: usize = 0
+    // SAFETY: fs サーバは単一スレッド
     while d < NC { unsafe { if CDIRTY[d] != 0 { any = true } }; d += 1 }
     if !any { return true }
     let b = sys.call(BLK, kura_abi.BLK_TX_BEGIN, 0, [0; 4])
@@ -105,6 +106,7 @@ pub fn sync() -> bool {
     let ok = sync_blocks()
     if !in_tx { return ok }
     let c = sys.call(BLK, kura_abi.BLK_TX_COMMIT, 0, [0; 4])
+    // SAFETY: 同上
     if c.err() != kura_abi.OK || c.mr(0) != kura_abi.OK { unsafe { IO_ERRORS += 1 }; return false }
     ok
 }

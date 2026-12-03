@@ -21,7 +21,7 @@ use kura_crypto.sha256
 use kura_crypto.chacha20
 
 @panic_handler
-fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 
 const VBLK: u64 = server.S_POLICY_CAPS
 const KEYS: u64 = server.S_POLICY_CAPS + 2

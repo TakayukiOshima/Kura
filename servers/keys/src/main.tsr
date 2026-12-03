@@ -6,7 +6,7 @@ use kura_crypto.sha256
 use kura_abi
 
 @panic_handler
-fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 
 fn rdrand() -> u64 {
     // SAFETY: RDRAND（QEMU の -cpu max・実機の x86-64 で利用可能）。キャリーが立つまで再試行する

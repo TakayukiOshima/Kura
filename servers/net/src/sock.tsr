@@ -91,6 +91,17 @@ pub fn s(i: u64) -> &'static mut Sock {
     unsafe { &mut SOCKS[(i as usize) % NSOCK] }
 }
 
+/// 1 つの相手（badge）が持てるソケットの数（他の相手を締め出さないように）
+pub const PER_CLIENT: u64 = 16
+
+/// badge の持つソケットの数が上限に達しているか
+pub fn over_quota(badge: u64) -> bool {
+    let mut n: u64 = 0
+    let mut i: u64 = 0
+    while i < NSOCK as u64 { if s(i).kind != FREE && s(i).owner == badge { n += 1 }; i += 1 }
+    n >= PER_CLIENT
+}
+
 pub fn alloc() -> Option[u64] {
     let mut i: u64 = 0
     while i < NSOCK as u64 {

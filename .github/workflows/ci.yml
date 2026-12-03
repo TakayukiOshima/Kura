@@ -1,0 +1,60 @@
+# Kura の CI（NR-03）。中身は tools/ci.sh（手元でも同じものを動かせる）。
+# Tsurugi コンパイラは別の非公開リポジトリにあるため、読み取り権限のあるトークンを
+# リポジトリのシークレット TSURUGI_TOKEN に置くこと（README の「CI とファジング」）。
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # 毎日（UTC 18:17）：ファジングを長めに回す
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: unit tests + unsafe audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: kura }
+      - uses: ./kura/.github/actions/setup
+        with: { tsurugi-token: "${{ secrets.TSURUGI_TOKEN }}" }
+      - run: kura/tools/ci.sh unit
+
+  integration:
+    name: QEMU integration matrix
+    needs: unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: kura }
+      - uses: ./kura/.github/actions/setup
+        with: { tsurugi-token: "${{ secrets.TSURUGI_TOKEN }}" }
+      - run: kura/tools/ci.sh integration
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: integration-logs, path: "kura/build/*.log", if-no-files-found: ignore }
+
+  fuzz:
+    name: fuzzing (kernel / IPC / servers / Linux compat)
+    needs: unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: kura }
+      - uses: ./kura/.github/actions/setup
+        with: { tsurugi-token: "${{ secrets.TSURUGI_TOKEN }}" }
+      - name: fuzz (nightly runs it 3 times with fresh seeds)
+        run: |
+          n=1
+          if [ "${{ github.event_name }}" = schedule ]; then n=3; fi
+          for i in $(seq "$n"); do kura/tools/ci.sh fuzz; done

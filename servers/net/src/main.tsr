@@ -416,6 +416,10 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         return ([kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0], 1)
     }
     // ---- アプリ（ソケット） ----
+    // ソケットを作る要求は、相手ごとの上限を超えたら断る
+    if (label == kura_abi.NET_LISTEN || label == kura_abi.NET_CONNECT || label == kura_abi.NET_UDP_BIND) && sock.over_quota(badge) {
+        return ([kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0], 2)
+    }
     let mut len: u64 = 2
     let out: [4]u64 = match label {
         kura_abi.NET_LISTEN => {
