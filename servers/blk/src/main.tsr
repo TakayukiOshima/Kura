@@ -6,9 +6,14 @@
 //!   - ジャーナル：TxBegin〜TxCommit の書込みを 1 つのトランザクションにする。書く物理ブロックをすべてジャーナルに書き、
 //!     コミットの記録（HMAC 付き）を書いてから元の位置へ書く。起動時に確定済みのトランザクションがあれば書き直す
 //! 鍵は鍵管理サーバから受け取るストレージの鍵（機械の秘密から導く）から、暗号用と HMAC 用を導く。
+//!   - ディスク全体の差戻しの検知（SR-08）：ヘッダに TPM の単調カウンタの値 D を記録する。コミットではヘッダに D = T + 1
+//!     （T は TPM の今の値）を書き、元の位置への書込みが終わってから TPM のカウンタを進める。起動時に D が T か T + 1
+//!     （進める前に止まった）でなければ、ディスクが古い版に戻されたとして使わない。
+//!     TPM がなければこの検査はしない（起動時に知らせる）
 //!
 //! ディスク（物理ブロック）の配置：
-//!   0              ヘッダ：magic "KURABLK1"、版、物理・論理のブロック数、各領域の位置、通し番号、一覧のハッシュ、HMAC
+//!   0              ヘッダ：magic "KURABLK1"、版（2）、物理・論理のブロック数、各領域の位置、通し番号、一覧のハッシュ、
+//!                  TPM のカウンタの値、HMAC
 //!   1              ジャーナルのヘッダ：magic "KURAJNL1"、番号、数、（物理ブロック、SHA-256）× 数、HMAC
 //!   2..129         ジャーナルの中身（最大 128 ブロック）
 //!   その後          メタデータのハッシュの一覧（32 バイト × 128 / ブロック）
@@ -25,6 +30,9 @@ fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 
 const VBLK: u64 = server.S_POLICY_CAPS
 const KEYS: u64 = server.S_POLICY_CAPS + 2
+const TPM: u64 = server.S_POLICY_CAPS + 3
+/// ヘッダの形式の版（2：TPM のカウンタの値を含む）
+const HDR_VERSION: u64 = 2
 const BS: u64 = 4096
 const MAGIC: u64 = 0x3154_4C42_4152_554B
 const JMAGIC: u64 = 0x314C_4E4A_4152_554B
@@ -78,6 +86,11 @@ static mut COMMITS: u64 = 0
 static mut REPLAYED: u64 = 0
 /// 結合テスト：次のコミットでジャーナルを書いた直後に異常終了する
 static mut CRASH_AFTER_JOURNAL: bool = false
+/// TPM のカウンタ：使えるか、TPM の今の値 T、ディスクのヘッダに書く値 D
+static mut TPM_ON: bool = false
+static mut TCNT: u64 = 0
+static mut DCNT: u64 = 0
+static mut ROLLBACK: bool = false
 
 // SAFETY（この節）：ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
 
@@ -254,7 +267,7 @@ fn header_block(out: &mut [4096]u8) {
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         put64(out, 0, MAGIC)
-        put64(out, 8, 1)
+        put64(out, 8, HDR_VERSION)
         put64(out, 16, P)
         put64(out, 24, N)
         put64(out, 32, J_START)
@@ -268,10 +281,38 @@ fn header_block(out: &mut [4096]u8) {
         let root = sha256.hash(&HL[0..(NHL * 4096) as usize])
         i = 0
         while i < 32 { out[96 + i] = root[i]; i += 1 }
+        put64(out, 128, DCNT)
     }
-    let m = sha256.hmac(mac(), &out[0..128])
+    let m = sha256.hmac(mac(), &out[0..136])
     i = 0
-    while i < 32 { out[128 + i] = m[i]; i += 1 }
+    while i < 32 { out[136 + i] = m[i]; i += 1 }
+}
+
+// ---------------- TPM の単調カウンタ ----------------
+
+/// TPM のカウンタを読む：(値, まだ進めていない)。TPM がなければ None
+fn tpm_counter() -> Option[(u64, bool)] {
+    let r = sys.call(TPM, kura_abi.TPM_COUNTER, 0, [0; 4])
+    if r.err() != kura_abi.OK || r.mr(0) != kura_abi.OK { return None }
+    Some((r.mr(1), r.mr(2) == 1))
+}
+
+fn tpm_advance() -> Option[u64] {
+    let r = sys.call(TPM, kura_abi.TPM_ADVANCE, 0, [0; 4])
+    if r.err() != kura_abi.OK || r.mr(0) != kura_abi.OK { return None }
+    Some(r.mr(1))
+}
+
+/// 起動時：TPM のカウンタを読み、まだ一度も進めていなければ進めて始めの値を決める
+fn tpm_open() {
+    match tpm_counter() {
+        Some((v, fresh)) => {
+            let t = if fresh { match tpm_advance() { Some(x) => x, None => { io.puts("blk: TPM counter cannot be started\n"); return } } } else { v }
+            // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+            unsafe { TPM_ON = true; TCNT = t; DCNT = t }
+        }
+        None => io.puts("blk: no TPM counter; rollback of the whole disk is not detected\n")
+    }
 }
 
 // ---------------- トランザクション ----------------
@@ -377,6 +418,8 @@ fn commit() -> bool {
             }
             b += 1
         }
+        // ヘッダには、TPM のカウンタを進めた後の値を書く（進める前に止まっても、起動時に T + 1 として受け入れる）
+        if TPM_ON { DCNT = TCNT + 1 }
         header_block(&mut WORK)
         jadd(0, &WORK)
     }
@@ -423,6 +466,16 @@ fn commit() -> bool {
         while b < MAX_HL as usize { HL_DIRTY[b] = false; b += 1 }
         NST = 0
         COMMITS += 1
+    }
+    // 5. TPM のカウンタを進める（これでヘッダの値と同じになる）
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        if TPM_ON && TCNT < DCNT {
+            match tpm_advance() {
+                Some(v) => TCNT = v,
+                None => { io.puts("blk: TPM counter could not be advanced\n"); ok = false }
+            }
+        }
     }
     ok
 }
@@ -605,6 +658,7 @@ fn mount() -> bool {
     if inf.err() != kura_abi.OK || inf.mr(0) != kura_abi.OK || inf.mr(1) < 1024 { io.puts("blk: no block device\n"); return false }
     let p = inf.mr(1)
     layout(p)
+    tpm_open()
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     if unsafe { NHL } > MAX_HL { io.puts("blk: disk is too large\n"); return false }
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
@@ -612,6 +666,13 @@ fn mount() -> bool {
         if !pread(0, &mut WORK) { return false }
         if le64(&WORK, 0) != MAGIC || le64(&WORK, 16) != p {
             if !format() { return false }
+        } else if le64(&WORK, 8) != HDR_VERSION {
+            io.puts("blk: disk header version ")
+            io.dec(le64(&WORK, 8))
+            io.puts(" is not supported (needs ")
+            io.dec(HDR_VERSION)
+            io.puts(")\n")
+            return false
         }
     }
     // ジャーナルを先に書き直す（ヘッダや一覧も新しくなりうる）
@@ -619,9 +680,28 @@ fn mount() -> bool {
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         if !pread(0, &mut WORK) { return false }
-        let m = sha256.hmac(mac(), &WORK[0..128])
-        if !same32(&m, &WORK[128..160]) { integrity_error(0, "disk header MAC mismatch (wrong machine key or modified disk)"); return false }
+        let m = sha256.hmac(mac(), &WORK[0..136])
+        if !same32(&m, &WORK[136..168]) { integrity_error(0, "disk header MAC mismatch (wrong machine key or modified disk)"); return false }
         GEN = le64(&WORK, 88)
+        // ディスク全体の差戻しの検知：ヘッダの D は TPM の T か T + 1 でなければならない
+        let d = le64(&WORK, 128)
+        if TPM_ON {
+            if d == TCNT + 1 {
+                // コミットの後、カウンタを進める前に止まった：進めて合わせる
+                match tpm_advance() { Some(v) => TCNT = v, None => return false }
+            }
+            if d != TCNT {
+                ROLLBACK = true
+                io.puts("blk: ROLLBACK DETECTED: disk records TPM counter ")
+                io.dec(d)
+                io.puts(" but the TPM is at ")
+                io.dec(TCNT)
+                io.puts(" (the disk was replaced with an older copy); refusing to serve\n")
+                sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_INTEGRITY, 0, d, TCNT])
+                return false
+            }
+            DCNT = d
+        }
         let mut root: [32]u8 = [0; 32]
         let mut k: usize = 0
         while k < 32 { root[k] = WORK[96 + k]; k += 1 }
@@ -642,7 +722,9 @@ fn mount() -> bool {
         io.dec(P * 4 / 1024)
         io.puts(" MiB (ChaCha20 + HMAC-SHA256 per block, hash list, journal), ")
         io.dec(GEN)
-        io.puts(" block writes so far\n")
+        io.puts(" block writes so far")
+        if TPM_ON { io.puts(", TPM counter "); io.dec(TCNT) } else { io.puts(", no TPM counter") }
+        io.puts("\n")
     }
     true
 }
@@ -667,7 +749,7 @@ extern "C" fn _start(info: u64) -> ! {
         let ready = unsafe { READY }
         let out: [4]u64 = if label == kura_abi.BLK_STATUS {
             // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
-            unsafe { [kura_abi.OK, INTEGRITY_ERRORS, COMMITS, REPLAYED] }
+            unsafe { [kura_abi.OK, INTEGRITY_ERRORS + if ROLLBACK { 1000 } else { 0 }, COMMITS, REPLAYED] }
         } else if badge != kura_abi.BLK_BADGE_IO {
             [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
         } else if !ready {

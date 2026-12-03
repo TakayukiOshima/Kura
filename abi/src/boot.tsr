@@ -51,7 +51,27 @@ pub struct Handoff {
     /// TPM がないための代わりで、鍵管理サーバだけに渡り、/data の暗号化の鍵の元になる
     pub has_machine_key: u64
     pub machine_key: [32]u8
+    /// TPM の状態（TPM_* の旗）
+    pub tpm: u64
 }
+
+// ---------------- TPM の状態（Handoff.tpm・BootInfo.tpm・ServerInfo.tpm） ----------------
+/// TPM 2.0 がある（UEFI の TCG2 プロトコルで使えた）
+pub const TPM_PRESENT: u64 = 1
+/// カーネル・initrd・署名ファイルを PCR 9 に記録した（計測ブート）
+pub const TPM_MEASURED: u64 = 2
+/// 機械の秘密は TPM に封印されたもの（PCR が一致して取り出せた）
+pub const TPM_KEY_SEALED: u64 = 4
+/// この起動で機械の秘密を TPM に封印した（初回）
+pub const TPM_KEY_PROVISIONED: u64 = 8
+/// TPM が封印した鍵を出さなかった（PCR が封印したときと違う）
+pub const TPM_KEY_REFUSED: u64 = 16
+/// 版の巻き戻しを TPM の記録で確かめた
+pub const TPM_VERSION_CHECKED: u64 = 32
+/// /data の単調カウンタがある
+pub const TPM_DISK_COUNTER: u64 = 64
+/// ブートローダの終わりを PCR 8 に記録した
+pub const TPM_CAPPED: u64 = 128
 
 // ---------------- initrd（"KURAINRD"） ----------------
 // 先頭 16 バイト：magic（8）、件数（u32）、予約（u32）。続いて件数分のエントリ（各 64 バイト：名前 48、offset u64、len u64）。

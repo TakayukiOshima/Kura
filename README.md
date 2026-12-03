@@ -15,7 +15,7 @@ UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W
 ## ビルドと実行
 
 必要なもの：[Tsurugi](https://github.com/TakayukiOshima/tsurugi) のコンパイラ（main。`static`・`asm`・`std = "core"` などカーネル向けの機能は TakayukiOshima/tsurugi#4 で入った）、
-clang・ld.lld・lld-link（LLVM 16 以降）、qemu-system-x86_64、OVMF、Python 3 と `cryptography`（署名）。
+clang・ld.lld・lld-link（LLVM 16 以降）、qemu-system-x86_64、OVMF、swtpm（TPM 2.0 のエミュレータ）、Python 3 と `cryptography`（署名）。
 
 Tsurugi をこのリポジトリと同じ階層に置いてビルドする（別の場所なら環境変数 `TSR` でコンパイラを指定する）。
 
@@ -47,6 +47,14 @@ python3 tools/kura.py test-persist
 python3 tools/kura.py test-tamper
 ```
 
+```bash
+python3 tools/kura.py test-tpm-seal
+```
+
+```bash
+python3 tools/kura.py test-rollback
+```
+
 `build` は全パッケージをビルドし、initrd（サーバの ELF・policy.toml・/srv/www）を作り、カーネルと initrd のハッシュに開発用の鍵で
 Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `keys/` に作られ、
 公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
@@ -58,6 +66,12 @@ Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動デ�
 その上にファイルサーバが KuraFS を作る。ディスクの鍵の元になる機械の秘密は `keys/machine.key`（初回に作られ、ESP の `\kura\machine.key` に置かれる。
 リポジトリには入れない）。QEMU の終了後、`tools/kura.py` は同じ鍵でディスクの tag とハッシュを検証して復号し、平文がディスクに出ていないことも確かめる。
 `test-tamper` は 1 回目の起動の後にホストで暗号文を 1 ビット変え、2 回目の起動でブロックサーバが検知して読ませないことを確かめる。
+
+TPM は swtpm（TPM 2.0 のエミュレータ）を QEMU の `tpm-tis` につなぐ（状態は `build/tpm`。ディスクを作り直すときに TPM も工場出荷の状態に戻す。
+`KURA_TPM=0` で外せる）。swtpm が要る（Debian / Ubuntu の `swtpm` パッケージ）。`test` は PCR 9 をホストでも計算して比べる。
+`test-tpm-seal` は、1 回目に鍵を封印し、2 回目は ESP から鍵のファイルを消しても /data を読めること、3 回目はブートローダを 1 バイト変えると
+TPM が鍵を出さない（ESP にファイルがあっても使わない）ことを確かめる。`test-rollback` は、ディスクを 1 回目の起動の後の写しに戻すと
+ブロックサーバが検知すること、版 2 のイメージで起動した後は版 1 のイメージをブートローダが拒むことを確かめる。
 QEMU の終了後に `tools/kura.py` がディスクの中身をホストで読み、ゲストが書いたファイル（`/data/linux.txt`・`/data/ktest.bin`）と
 ブロックのビットマップの整合を確かめる（`DISK-CHECK: PASS`）。`test-persist` は同じディスクで 2 回起動し、1 回目に書いたファイルを 2 回目に読み返す。
 `run` はディスクを残す。
@@ -93,7 +107,7 @@ tools/ci.sh fuzz
 - `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
-- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・1 コアと 2 コアの `test`。
+- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・1 コアと 2 コアの `test`。
 - `fuzz`（`python3 tools/kura.py test-fuzz`）：QEMU の中でのファジング。ktest の代わりにファジング用のサーバ（`tests/fuzz`）を、hello-linux の代わりに `tests/linux/fuzz.c` を入れて起動する。
   - カーネル・IPC・サーバ：毎回、使い捨ての砂場（CNode・Untyped・各種オブジェクト・実際のファイル・ネットワーク・鍵・監査サーバへの送信権）を作り、
     被験スレッドに乱数の syscall（番号・ケイパビリティのアドレス・タグ・メッセージ・IPC バッファの中身）を呼ばせる。40 回の後、
@@ -113,9 +127,9 @@ Linux 互換レイヤの時刻の計算（nanosleep・poll・select・futex・se
 
 | ディレクトリ | 内容 | 行数（Tsurugi） |
 |---|---|---|
-| `abi/` | syscall 番号・エラーコード・ラベル・BootInfo・initrd と署名の形式・ELF 読み取り（カーネルとユーザ空間で共有、LR-09） | 550 |
+| `abi/` | syscall 番号・エラーコード・ラベル・BootInfo・initrd と署名の形式・ELF 読み取り・TPM 2.0 のコマンドの組立て `abi/src/tpm.tsr`（カーネルとユーザ空間で共有、LR-09） | 833 |
 | `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 5,031（うちテスト 233）＋ asm 902 |
-| `boot/` | UEFI ブートローダ | 586 |
+| `boot/` | UEFI ブートローダ（TCG2 による計測ブート・鍵の封印・版の記録 `boot/src/tpm.tsr`） | 907 |
 | `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 検証（カーネルには入れない、SR-09） | 735 |
 | `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力・virtio の PCI デバイスと virtqueue） | 721 |
 | `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動・PCI デバイスの割当て `root/src/dev.tsr`） | 1,210 |
@@ -124,6 +138,7 @@ Linux 互換レイヤの時刻の計算（nanosleep・poll・select・futex・se
 | `servers/vblk` | virtio-blk ドライバ（読み・書き・Flush、ファイルサーバとは DMA 用メモリの共有でデータを受け渡す） | 108 |
 | `servers/fs` | ファイルサーバ：/srv/www（署名済み initrd、読取専用）と /data（KuraFS：スーパーブロック・ビットマップ・inode・ディレクトリ、操作ごとにブロックサーバのトランザクション） | 993 |
 | `servers/blk` | ブロックサーバ：ブロックごとの ChaCha20 と HMAC-SHA256、メタデータのハッシュの一覧と HMAC 付きのヘッダ、ジャーナル（コミットの記録・起動時の書き直し） | 662 |
+| `servers/tpm` | TPM サーバ：TIS のドライバ、PCR の読取り、/data の単調カウンタ、封印した鍵が閉じていることの確認 | 228 |
 | `servers/` の他 | audit・keys・drv | 208 |
 | `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP を含む） | 2,978 |
 | `tests/ktest` | 結合テスト | 888 |
@@ -181,6 +196,9 @@ SMP の試験（FR-10）：
 | J-1 | ブロックサーバをジャーナルのコミットの記録を書いた直後に異常終了させる | 合格（root task が再起動し、ブロックサーバが確定済みのトランザクションを書き直す。書いた内容はホストの検査で確認） |
 | B-1 | 通常の動作での改ざんの検知 | 合格（0 件。すべての読込みが tag で検証される） |
 | test-tamper | 停止中にホストで /data/ktest.bin の暗号文を 1 ビット変えて起動 | 合格（ブロックサーバが「data block was modified」として拒み、監査に記録。F-0 は読めずに失敗する） |
+| TPM-1〜3 | TPM の状態・PCR 9・カウンタの権限 | 合格（計測・封印・版の確認・PCR 8 を閉じた後は封印した鍵を読めないこと。PCR 9 はホストの再計算と一致（`TPM-CHECK: PASS`）。カウンタを進められるのはブロックサーバだけ） |
+| test-tpm-seal | 鍵の封印 | 合格（ESP に鍵がなくても 2 回目に /data を読める。ブートローダを 1 バイト変えると TPM が鍵を出さず、ストレージは使えない） |
+| test-rollback | ディスク全体の差戻し・古い版のイメージ | 合格（ブロックサーバが「ROLLBACK DETECTED」として拒む。版 2 の後の版 1 はブートローダが拒む） |
 | DISK-CHECK | QEMU の終了後にホストでディスクを検査 | 合格（機械の秘密から鍵を導いてヘッダの HMAC・ハッシュの一覧・全ブロックの tag を検証して復号。平文がディスクにないこと、ファイルの内容、使用中のブロックがビットマップと一致し二重使用なし） |
 
 ネットワークの試験（FR-22・FR-23）：
@@ -205,7 +223,7 @@ SMP の試験（FR-10）：
 
 | 要件 | 状態 | 内容 |
 |---|---|---|
-| FR-01 | △ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。UEFI Secure Boot でのローダ自身の検証と TPM は未対応 |
+| FR-01 | △ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 による計測ブートと鍵の封印に対応（SR-07）。UEFI Secure Boot でのローダ自身の検証は未対応（ローダは TPM の PCR 4 で計測され、違うローダには鍵が出ない） |
 | FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
 | FR-03 | ○ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）、CPU アフィニティの指定（policy.toml の core、TCB の SetAffinity） |
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
@@ -229,8 +247,8 @@ SMP の試験（FR-10）：
 | SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
 | SR-05 | × | CET（言語側のコード生成オプションが必要） |
 | SR-06 | △ | KPTI（`kernel/src/arch/kpti.tsr`、Meltdown 対策）：ユーザのスレッドはカーネルを写さない表で動き、見えるカーネルのページは入口のコード（1 ページ）・CPU の入口の領域（コアごとに 2 ページ）・IDT だけ（起動時の自己検査と K-1 で確認）。グローバルページは使わない。ユーザへ戻る前の verw（MDS 対策）。IBRS・IBPB・retpoline（Spectre v2）と PCID は未実装 |
-| SR-07 | △ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。TPM の計測ブートは未対応 |
-| SR-08 | △ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。initrd は全体のハッシュ（dm-verity 相当のハッシュ木はない）。/data はブロックごとの HMAC とハッシュの一覧で改ざんを検知する（ディスク全体を古い版に戻す攻撃は、TPM の単調カウンタがないため検知できない） |
+| SR-07 | ○ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。TPM 2.0（UEFI の TCG2）で、カーネル・initrd・署名ファイルを PCR 9 に計測し、ホストで再計算した値と一致することを確かめる（TPM-2）。機械の秘密は TPM の NV に封印し（PCR 0・2・4・7・8 の PolicyPCR、書込みは永久に禁止）、ブートローダを変えると TPM が出さない（`test-tpm-seal`）。起動した版の最大値を TPM に記録し、古い版を拒む（`test-rollback`） |
+| SR-08 | ○ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。initrd は全体のハッシュ（dm-verity 相当のハッシュ木はない）。/data はブロックごとの HMAC とハッシュの一覧で改ざんを検知し、ディスク全体を古い写しに戻す攻撃は TPM の単調カウンタ（コミットごとに進める）との照合で検知する（`test-rollback`） |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
 | SR-10 | △ | retype 時のゼロクリア（T-04）。秘密鍵用の専用領域はない（鍵は鍵管理サーバのメモリ内のみ） |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |
@@ -249,7 +267,9 @@ SMP の試験（FR-10）：
 |---|---|---|---|
 | Linux の syscall の捕捉 | 互換レイヤが syscall 命令を捕捉する | カーネルはスレッドごとの「外部 ABI」の印（TCB の SetForeignAbi）を見て、その syscall を解釈せずに全引数付きのフォールト（L_FAULT_SYSCALL）として同じアドレス空間の互換レイヤのスレッドへ送り、返信の MR0 を戻り値にする | カーネルに Linux 固有のコードを置かずに捕捉できる |
 | ブロックサーバ | ファイルサーバ → ブロックサーバ（暗号化・整合性検証）→ ディスクドライバ | 設計どおり。暗号は ChaCha20（AES-NI を使わず、定数時間で書ける）、改ざん検知はブロックごとの HMAC-SHA256 とメタデータのハッシュの一覧（2 段の木）。データはそれぞれの DMA 用メモリを共有して運ぶ | ブロックの入替え・個々のブロックの差戻しも検知できる |
-| ディスクの鍵 | （記載なし。SR-07 は TPM） | 機械の秘密（ESP の `\kura\machine.key`）をブートローダが読み、カーネル → root task → 鍵管理サーバだけに渡す。鍵管理サーバが HMAC でストレージの鍵を導き、badge で許したブロックサーバだけに渡す | TPM がないための代わり。本来は TPM で封印する |
+| ディスクの鍵 | （記載なし。SR-07 は TPM） | 機械の秘密は TPM の NV に封印する。初回の起動でブートローダが ESP の `\kura\machine.key`（なければ TPM の乱数）を封印し、以後は TPM から取り出して ESP のファイルは使わない（消してよい）。取り出した鍵はカーネル → root task → 鍵管理サーバだけに渡り、鍵管理サーバが HMAC でストレージの鍵を導き、badge で許したブロックサーバだけに渡す。TPM がなければ ESP のファイルを使う | 封印は TPM の「鍵オブジェクト＋Unseal」ではなく NV（PolicyRead）にした：保存する場所が要らず、PCR 8 を閉じれば同じ起動の中でも二度と読めない |
+| TPM の使い方 | TPM（SR-07） | ブートローダは UEFI の TCG2 プロトコル、起動後は TPM サーバ（`servers/tpm`、TIS の locality 0 のレジスタ 4 KiB だけを root task から受け取る）。PCR 8 はブートローダが最後に「終わり」を記録するため、封印した鍵と版の記録はカーネル以降の誰も（TPM サーバも）読み書きできない（起動時に TPM サーバが確かめる）。TPM の所有者の認可は空のまま | 鍵を扱うのを起動の最初の段階だけにする。所有者の認可の設定は導入時の手順として今後 |
+| ディスク全体の差戻し | （記載なし） | ヘッダ（HMAC で保護）に TPM の NV カウンタの値を書く。コミットではヘッダに「進めた後の値」を書き、元の位置への書込みの後に TPM のカウンタを進める。起動時にヘッダの値が TPM の値か 1 つ先でなければ拒む | 途中で止まっても誤検知しない。TPM の NV への書込みはコミットごと（実機の TPM では書込み回数の上限に注意） |
 | 書込みの一貫性 | （記載なし） | ファイルサーバの 1 つの操作 = ブロックサーバの 1 つのトランザクション（最大 40 ブロック。超えれば分かれる）。物理ブロック（データ・メタデータ・一覧・ヘッダ）をジャーナルに書き、Flush、HMAC 付きのコミットの記録、Flush、元の位置へ書く。起動時に確定済みなら書き直す | メタデータのジャーナルではなく、ブロック単位の物理ジャーナル（簡単で、暗号化のメタデータも同時に守れる） |
 | ソケットのデータ | 共有リング | アプリとネットワークサーバの間は IPC バッファ（1 回 928 バイトまで）。ドライバとネットワークサーバの間は、ドライバの DMA 用メモリを共有し、IPC では番号と長さだけを渡す | アプリ側の共有リングは今後 |
 | ドライバとネットワークサーバ | ネットドライバへの Endpoint | 呼ぶのはいつもドライバ（受信の受け渡し・送信の引取り）。ネットワークサーバは送るものができたらドライバの Notification を signal するだけで、ドライバを待たない | 互いに Call しあう行き詰まりを作らない |
@@ -275,8 +295,8 @@ SMP の試験（FR-10）：
 ## 今後の作業
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、PCID（KPTI の CR3 切替えでの TLB の消去を避ける）と Spectre v2 の対策、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
-TPM によるディスクの鍵の封印と単調カウンタ（ディスク全体の差戻しの検知）、大きなファイル、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
-Linux 互換（nginx の実測による syscall の確定、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、TPM の計測ブート、Isabelle/HOL・Coq による証明、カバレッジに導かれたファジング（ネットワークのパケット・ディスクの形式）、実機での性能測定。
+TPM の所有者の認可の設定と鍵の作り直し・TPM の測定ログ（イベントログ）を使った遠隔証明、UEFI Secure Boot、大きなファイル、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
+Linux 互換（nginx の実測による syscall の確定、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、Isabelle/HOL・Coq による証明、カバレッジに導かれたファジング（ネットワークのパケット・ディスクの形式）、実機での性能測定。
 
 ## 履歴
 

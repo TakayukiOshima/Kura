@@ -1,0 +1,283 @@
+//! TPM 2.0 のコマンドの組立てと応答の解析（SR-07・SR-08）。送る手段は持たない：ブートローダは UEFI の TCG2 プロトコル
+//! （SubmitCommand）で、TPM サーバ（servers/tpm）は TIS のレジスタ（FIFO）で送る。数値はすべて big endian。
+//! 使うコマンド：PCR_Read、NV_DefineSpace・NV_ReadPublic・NV_Read・NV_Write・NV_WriteLock・NV_Increment、
+//! StartAuthSession（ポリシーのセッション）・PolicyPCR・FlushContext、GetRandom。
+//! 認可はパスワードのセッション（空のパスワード）か、PolicyPCR を満たしたポリシーのセッション。
+
+pub const ALG_SHA256: u64 = 0x000B
+pub const ALG_NULL: u64 = 0x0010
+
+pub const ST_NO_SESSIONS: u64 = 0x8001
+pub const ST_SESSIONS: u64 = 0x8002
+
+pub const CC_NV_UNDEFINE_SPACE: u64 = 0x122
+pub const CC_NV_DEFINE_SPACE: u64 = 0x12A
+pub const CC_NV_INCREMENT: u64 = 0x134
+pub const CC_NV_WRITE: u64 = 0x137
+pub const CC_NV_WRITE_LOCK: u64 = 0x138
+pub const CC_NV_READ: u64 = 0x14E
+pub const CC_FLUSH_CONTEXT: u64 = 0x165
+pub const CC_NV_READ_PUBLIC: u64 = 0x169
+pub const CC_START_AUTH_SESSION: u64 = 0x176
+pub const CC_GET_RANDOM: u64 = 0x17B
+pub const CC_PCR_READ: u64 = 0x17E
+pub const CC_POLICY_PCR: u64 = 0x17F
+
+pub const RH_OWNER: u64 = 0x4000_0001
+pub const RH_NULL: u64 = 0x4000_0007
+pub const RS_PW: u64 = 0x4000_0009
+
+/// TPM_RC の値（形式 1 のエラーはパラメータの番号などのビットを含むので、比べるときは rc_base を使う）
+pub const RC_SUCCESS: u64 = 0
+pub const RC_POLICY_FAIL: u64 = 0x09D
+pub const RC_HANDLE: u64 = 0x08B
+pub const RC_NV_UNINITIALIZED: u64 = 0x14A
+pub const RC_NV_DEFINED: u64 = 0x14C
+pub const RC_NV_LOCKED: u64 = 0x148
+pub const RC_NV_AUTHORIZATION: u64 = 0x149
+
+/// rc の種類（形式 1 なら下位 6 ビットに 0x080 を足したもの、そうでなければ下位 12 ビット）
+pub fn rc_base(rc: u64) -> u64 { if rc & 0x080 != 0 { (rc & 0x3F) | 0x080 } else { rc & 0xFFF } }
+
+// ---------------- NV の属性（TPMA_NV） ----------------
+pub const NV_AUTHWRITE: u64 = 1 << 2
+pub const NV_POLICYWRITE: u64 = 1 << 3
+pub const NV_COUNTER: u64 = 1 << 4
+pub const NV_WRITEDEFINE: u64 = 1 << 13
+pub const NV_AUTHREAD: u64 = 1 << 18
+pub const NV_POLICYREAD: u64 = 1 << 19
+pub const NV_NO_DA: u64 = 1 << 25
+pub const NV_WRITTEN: u64 = 1 << 29
+
+// ---------------- Kura が使う NV の番号（所有者の範囲 0x0180_0000〜） ----------------
+/// 機械の秘密（32 バイト）。PolicyPCR で読み書きし、書いた後は書込みを永久に禁止する（封印、SR-07）
+pub const NV_MACHINE_KEY: u64 = 0x0180_4B00
+/// 起動したイメージの版の最大値（8 バイト）。同じ PolicyPCR（ブートローダの中でだけ満たせる）で読み書きする
+pub const NV_IMAGE_VERSION: u64 = 0x0180_4B01
+/// /data のディスクの単調カウンタ（ブロックサーバが TPM サーバを通して進める。ディスク全体の差戻しの検知）
+pub const NV_DISK_COUNTER: u64 = 0x0180_4B02
+
+/// 封印に使う PCR：0（ファームウェア）、2（オプション ROM）、4（ブートローダ）、7（セキュアブートの設定）、
+/// 8（Kura のブートローダが最後に「終わり」を記録する。0 のままの間 = ブートローダの中でだけ満たせる）
+pub const SEAL_PCRS: [5]u64 = [0, 2, 4, 7, 8]
+/// 起動したイメージ（カーネル・initrd・署名ファイル）を記録する PCR
+pub const PCR_IMAGES: u64 = 9
+/// ブートローダの終わりを記録する PCR
+pub const PCR_CAP: u64 = 8
+
+/// コマンドを組み立てる入れ物（最大 1 KiB）
+pub struct Buf {
+    pub b: [1024]u8
+    pub n: usize
+}
+
+impl Buf {
+    pub fn new() -> Buf { Buf { b: [0; 1024], n: 0 } }
+    pub fn u8(&mut self, v: u64) { if self.n < 1024 { self.b[self.n] = v as u8; self.n += 1 } }
+    pub fn u16(&mut self, v: u64) { self.u8(v >> 8); self.u8(v) }
+    pub fn u32(&mut self, v: u64) { self.u16(v >> 16); self.u16(v) }
+    pub fn u64(&mut self, v: u64) { self.u32(v >> 32); self.u32(v) }
+    pub fn bytes(&mut self, d: &[]u8) { let mut i = 0; while i < d.len() { self.u8(d[i] as u64); i += 1 } }
+    /// TPM2B（u16 の長さ + 中身）
+    pub fn tpm2b(&mut self, d: &[]u8) { self.u16(d.len() as u64); self.bytes(d) }
+    pub fn put32(&mut self, at: usize, v: u64) {
+        self.b[at] = (v >> 24) as u8
+        self.b[at + 1] = (v >> 16) as u8
+        self.b[at + 2] = (v >> 8) as u8
+        self.b[at + 3] = v as u8
+    }
+    /// ヘッダ（tag、大きさは finish で埋める、コマンドコード）
+    pub fn header(&mut self, tag: u64, cc: u64) { self.n = 0; self.u16(tag); self.u32(0); self.u32(cc) }
+    pub fn finish(&mut self) { let n = self.n as u64; self.put32(2, n) }
+    pub fn as_slice(&self) -> &[]u8 { &self.b[0..self.n] }
+    /// パスワードのセッション（空のパスワード）1 つの認可の領域
+    pub fn auth_pw(&mut self) { self.u32(9); self.u32(RS_PW); self.u16(0); self.u8(1); self.u16(0) }
+    /// ポリシーのセッション s 1 つの認可の領域（HMAC なし、セッションは続ける）
+    pub fn auth_policy(&mut self, s: u64) { self.u32(9); self.u32(s); self.u16(0); self.u8(1); self.u16(0) }
+    /// TPML_PCR_SELECTION（SHA-256 の 1 バンク、PCR 0〜23）
+    pub fn pcr_sel(&mut self, mask: u64) { self.u32(1); self.u16(ALG_SHA256); self.u8(3); self.u8(mask); self.u8(mask >> 8); self.u8(mask >> 16) }
+}
+
+pub fn pcr_mask(pcrs: &[]u64) -> u64 {
+    let mut m: u64 = 0
+    let mut i = 0
+    while i < pcrs.len() { m |= 1u64 << pcrs[i]; i += 1 }
+    m
+}
+
+// ---------------- コマンド ----------------
+
+pub fn pcr_read(c: &mut Buf, pcr: u64) { c.header(ST_NO_SESSIONS, CC_PCR_READ); c.pcr_sel(1u64 << pcr); c.finish() }
+
+pub fn get_random(c: &mut Buf, n: u64) { c.header(ST_NO_SESSIONS, CC_GET_RANDOM); c.u16(n); c.finish() }
+
+pub fn nv_read_public(c: &mut Buf, index: u64) { c.header(ST_NO_SESSIONS, CC_NV_READ_PUBLIC); c.u32(index); c.finish() }
+
+/// 所有者の階層（空のパスワード）で NV を作る。auth は空、policy は 32 バイトか空
+pub fn nv_define(c: &mut Buf, index: u64, attrs: u64, policy: &[]u8, size: u64) {
+    c.header(ST_SESSIONS, CC_NV_DEFINE_SPACE)
+    c.u32(RH_OWNER)
+    c.auth_pw()
+    c.u16(0)
+    // TPM2B_NV_PUBLIC：nvIndex(4) nameAlg(2) attributes(4) authPolicy(2 + n) dataSize(2)
+    c.u16(4 + 2 + 4 + 2 + policy.len() as u64 + 2)
+    c.u32(index)
+    c.u16(ALG_SHA256)
+    c.u32(attrs)
+    c.tpm2b(policy)
+    c.u16(size)
+    c.finish()
+}
+
+/// session = 0 ならパスワード（NV 自身の空の authValue）、そうでなければポリシーのセッション
+fn nv_auth(c: &mut Buf, session: u64) { if session == 0 { c.auth_pw() } else { c.auth_policy(session) } }
+
+pub fn nv_read(c: &mut Buf, index: u64, session: u64, size: u64, offset: u64) {
+    c.header(ST_SESSIONS, CC_NV_READ)
+    c.u32(index)
+    c.u32(index)
+    nv_auth(c, session)
+    c.u16(size)
+    c.u16(offset)
+    c.finish()
+}
+
+pub fn nv_write(c: &mut Buf, index: u64, session: u64, data: &[]u8, offset: u64) {
+    c.header(ST_SESSIONS, CC_NV_WRITE)
+    c.u32(index)
+    c.u32(index)
+    nv_auth(c, session)
+    c.tpm2b(data)
+    c.u16(offset)
+    c.finish()
+}
+
+pub fn nv_write_lock(c: &mut Buf, index: u64, session: u64) {
+    c.header(ST_SESSIONS, CC_NV_WRITE_LOCK)
+    c.u32(index)
+    c.u32(index)
+    nv_auth(c, session)
+    c.finish()
+}
+
+pub fn nv_increment(c: &mut Buf, index: u64, session: u64) {
+    c.header(ST_SESSIONS, CC_NV_INCREMENT)
+    c.u32(index)
+    c.u32(index)
+    nv_auth(c, session)
+    c.finish()
+}
+
+/// ポリシーのセッションを始める（鍵・結合なし、対称暗号なし、SHA-256）。nonce は 16 バイト
+pub fn start_policy_session(c: &mut Buf, nonce: &[16]u8) {
+    c.header(ST_NO_SESSIONS, CC_START_AUTH_SESSION)
+    c.u32(RH_NULL)
+    c.u32(RH_NULL)
+    c.tpm2b(nonce)
+    c.u16(0)
+    c.u8(0x01)
+    c.u16(ALG_NULL)
+    c.u16(ALG_SHA256)
+    c.finish()
+}
+
+/// PolicyPCR：pcrDigest は空（TPM が今の値を使う）
+pub fn policy_pcr(c: &mut Buf, session: u64, mask: u64) {
+    c.header(ST_NO_SESSIONS, CC_POLICY_PCR)
+    c.u32(session)
+    c.u16(0)
+    c.pcr_sel(mask)
+    c.finish()
+}
+
+pub fn flush_context(c: &mut Buf, handle: u64) { c.header(ST_NO_SESSIONS, CC_FLUSH_CONTEXT); c.u32(handle); c.finish() }
+
+/// PolicyPCR の後の policyDigest を計算するための入力：CC_PolicyPCR || TPML_PCR_SELECTION（この後に PCR の値の連結のハッシュを付けて、
+/// 0 が 32 個の後ろに置いたもののハッシュが NV の authPolicy）
+pub fn policy_pcr_prefix(c: &mut Buf, mask: u64) { c.n = 0; c.u32(CC_POLICY_PCR); c.pcr_sel(mask) }
+
+// ---------------- 応答 ----------------
+
+pub fn be(b: &[]u8, off: usize, n: usize) -> u64 {
+    let mut v: u64 = 0
+    let mut i = 0
+    while i < n { if off + i < b.len() { v = (v << 8) | b[off + i] as u64 }; i += 1 }
+    v
+}
+
+/// 応答の rc（形がおかしければ 0xFFFF_FFFF）
+pub fn rc(r: &[]u8) -> u64 {
+    if r.len() < 10 || be(r, 2, 4) as usize != r.len() { return 0xFFFF_FFFF }
+    be(r, 6, 4)
+}
+
+/// セッションのある応答のパラメータの先頭（ヘッダ 10 + parameterSize 4）。handles はコマンドが返すハンドルの数
+pub fn params_at(handles: usize) -> usize { 10 + 4 * handles + 4 }
+
+/// PCR_Read の応答から 1 つ目の値（32 バイト）を out に写す。できれば true
+pub fn pcr_value(r: &[]u8, out: &mut [32]u8) -> bool {
+    // updateCounter(4) | TPML_PCR_SELECTION(4 + 2 + 1 + 3) | count(4) | size(2) | digest
+    let at: usize = 10 + 4 + 10
+    if rc(r) != 0 || be(r, at, 4) != 1 || be(r, at + 4, 2) != 32 || r.len() < at + 6 + 32 { return false }
+    let mut i = 0
+    while i < 32 { out[i] = r[at + 6 + i]; i += 1 }
+    true
+}
+
+/// StartAuthSession の応答のセッションのハンドル
+pub fn session_handle(r: &[]u8) -> u64 { if rc(r) != 0 { 0 } else { be(r, 10, 4) } }
+
+/// NV_Read の応答のデータ（TPM2B）の位置と長さ
+pub fn nv_data(r: &[]u8) -> Option[(usize, usize)] {
+    if rc(r) != 0 { return None }
+    let at = params_at(0)
+    let n = be(r, at, 2) as usize
+    if r.len() < at + 2 + n { return None }
+    Some((at + 2, n))
+}
+
+/// NV_ReadPublic の応答の属性（NV がなければ None）
+pub fn nv_public_attrs(r: &[]u8) -> Option[u64] {
+    if rc(r) != 0 { return None }
+    // TPM2B_NV_PUBLIC：size(2) nvIndex(4) nameAlg(2) attributes(4)
+    Some(be(r, 10 + 2 + 4 + 2, 4))
+}
+
+/// GetRandom の応答の乱数（TPM2B）の位置と長さ
+pub fn random_data(r: &[]u8) -> Option[(usize, usize)] {
+    if rc(r) != 0 { return None }
+    let n = be(r, 10, 2) as usize
+    if r.len() < 12 + n { return None }
+    Some((12, n))
+}
+
+@test
+fn build_pcr_read() {
+    let mut c = Buf.new()
+    pcr_read(&mut c, 9)
+    let want: [20]u8 = [0x80, 0x01, 0, 0, 0, 20, 0, 0, 0x01, 0x7E, 0, 0, 0, 1, 0, 0x0B, 3, 0, 2, 0]
+    assert(c.n == 20)
+    let mut i = 0
+    while i < 20 { assert(c.b[i] == want[i]); i += 1 }
+}
+
+@test
+fn build_nv_define_and_parse() {
+    let mut c = Buf.new()
+    let pol: [32]u8 = [7; 32]
+    nv_define(&mut c, NV_MACHINE_KEY, NV_POLICYREAD | NV_POLICYWRITE, &pol, 32)
+    // ヘッダ 10 + ハンドル 4 + 認可 13 + auth 2 + 公開情報 2 + 46
+    assert(c.n == 10 + 4 + 13 + 2 + 2 + 46)
+    assert(be(c.as_slice(), 2, 4) == c.n as u64)
+    assert(be(c.as_slice(), 6, 4) == CC_NV_DEFINE_SPACE)
+    // 応答：rc と、形の検査
+    let ok: [10]u8 = [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0]
+    assert(rc(&ok) == 0)
+    let bad: [10]u8 = [0x80, 0x01, 0, 0, 0, 11, 0, 0, 0, 0]
+    assert(rc(&bad) == 0xFFFF_FFFF)
+    // 形式 1（パラメータ・セッションの番号のビットを含む）
+    assert(rc_base(0x99D) == RC_POLICY_FAIL)
+    assert(rc_base(0x18B) == RC_HANDLE)
+    assert(rc_base(0x14C) == RC_NV_DEFINED)
+    assert(pcr_mask(&SEAL_PCRS) == 0x195)
+}

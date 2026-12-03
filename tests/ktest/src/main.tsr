@@ -3,6 +3,7 @@
 
 use kura_libos.{io, sys, inv, server, rt}
 use kura_abi
+use kura_abi.boot
 use std.intrinsics
 
 @panic_handler
@@ -38,6 +39,8 @@ const CAP_VNET_ROGUE: u64 = server.S_POLICY_CAPS + 10
 const CAP_FS_DATA: u64 = server.S_POLICY_CAPS + 11
 const CAP_BLK: u64 = server.S_POLICY_CAPS + 12
 const CAP_BLK_CRASH: u64 = server.S_POLICY_CAPS + 13
+/// TPM サーバ（PCR を読む・状態。カウンタは進められない）
+const CAP_TPM: u64 = server.S_POLICY_CAPS + 14
 /// root task から見たブロックサーバの番号（policy.toml の順）
 const BLK_ID: u64 = 7
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
@@ -477,6 +480,8 @@ extern "C" fn _start(info: u64) -> ! {
     }
     result("T-12-HTTP", hs[0] == kura_abi.OK && hs[2] == 1 && hs[3] == 0, "Linux HTTP server answered host requests over TCP/IP (virtio-net) and exited")
 
+    tpm_tests()
+
     // T-13（NUMA）：2 ノード以上のとき、自分のメモリ（root task が配った Untyped）が自分のコアのノードにある
     let inf = server.info()
     if inf.numa_nodes > 1 {
@@ -502,6 +507,42 @@ extern "C" fn _start(info: u64) -> ! {
     io.dec(fails)
     io.puts(")\n")
     sys.halt(1)
+}
+
+/// SR-07・SR-08：計測ブート・鍵の封印・巻き戻しの検知（TPM があるとき）
+fn tpm_tests() {
+    let st = sys.call(CAP_TPM, kura_abi.TPM_STATUS, 0, [0; 4])
+    let flags = st.mr(1)
+    if st.err() != kura_abi.OK || flags & boot.TPM_PRESENT == 0 {
+        io.puts("KTEST: TPM-1 SKIP no TPM (KURA_TPM=0)\n")
+        return
+    }
+    let want = boot.TPM_PRESENT | boot.TPM_MEASURED | boot.TPM_KEY_SEALED | boot.TPM_VERSION_CHECKED | boot.TPM_DISK_COUNTER | boot.TPM_CAPPED | kura_abi.TPM_SEALED_CLOSED
+    io.puts("KTEST: TPM-1 flags ")
+    io.hex(flags)
+    io.puts(", commands ")
+    io.dec(st.mr(2))
+    io.puts(", failures ")
+    io.dec(st.mr(3))
+    io.puts("\n")
+    result("TPM-1", flags & want == want && st.mr(3) == 0, "images measured, machine key sealed in the TPM, version checked, sealed secrets closed after the boot loader")
+    // PCR 9：tools/kura.py がカーネル・initrd・署名ファイルのハッシュから同じ値を計算して比べる
+    let p = sys.call(CAP_TPM, kura_abi.TPM_PCR_READ, 1, [9, 0, 0, 0])
+    let ok = p.err() == kura_abi.OK && p.mr(0) == kura_abi.OK && p.mr(1) == 32
+    io.puts("KTEST: TPM PCR9 ")
+    let d = "0123456789abcdef".as_bytes()
+    let mut i: u64 = 0
+    while i < 32 { let b = sys.get_byte(i); io.putc(d[(b >> 4) as usize]); io.putc(d[(b & 15) as usize]); i += 1 }
+    io.puts("\n")
+    result("TPM-2", ok, "PCR 9 read through the TPM server (the host replays the measurements)")
+    // カウンタは TPM サーバの権限（badge）がなければ進められない
+    let a = sys.call(CAP_TPM, kura_abi.TPM_ADVANCE, 0, [0; 4])
+    let c = sys.call(CAP_TPM, kura_abi.TPM_COUNTER, 0, [0; 4])
+    io.puts("KTEST: TPM-3 disk counter ")
+    io.dec(c.mr(1))
+    io.puts("\n")
+    result("TPM-3", a.mr(0) == kura_abi.E_PERMISSION_DENIED && c.mr(0) == kura_abi.OK && c.mr(2) == 0 && c.mr(1) > 0,
+           "only the block server may advance the disk counter; the counter has been used by commits")
 }
 
 fn fsd(cap: u64, label: u64, path: &str, mr1: u64) -> sys.Regs {

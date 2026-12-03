@@ -90,6 +90,10 @@ fn log2_floor(x: u64) -> u64 {
 }
 
 /// 物理範囲 [base, end) を、境界のそろった 2 の累乗の大きさの Untyped に分けて root の CNode に置く
+/// TPM のレジスタの物理アドレス（TCG PC Client Platform TPM Profile の固定の位置）
+const TPM_BASE: u64 = 0xFED4_0000
+const TPM_END: u64 = 0xFED4_5000
+
 fn give_untyped(cx: &mut Ctx, bi: &mut BootInfo, base: u64, end: u64, device: bool) {
     let mut b = (base + 4095) & !4095
     let e = end & !4095
@@ -218,6 +222,7 @@ pub fn init(h: &Handoff) {
         cn += 1
     }
     bi.root_cnode_bits = ROOT_CNODE_BITS as u8
+    bi.tpm = h.tpm
     // 機械の秘密を root task に渡し、Handoff の写しは消す（カーネルは使わない、SR-09）
     if h.has_machine_key == 1 {
         bi.has_machine_key = 1
@@ -375,16 +380,19 @@ pub fn init(h: &Handoff) {
     unsafe {
         vspace.DEV_RANGES[0] = [low_top, 0xFEC0_0000]
         vspace.DEV_RANGES[1] = [top, 1u64 << pbits]
+        vspace.DEV_RANGES[2] = [TPM_BASE, TPM_END]
     }
     give_untyped(&mut cx, bi, low_top, 0xFEC0_0000, true)
     give_untyped(&mut cx, bi, top, 1u64 << pbits, true)
+    // TPM の TIS / CRB のレジスタ（0xFED4_0000〜、5 つの locality）。root task が TPM サーバにだけ渡す（SR-07）
+    give_untyped(&mut cx, bi, TPM_BASE, TPM_END, true)
     console.puts("kura: device memory ")
     console.hex(low_top)
     console.puts("-0xfec00000, ")
     console.hex(top)
     console.puts("-")
     console.hex(1u64 << pbits)
-    console.puts("\n")
+    console.puts(", TPM 0xfed40000-0xfed45000\n")
     bi.untyped_end = cx.next
     bi.empty_start = cx.next
     bi.empty_end = 1u64 << ROOT_CNODE_BITS

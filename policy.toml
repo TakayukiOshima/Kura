@@ -103,6 +103,8 @@ caps = [
   { to = "vblk", kind = "endpoint", rights = "W", badge = 1 },
   { to = "vblk", kind = "shared" },
   { to = "keys", kind = "endpoint", rights = "W", badge = 0x100 },
+  # /data の単調カウンタを読む・進める（ディスク全体の差戻しの検知、SR-08）
+  { to = "tpm",  kind = "endpoint", rights = "W", badge = 1 },
 ]
 
 [[server]]
@@ -111,6 +113,19 @@ core = 3
 image = "keys.elf"
 machine_key = true
 priority = 140
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+caps = []
+
+# TPM サーバ（SR-07・SR-08）：TPM のレジスタ（locality 0 の 4 KiB）だけ。PCR を読み、/data の単調カウンタを進める
+[[server]]
+name = "tpm"
+core = 3
+image = "tpm.elf"
+tpm = true
+priority = 150
 budget_us = 2000
 period_us = 10000
 memory_mib = 2
@@ -182,4 +197,6 @@ caps = [
   # ブロックサーバの状態の問い合わせ（badge 2）と、ジャーナルの試験のための異常終了の合図（badge 4）
   { to = "blk",   kind = "endpoint", rights = "W", badge = 2 },
   { to = "blk",   kind = "notification", badge = 4 },
+  # TPM サーバ：PCR を読む・状態を問い合わせる（カウンタは進められない）
+  { to = "tpm",   kind = "endpoint", rights = "W", badge = 0 },
 ]
