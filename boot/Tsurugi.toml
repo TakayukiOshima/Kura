@@ -8,6 +8,8 @@ std = "core"
 [target]
 kind = "uefi"
 entry = "efi_main"
+# 再現可能なビルド（PE の時刻を入れない）：TPM の PCR 4 はブートローダのハッシュなので、同じソースなら同じ値になる
+ldflags = ["/Brepro"]
 
 [dependencies]
 kura_abi = { path = "../abi" }
