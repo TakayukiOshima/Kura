@@ -1,0 +1,165 @@
+//! KPTI（カーネルのページテーブルの分離、SR-06：Meltdown 対策）。
+//! VSpace は 2 枚の最上位の表を持つ：カーネル用（オブジェクトの先頭、カーネルの全体とユーザの空間）と、
+//! ユーザ用（先頭 + 4 KiB、ユーザの空間と、入口に要る最小限のカーネルのページだけ）。ユーザのスレッドはユーザ用の表で動き、
+//! 入口（syscall・割込み）で CR3 のビット 12 を落としてカーネル用に、出口で立ててユーザ用に切り替える（entry.S）。
+//! ユーザ用の表に置くカーネルのページ：
+//!   - 入口のコード（entry.S の .text.kpti、カーネルと同じ仮想アドレス）
+//!   - CPU の入口の領域（固定の仮想アドレス CEA_BASE）：コアごとに入口のページ（GDT・TSS・トランポリンのスタック・退避用の欄）と
+//!     IST のスタック、全コアで共有する IDT（読取専用）
+//! カーネルのデータ・スタック・物理メモリの写像・コアごとの非公開の領域（GS + 4 KiB）は置かない。
+
+use kura_kernel.mm.phys
+use kura_kernel.console
+use kura_abi.boot.Handoff
+
+extern "C" {
+    fn kura_kpti_text_start() -> u64
+    fn kura_kpti_text_end() -> u64
+}
+
+/// CPU の入口の領域（PML4 の 508 番。物理メモリの写像・カーネルのイメージとは重ならない）
+pub const CEA_BASE: u64 = 0xFFFF_FE00_0000_0000
+/// コアごとの間隔：+0 入口のページ（両方の表）、+0x1000 非公開の領域（カーネルの表だけ）、+0x2000 IST のスタック（両方）
+pub const STRIDE: u64 = 0x4000
+pub const IDT_VA: u64 = CEA_BASE + 0x10_0000
+
+const P: u64 = 1
+const W: u64 = 2
+const NX: u64 = 1 << 63
+
+static mut K_PT: u64 = 0
+static mut U_PT: u64 = 0
+/// ユーザ用の表の上半分（PML4 の 256〜511 番）のひな形
+static mut U_UPPER: [256]u64 = [0; 256]
+static mut KPHYS: u64 = 0
+static mut KVIRT: u64 = 0
+static mut TEXT_START: u64 = 0
+static mut TEXT_END: u64 = 0
+
+fn idx(va: u64, level: u64) -> u64 { (va >> (12 + 9 * (level - 1))) & 511 }
+
+/// カーネルのイメージの中の静的な領域の物理アドレス
+pub fn kpa(va: u64) -> u64 {
+    // SAFETY: 起動時に一度だけ書かれる
+    unsafe { va - KVIRT + KPHYS }
+}
+
+pub fn cea(core: u64) -> u64 { CEA_BASE + (core & 63) * STRIDE }
+
+/// 起動時に（コアの設定と最初の VSpace より前に）表を作り、カーネルの表に CPU の入口の領域をつなぐ。pa は表に使う 9 ページ
+pub fn init(h: &Handoff, idt_va: u64, pa: u64) {
+    phys.zero(pa, 9 * 4096)
+    let (kpdpt, kpd, kpt) = (pa, pa + 0x1000, pa + 0x2000)
+    let (updpt, upd, upt) = (pa + 0x3000, pa + 0x4000, pa + 0x5000)
+    let (spdpt, spd, spt) = (pa + 0x6000, pa + 0x7000, pa + 0x8000)
+    // SAFETY: 起動処理（単一コア）
+    unsafe {
+        KPHYS = h.kernel_phys
+        KVIRT = h.kernel_virt
+        K_PT = kpt
+        U_PT = upt
+        TEXT_START = kura_kpti_text_start()
+        TEXT_END = kura_kpti_text_end()
+    }
+    // CPU の入口の領域：カーネルの表とユーザの表に別々の PDPT・PD・PT
+    phys.wr64(kpdpt + idx(CEA_BASE, 3) * 8, kpd | P | W)
+    phys.wr64(kpd + idx(CEA_BASE, 2) * 8, kpt | P | W)
+    phys.wr64(updpt + idx(CEA_BASE, 3) * 8, upd | P | W)
+    phys.wr64(upd + idx(CEA_BASE, 2) * 8, upt | P | W)
+    // SAFETY: KERNEL_PML4 は起動時に書かれる。以後に作る VSpace はこの上半分を写す
+    let kp = unsafe { kura_kernel.mm.vspace.KERNEL_PML4 }
+    phys.wr64(kp + idx(CEA_BASE, 4) * 8, kpdpt | P | W)
+    // SAFETY: 起動処理
+    unsafe { U_UPPER[(idx(CEA_BASE, 4) - 256) as usize] = updpt | P | W }
+    // IDT（全コアで共有、読取専用）
+    let ie = (kpa(idt_va) & !0xFFF) | P | NX
+    phys.wr64(kpt + idx(IDT_VA, 1) * 8, ie)
+    phys.wr64(upt + idx(IDT_VA, 1) * 8, ie)
+    // 入口のコード：カーネルと同じ仮想アドレスに、実行可・書込み不可で置く（2 MiB の範囲 1 つに収まること）
+    // SAFETY: 起動時に書いた値を読む
+    let (ts, te) = unsafe { (TEXT_START, TEXT_END) }
+    if te <= ts || idx(ts, 2) != idx(te - 1, 2) || idx(ts, 3) != idx(te - 1, 3) { panic("KPTI: entry text must fit in one 2 MiB region") }
+    phys.wr64(spdpt + idx(ts, 3) * 8, spd | P | W)
+    phys.wr64(spd + idx(ts, 2) * 8, spt | P | W)
+    let mut v = ts & !0xFFF
+    while v < te {
+        phys.wr64(spt + idx(v, 1) * 8, kpa(v) | P)
+        v += 4096
+    }
+    // SAFETY: 起動処理
+    unsafe { U_UPPER[(idx(ts, 4) - 256) as usize] = spdpt | P | W }
+    console.puts("kura: KPTI: user page tables map only the entry text (")
+    console.dec((te - ts + 4095) / 4096)
+    console.puts(" pages) and the CPU entry area; global pages off\n")
+}
+
+/// コア core の CPU の入口の領域を、物理ページ pa（3 ページ）でつなぐ
+pub fn map_core(core: u64, pa: u64) {
+    let i = (core & 63) * 4
+    // SAFETY: 起動時に書かれる
+    let (kpt, upt) = unsafe { (K_PT, U_PT) }
+    phys.wr64(kpt + i * 8, pa | P | W | NX)
+    phys.wr64(kpt + (i + 1) * 8, (pa + 0x1000) | P | W | NX)
+    phys.wr64(kpt + (i + 2) * 8, (pa + 0x2000) | P | W | NX)
+    phys.wr64(upt + i * 8, pa | P | W | NX)
+    phys.wr64(upt + (i + 2) * 8, (pa + 0x2000) | P | W | NX)
+}
+
+/// ユーザ用の最上位の表（pml4u）の上半分を作る
+pub fn init_user_upper(pml4u: u64) {
+    let mut i: u64 = 0
+    while i < 256 {
+        // SAFETY: 起動時に書かれたひな形を読む
+        phys.wr64(pml4u + (256 + i) * 8, unsafe { U_UPPER[i as usize] })
+        i += 1
+    }
+}
+
+/// 自己検査：ユーザ用の表の上半分で見えるページが、入口のコードと CPU の入口の領域（非公開の領域を除く）と IDT だけか。
+/// 戻り値は（正しいか、見えるカーネルのページの数）
+pub fn verify(pml4u: u64) -> (bool, u64) {
+    let mut ok = true
+    let mut n: u64 = 0
+    // SAFETY: 起動時に書かれた値を読む
+    let (ts, te) = unsafe { (TEXT_START & !0xFFF, TEXT_END) }
+    let mut i4: u64 = 256
+    while i4 < 512 {
+        let e4 = phys.rd64(pml4u + i4 * 8)
+        if e4 & P != 0 {
+            let pdpt = e4 & 0x000F_FFFF_FFFF_F000
+            let mut i3: u64 = 0
+            while i3 < 512 {
+                let e3 = phys.rd64(pdpt + i3 * 8)
+                if e3 & P != 0 {
+                    if e3 & 0x80 != 0 { ok = false }
+                    let pd = e3 & 0x000F_FFFF_FFFF_F000
+                    let mut i2: u64 = 0
+                    while i2 < 512 {
+                        let e2 = phys.rd64(pd + i2 * 8)
+                        if e2 & P != 0 {
+                            if e2 & 0x80 != 0 { ok = false }
+                            let pt = e2 & 0x000F_FFFF_FFFF_F000
+                            let mut i1: u64 = 0
+                            while i1 < 512 {
+                                if phys.rd64(pt + i1 * 8) & P != 0 {
+                                    n += 1
+                                    // 符号拡張した仮想アドレス
+                                    let va = 0xFFFF_0000_0000_0000 | (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12)
+                                    let in_text = va >= ts && va < te
+                                    let off = va.wrapping_sub(CEA_BASE)
+                                    let in_cea = off < 64 * STRIDE && (off % STRIDE == 0 || off % STRIDE == 0x2000)
+                                    if !in_text && !in_cea && va != IDT_VA { ok = false }
+                                }
+                                i1 += 1
+                            }
+                        }
+                        i2 += 1
+                    }
+                }
+                i3 += 1
+            }
+        }
+        i4 += 1
+    }
+    (ok, n)
+}

@@ -139,7 +139,6 @@ pub fn init(h: &Handoff) {
     // SAFETY: 単一コア・割込み禁止の起動処理の中で一度だけ書く
     unsafe {
         phys.PHYS_OFFSET = h.phys_offset
-        vspace.KERNEL_PML4 = h.pml4_phys
         vspace.ON_HW = true
         sched.TSC_HZ = h.tsc_hz
     }
@@ -147,7 +146,8 @@ pub fn init(h: &Handoff) {
     // SAFETY: 起動時に書かれた値を読む
     let ncores = unsafe { sched.CORE_COUNT }
     // 恒等写像（ブートローダの名残り）を外す。ユーザ空間の半分は VSpace ごとに作る
-    phys.wr64(h.pml4_phys, 0)
+    // SAFETY: 起動時に書かれた値を読む
+    phys.wr64(unsafe { vspace.KERNEL_PML4 }, 0)
     // SAFETY: アドレスを取るだけ（BOOT_SLOTS はカーネルだけが使う起動用のスロット）
     let boot_slots = unsafe { &BOOT_SLOTS as *const [32]u64 as u64 }
     let mut cx = Ctx {
@@ -416,4 +416,9 @@ pub fn init(h: &Handoff) {
     console.puts(" initrd pages, entry ")
     console.hex(e.entry)
     console.puts(")\n")
+    // KPTI の自己検査：root task のユーザ用の表で見えるカーネルのページは、入口のコードと CPU の入口の領域と IDT だけ
+    let (kok, kn) = kura_kernel.arch.kpti.verify(cx.vs.obj() + 4096)
+    console.puts(if kok { "kura: KPTI: check OK: " } else { "kura: KPTI: check FAILED: " })
+    console.dec(kn)
+    console.puts(" kernel pages visible in the user page tables (no kernel data, stacks or physical memory map)\n")
 }

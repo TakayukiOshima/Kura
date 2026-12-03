@@ -2,6 +2,7 @@
 
 use kura_kernel.arch.cpu
 use kura_kernel.console
+use kura_kernel.arch.kpti
 
 extern "C" {
     fn kura_isr_addr(i: u64) -> u64
@@ -10,7 +11,8 @@ extern "C" {
     fn kura_load_idt(desc: u64)
 }
 
-/// コアごとの領域（GS ベース）。並びは entry.S と一致させる
+/// コアごとの非公開の領域（GS + 4 KiB、カーネルの表だけにある）。並びは entry.S と一致させる
+/// GS ベースは CPU の入口の領域（kpti.cea）で、+0 の入口のページはユーザの表にもある（退避用の欄・GDT・TSS・トランポリンのスタック）
 @repr(C)
 @derive(Clone, Copy)
 pub struct PerCpu {
@@ -19,33 +21,33 @@ pub struct PerCpu {
     pub current_tcb: u64
     pub scratch: u64
     pub core_id: u64
+    /// トランポリンのスタックの先頭（入口のページの終わり。ユーザへ戻るときの最後の数語を置く）
+    pub tramp_top: u64
 }
-
-pub static mut PERCPU: [64]PerCpu = [PerCpu { self_ptr: 0, kstack_top: 0, current_tcb: 0, scratch: 0, core_id: 0 }; 64]
 
 pub const KSTACK_SIZE: u64 = 16384
 @align(4096)
 pub static mut KSTACKS: [1048576]u8 = [0; 1048576]
-/// 二重フォールト・NMI 用の別スタック（IST1）
-@align(4096)
-static mut IST_STACKS: [262144]u8 = [0; 262144]
 
-/// コアごとの GDT（7 項目）と TSS（104 バイト）
-static mut GDT: [448]u64 = [0; 448]
-static mut TSS: [1664]u32 = [0; 1664]
-@align(16)
+/// IDT（全コアで共有）。KPTI でユーザの表にも読取専用で置くので、1 ページを占める（他の変数と同じページに置かない）
+@align(4096)
 static mut IDT: [512]u64 = [0; 512]
 static mut DESC: [2]u64 = [0; 2]
+/// 入口のページの中の GDT（7 項目）と TSS（104 バイト）の位置
+const GDT_OFF: u64 = 256
+const TSS_OFF: u64 = 512
 
-fn addr_of_gdt(i: u64) -> u64 {
-    // SAFETY: アドレスを取るだけ
-    unsafe { &GDT[((i & 63) * 7) as usize] as *const u64 as u64 }
-}
-
-/// コアごとの領域・スタックの置き場所（仮想アドレス）。起動時に、そのコアの NUMA ノードのメモリへ移す（0 なら静的領域）
-pub static mut PERCPU_PTR: [64]u64 = [0; 64]
+/// コアのカーネルスタックの置き場所と、CPU の入口の領域の物理ページ（3 ページ）。起動時に NUMA のノードのメモリに置く
 pub static mut KSTACK_TOP: [64]u64 = [0; 64]
-pub static mut IST_TOP: [64]u64 = [0; 64]
+pub static mut CEA_PA: [64]u64 = [0; 64]
+/// NUMA の配置ができなかったときの CPU の入口の領域（8 コアまで）
+@align(4096)
+static mut CEA_STATIC: [131072]u8 = [0; 131072]
+
+pub fn idt_va() -> u64 {
+    // SAFETY: アドレスを取るだけ
+    unsafe { &IDT as *const [512]u64 as u64 }
+}
 
 /// コア i のカーネルスタックの先頭（AP の起動に使う）
 pub fn kstack_top(i: u64) -> u64 {
@@ -56,58 +58,52 @@ pub fn kstack_top(i: u64) -> u64 {
     }
 }
 
-fn ist_top(i: u64) -> u64 {
-    // SAFETY: 同上
-    unsafe {
-        let t = IST_TOP[(i & 63) as usize]
-        if t != 0 { t } else { &IST_STACKS as *const [262144]u8 as u64 + ((i & 63) + 1) * 4096 }
-    }
-}
-
-fn percpu_addr(i: u64) -> u64 {
-    // SAFETY: 同上
-    unsafe {
-        let p = PERCPU_PTR[(i & 63) as usize]
-        if p != 0 { p } else { &PERCPU[(i & 63) as usize] as *const PerCpu as u64 }
-    }
-}
-
 pub fn percpu(i: u64) -> &'static mut PerCpu {
-    // SAFETY: i は 64 未満。各コアは自分の領域だけを書く。PERCPU_PTR はゼロ初期化した PerCpu 以上の領域を指す
-    unsafe { &mut *(percpu_addr(i) as *mut PerCpu) }
+    // SAFETY: i は 64 未満。CPU の入口の領域（init_core でつないだ）の +0x1000 は PerCpu 以上の大きさの、このコアの非公開のページ
+    unsafe { &mut *((kpti.cea(i) + 0x1000) as *mut PerCpu) }
 }
 
-/// コア i の GDT・TSS・IDT・syscall・保護機能を設定する
+/// コア i の CPU の入口の領域をつなぎ、GDT・TSS・IDT・syscall・保護機能を設定する
 pub fn init_core(i: u64) {
-    // SAFETY: 起動処理（割込み禁止・単一コア）の中で一度だけ行う。各値は Intel SDM の形式どおり
+    // SAFETY: 起動処理（割込み禁止・このコアだけ）の中で一度だけ行う。各値は Intel SDM の形式どおり
     unsafe {
+        let c = (i & 63) as usize
+        if CEA_PA[c] == 0 {
+            if i >= 8 { panic("no memory for the CPU entry area") }
+            CEA_PA[c] = kpti.kpa(&CEA_STATIC as *const [131072]u8 as u64) + (i & 7) * 0x4000
+        }
+        kpti.map_core(i, CEA_PA[c])
+        let base = kpti.cea(i)
+        cpu.invlpg(base)
+        cpu.invlpg(base + 0x1000)
+        cpu.invlpg(base + 0x2000)
         let kstack_top = kstack_top(i)
-        let ist_top = ist_top(i)
-        let self_ptr = percpu_addr(i)
+        let tramp = base + 4096
+        let ist_top = base + 0x3000
         let p = percpu(i)
-        p.self_ptr = self_ptr
+        p.self_ptr = base
         p.kstack_top = kstack_top
         p.core_id = i
-        // TSS：rsp0 = カーネルスタック、IST1 = 別スタック
-        let t0 = ((i & 63) * 26) as usize
-        TSS[t0 + 1] = kstack_top as u32
-        TSS[t0 + 2] = (kstack_top >> 32) as u32
-        TSS[t0 + 9] = ist_top as u32
-        TSS[t0 + 10] = (ist_top >> 32) as u32
-        TSS[t0 + 25] = 104 << 16
-        let tss = &TSS[t0] as *const u32 as u64
-        let g = ((i & 63) * 7) as usize
-        GDT[g] = 0
-        GDT[g + 1] = 0x00AF_9A00_0000_FFFF
-        GDT[g + 2] = 0x00CF_9200_0000_FFFF
-        GDT[g + 3] = 0x00CF_F200_0000_FFFF
-        GDT[g + 4] = 0x00AF_FA00_0000_FFFF
-        GDT[g + 5] = 103 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56)
-        GDT[g + 6] = tss >> 32
-        DESC[0] = (7 * 8 - 1) | (addr_of_gdt(i) << 16)
-        DESC[1] = addr_of_gdt(i) >> 48
+        p.tramp_top = tramp
+        // TSS（入口のページの中）：rsp0 = トランポリンのスタック（ユーザの表にもある）、IST1 = 別スタック
+        let tss = base + TSS_OFF
+        *((tss + 4) as *mut u32) = tramp as u32
+        *((tss + 8) as *mut u32) = (tramp >> 32) as u32
+        *((tss + 36) as *mut u32) = ist_top as u32
+        *((tss + 40) as *mut u32) = (ist_top >> 32) as u32
+        *((tss + 100) as *mut u32) = 104 << 16
+        let g = base + GDT_OFF
+        *(g as *mut u64) = 0
+        *((g + 8) as *mut u64) = 0x00AF_9A00_0000_FFFF
+        *((g + 16) as *mut u64) = 0x00CF_9200_0000_FFFF
+        *((g + 24) as *mut u64) = 0x00CF_F200_0000_FFFF
+        *((g + 32) as *mut u64) = 0x00AF_FA00_0000_FFFF
+        *((g + 40) as *mut u64) = 103 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56)
+        *((g + 48) as *mut u64) = tss >> 32
+        DESC[0] = (7 * 8 - 1) | ((base + GDT_OFF) << 16)
+        DESC[1] = (base + GDT_OFF) >> 48
         kura_load_gdt(&DESC as *const [2]u64 as u64)
-        // IDT：割込みゲート（DPL 0）。2（NMI）・8（二重フォールト）・18（マシンチェック）は IST1
+        // IDT：割込みゲート（DPL 0）。2（NMI）・8（二重フォールト）・18（マシンチェック）は IST1。CPU の入口の領域の写しで読み込む
         let mut v: u64 = 0
         while v < 256 {
             let h = kura_isr_addr(v)
@@ -116,11 +112,11 @@ pub fn init_core(i: u64) {
             IDT[(2 * v + 1) as usize] = h >> 32
             v += 1
         }
-        DESC[0] = (256 * 16 - 1) | ((&IDT as *const [512]u64 as u64) << 16)
-        DESC[1] = (&IDT as *const [512]u64 as u64) >> 48
+        DESC[0] = (256 * 16 - 1) | (kpti.IDT_VA << 16)
+        DESC[1] = kpti.IDT_VA >> 48
         kura_load_idt(&DESC as *const [2]u64 as u64)
-        // GS：カーネル実行中はコアごとの領域、ユーザへ戻るとき swapgs で入れ替える
-        cpu.wrmsr(0xC000_0101, self_ptr)
+        // GS：カーネル実行中は CPU の入口の領域、ユーザへ戻るとき swapgs で入れ替える
+        cpu.wrmsr(0xC000_0101, base)
         cpu.wrmsr(0xC000_0102, 0)
         // syscall：EFER.SCE | NXE、STAR（カーネル 0x08、ユーザ 0x1B/0x23）、LSTAR、SFMASK（IF・TF・DF・AC を落とす）
         cpu.wrmsr(0xC000_0080, cpu.rdmsr(0xC000_0080) | 1 | (1 << 11))
@@ -131,10 +127,11 @@ pub fn init_core(i: u64) {
     enable_protections()
 }
 
-/// CR0.WP、CR4 の SMEP・SMAP・UMIP・PGE・OSFXSR（SR-04）。CPU が持たない機能は飛ばして報告する
+/// CR0.WP、CR4 の SMEP・SMAP・UMIP・OSFXSR（SR-04）。CPU が持たない機能は飛ばして報告する
 fn enable_protections() {
     cpu.write_cr0((cpu.read_cr0() | (1 << 16) | (1 << 1) | (1 << 5)) & !(1u64 << 2) & !(1u64 << 3))
-    let mut cr4 = cpu.read_cr4() | (1 << 9) | (1 << 10) | (1 << 7)
+    // PGE（ビット 7）は使わない：グローバルなカーネルの TLB 項目が CR3 の切替えを越えて残ると KPTI が効かない
+    let mut cr4 = (cpu.read_cr4() | (1 << 9) | (1 << 10)) & !(1u64 << 7)
     let (_, b7, c7, _) = cpu.cpuid(7, 0)
     if (b7 >> 7) & 1 == 1 { cr4 |= 1 << 20 } else { console.puts("kura: warning: SMEP not available\n") }
     if (b7 >> 20) & 1 == 1 { cr4 |= 1 << 21 } else { console.puts("kura: warning: SMAP not available\n") }

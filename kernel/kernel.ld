@@ -9,7 +9,8 @@ PHDRS {
 }
 SECTIONS {
     . = 0;
-    .text : ALIGN(4096) { *(.text.entry) *(.text .text.*) } :text
+    /* .text.kpti：入口と出口のコード。KPTI でユーザの表にも置くので、他のコードとページを分ける */
+    .text : ALIGN(4096) { *(.text.entry) . = ALIGN(4096); __kpti_text_start = .; *(.text.kpti) . = ALIGN(4096); __kpti_text_end = .; *(.text .text.*) } :text
     . = ALIGN(4096);
     .rodata : ALIGN(4096) { *(.rodata .rodata.*) } :rodata
     .rela.dyn : { *(.rela.dyn) *(.rela.*) } :rodata

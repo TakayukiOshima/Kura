@@ -17,7 +17,8 @@ pub const MAX_NODES: u64 = 8
 pub const ANY: u64 = 0xFFFF
 const MAX_RANGES: usize = 32
 /// コア 1 つ分の領域：0 Core（8 KiB）、8 KiB PerCpu、12 KiB IST スタック（4 KiB）、16 KiB カーネルスタック（16 KiB）
-pub const CORE_BLOCK: u64 = 0x8000
+/// コアごとのデータ：0 スケジューラの状態、0x4000〜0x8000 カーネルスタック、0x8000〜0xB000 CPU の入口の領域（KPTI）
+pub const CORE_BLOCK: u64 = 0x10000
 
 pub static mut NODES: u64 = 1
 static mut RANGE_BASE: [32]u64 = [0; 32]
@@ -209,9 +210,8 @@ pub fn place_core(h: &Handoff, core: u64, apic: u64) {
     // SAFETY: 起動処理。このコアはまだ動いていない（BSP は gdt.init_core の前に呼ぶ）
     unsafe {
         sched.CORE_PTR[c] = va
-        gdt.PERCPU_PTR[c] = va + 0x2000
-        gdt.IST_TOP[c] = va + 0x4000
-        gdt.KSTACK_TOP[c] = va + CORE_BLOCK
+        gdt.KSTACK_TOP[c] = va + 0x8000
+        gdt.CEA_PA[c] = pa + 0x8000
         CORE_BLOCK_PA[c] = pa
         CORE_NODE[c] = want
     }

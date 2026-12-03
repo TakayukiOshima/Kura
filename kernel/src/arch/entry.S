@@ -6,8 +6,18 @@
  * context（TCB の先頭、8 バイト単位）：
  *   0 rax 1 rbx 2 rcx 3 rdx 4 rsi 5 rdi 6 rbp 7 r8 8 r9 9 r10 10 r11 11 r12 12 r13 13 r14 14 r15
  *   15 rip 16 rflags 17 rsp 18 fs_base 19 gs_base 20 入口の種類（0=syscall、1=割込み・例外・新規）
- * コアごとの領域（GS ベース）：0 自身 8 カーネルスタックの先頭 16 現在の TCB 24 退避用 32 コア番号
+ * GS ベース = CPU の入口の領域（KPTI）。+0 の入口のページはユーザの表にもある：0 ユーザの rsp の退避 8 ユーザの rax の退避。
+ * +4096 の非公開の領域（カーネルの表だけ）：+0 自身 +8 カーネルスタックの先頭 +16 現在の TCB +24 退避用 +32 コア番号
+ * +40 トランポリンのスタックの先頭。
+ * KPTI：ユーザは VSpace のユーザ用の表（カーネル用 + 4 KiB）で動く。入口で CR3 のビット 12 を落としてカーネル用へ、
+ * 出口で立ててユーザ用へ切り替える。切替えの前後で動くコードはすべて .text.kpti（ユーザの表にもある）に置く。
  */
+    .set G_URSP, 0
+    .set G_URAX, 8
+    .set G_KSTACK, 4104
+    .set G_TCB, 4112
+    .set G_SCRATCH, 4120
+    .set G_TRAMP, 4136
     .set CTX_RIP, 120
     .set CTX_RFLAGS, 128
     .set CTX_RSP, 136
@@ -26,13 +36,19 @@ _start:
     hlt
     jmp 1b
 
-    .text
+    .section .text.kpti, "ax"
 /* ---------------- syscall ---------------- */
     .globl kura_syscall_entry
 kura_syscall_entry:
     swapgs
-    movq %rsp, %gs:24
-    movq %gs:16, %rsp
+    movq %rsp, %gs:G_URSP
+    movq %rax, %gs:G_URAX
+    /* カーネル用の表へ（ユーザ用 = カーネル用 + 4 KiB） */
+    movq %cr3, %rax
+    andq $-4097, %rax
+    movq %rax, %cr3
+    movq %gs:G_URAX, %rax
+    movq %gs:G_TCB, %rsp
     movq %rax, 0(%rsp)
     movq %rbx, 8(%rsp)
     movq %rcx, 16(%rsp)
@@ -50,10 +66,10 @@ kura_syscall_entry:
     movq %r15, 112(%rsp)
     movq %rcx, CTX_RIP(%rsp)
     movq %r11, CTX_RFLAGS(%rsp)
-    movq %gs:24, %rax
+    movq %gs:G_URSP, %rax
     movq %rax, CTX_RSP(%rsp)
     movq $0, CTX_KIND(%rsp)
-    movq %gs:8, %rsp
+    movq %gs:G_KSTACK, %rsp
     xorq %rbp, %rbp
     call kura_syscall
     jmp kura_return_to_user
@@ -333,8 +349,14 @@ isr_common:
     testq $3, 24(%rsp)
     jz kernel_trap
     swapgs
-    movq %rax, %gs:24
-    movq %gs:16, %rax
+    /* カーネル用の表へ。スタックはトランポリン（入口のページ、両方の表にある） */
+    movq %rax, %gs:G_URAX
+    movq %cr3, %rax
+    andq $-4097, %rax
+    movq %rax, %cr3
+    movq %gs:G_URAX, %rax
+    movq %rax, %gs:G_SCRATCH
+    movq %gs:G_TCB, %rax
     movq %rbx, 8(%rax)
     movq %rcx, 16(%rax)
     movq %rdx, 24(%rax)
@@ -349,7 +371,7 @@ isr_common:
     movq %r13, 96(%rax)
     movq %r14, 104(%rax)
     movq %r15, 112(%rax)
-    movq %gs:24, %rbx
+    movq %gs:G_SCRATCH, %rbx
     movq %rbx, 0(%rax)
     movq 16(%rsp), %rbx
     movq %rbx, CTX_RIP(%rax)
@@ -361,7 +383,7 @@ isr_common:
     movq 0(%rsp), %rdi
     movq 8(%rsp), %rsi
     movq %cr2, %rdx
-    movq %gs:8, %rsp
+    movq %gs:G_KSTACK, %rsp
     xorq %rbp, %rbp
     call kura_user_trap
     jmp kura_return_to_user
@@ -377,11 +399,18 @@ kernel_trap:
     pushq %r9
     pushq %r10
     pushq %r11
-    movq 72(%rsp), %rdi
-    movq 80(%rsp), %rsi
-    leaq 88(%rsp), %rdx
+    /* 出口の途中（ユーザ用の表に切り替えた後）に NMI などが来たときは、カーネル用の表へ戻してから処理し、元に戻す */
+    movq %cr3, %rax
+    pushq %rax
+    andq $-4097, %rax
+    movq %rax, %cr3
+    movq 80(%rsp), %rdi
+    movq 88(%rsp), %rsi
+    leaq 96(%rsp), %rdx
     movq %cr2, %rcx
     call kura_kernel_trap
+    popq %rax
+    movq %rax, %cr3
     popq %r11
     popq %r10
     popq %r9
@@ -398,7 +427,7 @@ kernel_trap:
     .globl kura_return_to_user
 kura_return_to_user:
     call kura_prepare_return
-    /* RAX = 次に動かすスレッドの TCB（仮想アドレス）。GS の現在の TCB も更新済み */
+    /* RAX = 次に動かすスレッドの TCB（仮想アドレス）。GS の現在の TCB も更新済み。CR3 はその VSpace のカーネル用の表 */
     movq %rax, %rsp
     cmpq $0, CTX_KIND(%rsp)
     jne 2f
@@ -408,7 +437,6 @@ kura_return_to_user:
     ja 2f
     /* sysretq：RCX = rip、R11 = rflags（syscall 命令の規約どおり、この2つは呼出し側で破壊される） */
     movq CTX_RFLAGS(%rsp), %r11
-    movq 0(%rsp), %rax
     movq 8(%rsp), %rbx
     movq 24(%rsp), %rdx
     movq 32(%rsp), %rsi
@@ -421,15 +449,24 @@ kura_return_to_user:
     movq 96(%rsp), %r13
     movq 104(%rsp), %r14
     movq 112(%rsp), %r15
-    movq CTX_RSP(%rsp), %rsp
+    /* 最後の 2 語（rax・rsp）は入口のページへ移す（ユーザ用の表に切り替えた後も読める） */
+    movq 0(%rsp), %rax
+    movq %rax, %gs:G_URAX
+    movq CTX_RSP(%rsp), %rax
+    movq %rax, %gs:G_URSP
     /* ユーザへ戻る前に CPU バッファを消去する（MDS 対策、SR-06） */
     verw kura_user_ds(%rip)
+    movq %cr3, %rax
+    orq $0x1000, %rax
+    movq %rax, %cr3
+    movq %gs:G_URSP, %rsp
+    movq %gs:G_URAX, %rax
     swapgs
     sysretq
 2:
-    /* iretq：割込みで止まったスレッドや新しいスレッドは全レジスタを復元する */
+    /* iretq：割込みで止まったスレッドや新しいスレッドは全レジスタを復元する。フレームはトランポリンのスタックに作る */
     movq %rsp, %rax
-    movq %gs:8, %rsp
+    movq %gs:G_TRAMP, %rsp
     pushq $USER_SS
     pushq CTX_RSP(%rax)
     pushq CTX_RFLAGS(%rax)
@@ -449,11 +486,16 @@ kura_return_to_user:
     movq 96(%rax), %r13
     movq 104(%rax), %r14
     movq 112(%rax), %r15
-    movq 0(%rax), %rax
+    pushq 0(%rax)
     verw kura_user_ds(%rip)
+    movq %cr3, %rax
+    orq $0x1000, %rax
+    movq %rax, %cr3
+    popq %rax
     swapgs
     iretq
 
+    .text
 /* アイドル：割込みを許して待つ。割込みは kernel_trap で処理され、ここへ戻る */
     .globl kura_idle_wait
 kura_idle_wait:
@@ -740,6 +782,14 @@ boot_stack_top:
 kura_isr_addr:
     leaq kura_isr_table(%rip), %rax
     movq (%rax,%rdi,8), %rax
+    ret
+    .globl kura_kpti_text_start
+kura_kpti_text_start:
+    leaq __kpti_text_start(%rip), %rax
+    ret
+    .globl kura_kpti_text_end
+kura_kpti_text_end:
+    leaq __kpti_text_end(%rip), %rax
     ret
     .globl kura_syscall_addr
 kura_syscall_addr:

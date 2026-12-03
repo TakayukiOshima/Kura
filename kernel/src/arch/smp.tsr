@@ -48,7 +48,7 @@ pub fn active() -> bool {
 pub fn this_core() -> u64 {
     if !active() { return 0 }
     // SAFETY: ACTIVE のとき GS ベースはこのコアの PerCpu を指し、32 バイト目がコア番号
-    unsafe { asm("movq %gs:32, $0", "=r") }
+    unsafe { asm("movq %gs:4128, $0", "=r") }
 }
 
 fn bkl() -> *mut u64 {

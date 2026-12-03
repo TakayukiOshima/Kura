@@ -87,7 +87,8 @@ pub fn object_size_bits(t: u64, size_bits: u64) -> u64 {
         OBJ_ENDPOINT => 4
         OBJ_NOTIFICATION => 5
         OBJ_REPLY => 5
-        OBJ_VSPACE => 12
+        // カーネル用とユーザ用（KPTI）の最上位の表 2 枚
+        OBJ_VSPACE => 13
         OBJ_PAGE_TABLE => 12
         OBJ_FRAME => size_bits
         OBJ_IO_SPACE => 14
