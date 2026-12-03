@@ -118,7 +118,7 @@ restart = "always"
 caps = []
 
 # Linux 互換レイヤ（基本設計書 7.4）：Linux の静的な実行ファイル hello-linux を動かす。
-# アプリに渡すのは /srv/www の読取権・/data の読み書きの権限・8080 番の待受権・乱数だけ
+# アプリに渡すのは /srv/www の読取権・/data の読み書きの権限・8080 番の待受権（TCP と UDP、0x10000 | 8080）・乱数だけ
 [[server]]
 name = "linux"
 image = "linux.elf"
@@ -131,7 +131,7 @@ initrd = true
 linux_app = "hello-linux"
 caps = [
   { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3003 },
-  { to = "net",   kind = "endpoint", rights = "W", badge = 8080 },
+  { to = "net",   kind = "endpoint", rights = "W", badge = 0x11F90 },
   { to = "keys",  kind = "endpoint", rights = "W", badge = 2 },
 ]
 

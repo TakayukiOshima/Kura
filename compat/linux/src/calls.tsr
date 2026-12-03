@@ -5,7 +5,8 @@
 use kura_linux.k
 use kura_linux.mem
 use kura_linux.st
-use kura_linux.st.{Fd, fd, F_NONE, F_CONSOLE, F_FILE, F_DIR, F_SOCK, F_LISTEN, F_STREAM, F_EPOLL, F_URING}
+use kura_linux.st.{Fd, fd, F_NONE, F_CONSOLE, F_FILE, F_DIR, F_SOCK, F_LISTEN, F_STREAM, F_EPOLL, F_URING, F_UDP, F_PIPE, F_EVENTFD}
+use kura_linux.sig
 use kura_libos.{io, sys, inv, server}
 use kura_abi
 
@@ -45,6 +46,10 @@ pub const EIO: i64 = 5
 pub const ENETUNREACH: i64 = 101
 pub const ECONNRESET: i64 = 104
 pub const EINPROGRESS: i64 = 115
+pub const ESRCH: i64 = 3
+pub const EINTR: i64 = 4
+pub const EMSGSIZE: i64 = 90
+pub const EDESTADDRREQ: i64 = 89
 
 pub const PID: u64 = 1000
 
@@ -125,6 +130,217 @@ fn fs_write_from(id: u64, pos: u64, src: u64, n: u64) -> i64 {
 }
 
 fn fs_size(id: u64) -> u64 { sys.call(CAP_FS, kura_abi.FS_STAT, 1, [id, 0, 0, 0]).mr(1) }
+
+// ---------------- UDP ----------------
+
+/// 未結び付けなら一時ポートに結び付ける
+fn udp_bind(i: u64, port: u64) -> i64 {
+    if fd(i).id != st.UNBOUND { return if port == 0 { 0 } else { -EINVAL } }
+    let r = sys.call(CAP_NET, kura_abi.NET_UDP_BIND, 1, [port, 0, 0, 0])
+    match r.mr(0) {
+        kura_abi.OK => { fd(i).id = r.mr(1); fd(i).port = r.mr(2); 0 }
+        kura_abi.E_PERMISSION_DENIED => -EACCES
+        kura_abi.E_DELETE_FIRST => -EADDRINUSE
+        _ => -ENOMEM
+    }
+}
+
+/// 宛先（0 と 127.0.0.0/8 はループバック）へデータグラムを送る
+fn udp_send(i: u64, buf: u64, n: u64, ip: u64, port: u64) -> i64 {
+    if n > sys.BYTES_MAX { return -EMSGSIZE }
+    if port == 0 { return -EDESTADDRREQ }
+    let b = udp_bind(i, 0)
+    if b < 0 { return b }
+    sys.put_bytes(mem.bytes(buf, n))
+    let dst = if ip == 0 { 0x7F00_0001 } else { ip }
+    let r = sys.call(CAP_NET, kura_abi.NET_SENDTO, sys.words_for(n), [fd(i).id, n, dst, port])
+    match r.mr(0) {
+        kura_abi.OK => r.mr(1) as i64
+        kura_abi.E_PERMISSION_DENIED => -EACCES
+        kura_abi.E_FAILED_LOOKUP => -ENETUNREACH
+        _ => -EINVAL
+    }
+}
+
+/// データグラムを 1 つ受け取る（長さを返す。送り元を addr に書く）。なければ -1000（待つ）か -EAGAIN
+fn udp_recv(i: u64, buf: u64, n: u64, addr: u64, alenp: u64, nonblock: bool) -> i64 {
+    if fd(i).id == st.UNBOUND { return if nonblock || fd(i).nonblock { -EAGAIN } else { -1000 } }
+    let want = if n > sys.BYTES_MAX { sys.BYTES_MAX } else { n }
+    let r = sys.call(CAP_NET, kura_abi.NET_RECVFROM, 2, [fd(i).id, want, 0, 0])
+    if r.mr(0) == kura_abi.E_TIMEOUT { return if nonblock || fd(i).nonblock { -EAGAIN } else { -1000 } }
+    if r.mr(0) != kura_abi.OK { return -EINVAL }
+    let got = r.mr(1)
+    let src = r.mr(2)
+    let sport = r.mr(3)
+    let mut k: u64 = 0
+    while k < got { mem.w8(buf + k, sys.get_byte(k)); k += 1 }
+    write_sockaddr(addr, alenp, sport, if src == 0x7F00_0001 { 0 } else { src })
+    got as i64
+}
+
+// ---------------- パイプ・socketpair・eventfd ----------------
+
+fn pipe_new() -> Option[u64] {
+    let mut i: u64 = 0
+    while i < st.NPIPE as u64 {
+        if !st.pipe(i).used {
+            *st.pipe(i) = st.Pipe { used: true, head: 0, len: 0, readers: 0, writers: 0 }
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// 記述子 f がパイプを参照し始めた・やめた（dup・close）
+fn pipe_ref(f: &Fd, d: i64) {
+    if f.kind != F_PIPE { return }
+    if f.id != st.NOPIPE { let p = st.pipe(f.id); p.readers = (p.readers as i64 + d) as u64 }
+    if f.port != st.NOPIPE { let p = st.pipe(f.port); p.writers = (p.writers as i64 + d) as u64 }
+    if d < 0 {
+        if f.id != st.NOPIPE && st.pipe(f.id).readers == 0 && st.pipe(f.id).writers == 0 { st.pipe(f.id).used = false }
+        if f.port != st.NOPIPE && st.pipe(f.port).readers == 0 && st.pipe(f.port).writers == 0 { st.pipe(f.port).used = false }
+    }
+}
+
+fn dup_fd(f: Fd) -> i64 {
+    let r = st.alloc_fd(f)
+    if r >= 0 { pipe_ref(&f, 1) }
+    r
+}
+
+fn pipe_read(f: &Fd, buf: u64, n: u64, nonblock: bool) -> i64 {
+    if f.id == st.NOPIPE { return -EBADF }
+    let p = st.pipe(f.id)
+    if p.len == 0 {
+        if p.writers == 0 { return 0 }
+        return if nonblock || f.nonblock { -EAGAIN } else { -1000 }
+    }
+    let m = if n < p.len { n } else { p.len }
+    let mut k: u64 = 0
+    while k < m { mem.w8(buf + k, *st.pipe_byte(f.id, p.head + k)); k += 1 }
+    p.head = (p.head + m) % st.PIPE_CAP
+    p.len -= m
+    m as i64
+}
+
+fn pipe_write(f: &Fd, buf: u64, n: u64) -> i64 {
+    if f.port == st.NOPIPE { return -EBADF }
+    let p = st.pipe(f.port)
+    if p.readers == 0 { return -EPIPE }
+    let space = st.PIPE_CAP - p.len
+    if space == 0 { return if f.nonblock { -EAGAIN } else { -1000 } }
+    let m = if n < space { n } else { space }
+    let mut k: u64 = 0
+    while k < m { *st.pipe_byte(f.port, p.head + p.len + k) = mem.bytes(buf + k, 1)[0]; k += 1 }
+    p.len += m
+    m as i64
+}
+
+fn evf(i: u64) -> &'static mut u64 {
+    // SAFETY: 互換レイヤは単一スレッド。i < 8
+    unsafe { &mut st.EVF[(i as usize) % st.NEVF] }
+}
+
+// ---------------- poll・select ----------------
+
+/// pollfd の並び（各 8 バイト）を調べて revents を書く。準備のできた数
+fn poll_scan(fds: u64, n: u64) -> i64 {
+    let mut cnt: i64 = 0
+    let mut k: u64 = 0
+    while k < n {
+        let e = fds + k * 8
+        let f = mem.r32(e) as i32 as i64
+        let ev = (mem.r32(e + 4) & 0xFFFF) as u32
+        let rev: u32 = if f < 0 { 0 } else if !st.valid(f) { 0x20 } else { readiness(f) & (ev | 0x18) }
+        mem.w16(e + 6, rev as u16)
+        if rev != 0 { cnt += 1 }
+        k += 1
+    }
+    cnt
+}
+
+/// select の集合（読む・書く・例外）を調べる。write なら結果で書き換える。準備のできた数
+fn select_scan(n: u64, rs: u64, ws: u64, es: u64, write: bool) -> i64 {
+    let words = (n + 63) / 64
+    let mut cnt: i64 = 0
+    let mut w: u64 = 0
+    while w < words {
+        let r = if rs != 0 { mem.r64(rs + w * 8) } else { 0 }
+        let wr = if ws != 0 { mem.r64(ws + w * 8) } else { 0 }
+        let mut ro: u64 = 0
+        let mut wo: u64 = 0
+        let mut b: u64 = 0
+        while b < 64 && w * 64 + b < n {
+            let m = 1u64 << b
+            if (r | wr) & m != 0 {
+                let f = (w * 64 + b) as i64
+                let rd = if st.valid(f) { readiness(f) } else { 0x8 }
+                if r & m != 0 && rd & (1 | 0x10 | 0x8) != 0 { ro |= m; cnt += 1 }
+                if wr & m != 0 && rd & (4 | 0x8) != 0 { wo |= m; cnt += 1 }
+            }
+            b += 1
+        }
+        if write {
+            if rs != 0 { mem.w64(rs + w * 8, ro) }
+            if ws != 0 { mem.w64(ws + w * 8, wo) }
+            if es != 0 { mem.w64(es + w * 8, 0) }
+        }
+        w += 1
+    }
+    cnt
+}
+
+fn sets_ok(n: u64, rs: u64, ws: u64, es: u64) -> bool {
+    let bytes = (n + 63) / 64 * 8
+    (rs == 0 || mem.ok(rs, bytes, true)) && (ws == 0 || mem.ok(ws, bytes, true)) && (es == 0 || mem.ok(es, bytes, true))
+}
+
+// ---------------- 記述子の状態（stat・statx） ----------------
+
+/// （mode、大きさ、更新時刻 ns）
+fn stat_vals(i: u64) -> (u32, u64, u64) {
+    let f = *fd(i)
+    match f.kind {
+        F_FILE => {
+            let s = sys.call(CAP_FS, kura_abi.FS_STAT, 1, [f.id, 0, 0, 0])
+            (if f.oflags & 1 != 0 { 0o100644 } else { 0o100444 }, s.mr(1), s.mr(2))
+        }
+        F_DIR => (0o040555, 4096, 0)
+        F_CONSOLE => (0o020620, 0, 0)
+        F_PIPE => (0o010600, if f.id != st.NOPIPE { st.pipe(f.id).len } else { 0 }, 0)
+        F_EVENTFD => (0o100600, 0, 0)
+        _ => (0o140777, 0, 0)
+    }
+}
+
+fn statx_into(i: u64, b: u64) -> i64 {
+    if !mem.ok(b, 256, true) { return -EFAULT }
+    let mut z: u64 = 0
+    while z < 256 { mem.w64(b + z, 0); z += 8 }
+    let (mode, size, mt) = stat_vals(i)
+    // stx_mask（基本の項目）、stx_blksize、stx_nlink、stx_mode、stx_ino、stx_size、stx_blocks、stx_mtime
+    mem.w32(b, 0x7FF)
+    mem.w32(b + 4, 4096)
+    mem.w32(b + 16, 1)
+    mem.w16(b + 28, mode as u16)
+    mem.w64(b + 32, i + 1)
+    mem.w64(b + 40, size)
+    mem.w64(b + 48, (size + 511) / 512)
+    if mt != 0 {
+        mem.w64(b + 112, EPOCH_BASE + mt / 1_000_000_000)
+        mem.w32(b + 120, (mt % 1_000_000_000) as u32)
+    }
+    0
+}
+
+/// 送受信のメッセージ（msghdr）の iovec を一時領域に集める・散らす（UDP は 1 つのデータグラム、最大 928 バイト）
+fn iov_total(iov: u64, cnt: u64) -> u64 {
+    let mut t: u64 = 0
+    let mut k: u64 = 0
+    while k < cnt { t += mem.r64(iov + 16 * k + 8); k += 1 }
+    t
+}
 /// ファイルの pos から最大 n バイトを dst（アプリのメモリ）へ読む
 fn fs_read_into(id: u64, pos: u64, dst: u64, n: u64) -> i64 {
     let mut done: u64 = 0
@@ -190,8 +406,12 @@ pub fn close(i: i64) -> i64 {
     if !st.valid(i) { return -EBADF }
     let u = i as u64
     let f = *fd(u)
+    pipe_ref(&f, -1)
     if !shared(u) {
         match f.kind {
+            F_UDP => { if f.id != st.UNBOUND { net1(kura_abi.NET_CLOSE, f.id); } }
+            // SAFETY: 互換レイヤは単一スレッド
+            F_EVENTFD => unsafe { st.EVF_USED[(f.id as usize) % st.NEVF] = false }
             F_FILE | F_DIR => { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [f.id, 0, 0, 0]); }
             F_LISTEN | F_STREAM => { net1(kura_abi.NET_CLOSE, f.id); }
             F_EPOLL => { st.ep(f.id).used = false }
@@ -230,6 +450,22 @@ fn read(i: i64, buf: u64, n: u64, nonblock_override: bool) -> i64 {
             r
         }
         F_DIR => -EISDIR
+        F_UDP => {
+            let r = udp_recv(i as u64, buf, n, 0, 0, nonblock_override)
+            r
+        }
+        F_PIPE => pipe_read(f, buf, n, nonblock_override)
+        F_EVENTFD => {
+            if n < 8 { return -EINVAL }
+            let c = *evf(f.id)
+            if c == 0 { return if f.nonblock || nonblock_override { -EAGAIN } else { -1000 } }
+            // SAFETY: 互換レイヤは単一スレッド
+            let sem = unsafe { st.EVF_SEM[(f.id as usize) % st.NEVF] }
+            let v = if sem { 1 } else { c }
+            *evf(f.id) = c - v
+            mem.w64(buf, v)
+            8
+        }
         _ => -EINVAL
     }
 }
@@ -257,6 +493,15 @@ fn write(i: i64, buf: u64, n: u64) -> i64 {
             w
         }
         F_DIR => -EISDIR
+        F_UDP => { let (ip, port) = (f.peer_ip, f.peer_port); udp_send(i as u64, buf, n, ip, port) }
+        F_PIPE => pipe_write(f, buf, n)
+        F_EVENTFD => {
+            if n < 8 { return -EINVAL }
+            let v = mem.r64(buf)
+            if v == 0xFFFF_FFFF_FFFF_FFFF { return -EINVAL }
+            *evf(f.id) = evf(f.id).wrapping_add(v)
+            8
+        }
         _ => -EINVAL
     }
 }
@@ -293,15 +538,17 @@ fn open(path: &[]u8, flags: u64) -> i64 {
     st.alloc_fd(f)
 }
 
-/// パス（相対パスは "/" を起点にする）
+/// パス（相対パスは作業ディレクトリ（chdir、既定は "/"）を起点にする）
 fn path_arg(dirfd: i64, addr: u64, out: &mut [256]u8) -> Option[usize] {
     let mut raw: [256]u8 = [0; 256]
     let n = mem.cstr(addr, &mut raw)?
     let mut k: usize = 0
     if n == 0 || raw[0] != 47 {
         if dirfd != -100 { return None }
-        out[0] = 47
-        k = 1
+        // SAFETY: 互換レイヤは単一スレッド
+        let cl = unsafe { st.CWD_LEN }
+        while k < cl && k < 200 { out[k] = unsafe { st.CWD[k] }; k += 1 }
+        if k == 0 || out[k - 1] != 47 { out[k] = 47; k += 1 }
     }
     let mut i: usize = 0
     while i < n && k < 255 { out[k] = raw[i]; k += 1; i += 1 }
@@ -313,17 +560,8 @@ fn stat_into(i: u64, sb: u64) -> i64 {
     let f = *fd(i)
     let mut z2: u64 = 0
     while z2 < 144 { mem.w64(sb + z2, 0); z2 += 8 }
-    let mut mtime: u64 = 0
-    let (mode, size): (u32, u64) = match f.kind {
-        F_FILE => {
-            let s = sys.call(CAP_FS, kura_abi.FS_STAT, 1, [f.id, 0, 0, 0])
-            mtime = s.mr(2)
-            (if f.oflags & 1 != 0 { 0o100644 } else { 0o100444 }, s.mr(1))
-        }
-        F_DIR => (0o040555, 4096)
-        F_CONSOLE => (0o020620, 0)
-        _ => (0o140777, 0)
-    }
+    let _ = f
+    let (mode, size, mtime) = stat_vals(i)
     mem.w64(sb + 8, i + 1)
     mem.w64(sb + 16, 1)
     mem.w32(sb + 24, mode)
@@ -436,6 +674,25 @@ fn readiness(i: i64) -> u32 {
             if b & kura_abi.NET_POLL_ERR != 0 { e |= 0x8 }
             e
         }
+        F_UDP => {
+            if f.id == st.UNBOUND { return 4 }
+            let b = net1(kura_abi.NET_POLL, f.id).mr(1)
+            (if b & kura_abi.NET_POLL_IN != 0 { 1 } else { 0 }) | 4
+        }
+        F_PIPE => {
+            let mut e: u32 = 0
+            if f.id != st.NOPIPE {
+                let p = *st.pipe(f.id)
+                if p.len > 0 || p.writers == 0 { e |= 1 }
+                if p.writers == 0 { e |= 0x10 | 0x2000 }
+            }
+            if f.port != st.NOPIPE {
+                let p = *st.pipe(f.port)
+                if p.readers == 0 { e |= 0x8 } else if p.len < st.PIPE_CAP { e |= 4 }
+            }
+            e
+        }
+        F_EVENTFD => (if *evf(f.id) > 0 { 1 } else { 0 }) | 4
         _ => 0
     }
 }
@@ -516,7 +773,7 @@ fn uring_op(op: u64, fdn: i64, off: u64, addr: u64, len: u64) -> i64 {
                 read(fdn, addr, len, true)
             }
         }
-        23 | 26 => write(fdn, addr, len)
+        23 | 26 => { let x = write(fdn, addr, len); if x == -1000 { -EAGAIN } else { x } }
         13 => accept(fdn, 0, 0, 0, true)
         19 => close(fdn)
         _ => {
@@ -728,7 +985,11 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             if x == -1000 { return Res.Defer(st.P_READ, 0, a) }
             x
         }
-        1 => write(i0, a[1], a[2])
+        1 => {
+            let x = write(i0, a[1], a[2])
+            if x == -1000 { return Res.Defer(st.P_WRITE, 0, a) }
+            x
+        }
         3 => close(i0)
         4 | 6 => {
             // stat / lstat
@@ -805,7 +1066,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         }
         11 => mem.munmap(a[0], a[1])
         12 => mem.brk(a[0]) as i64
-        13 | 14 | 131 | 273 | 28 | 26 => 0
+        131 | 273 | 28 | 26 => 0
         16 => {
             // ioctl：FIONBIO だけを扱う。端末の問い合わせは ENOTTY（端末ではない）
             if a[1] == 0x5421 && st.valid(i0) && mem.ok(a[2], 4, false) { fd(a[0]).nonblock = mem.r32(a[2]) != 0; 0 } else { -ENOTTY }
@@ -824,7 +1085,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 while k < cnt {
                     let base = mem.r64(a[1] + 16 * k)
                     let l = mem.r64(a[1] + 16 * k + 8)
-                    let x = if nr == 19 { read(i0, base, l, true) } else { write(i0, base, l) }
+                    let x0 = if nr == 19 { read(i0, base, l, true) } else { write(i0, base, l) }
+                    let x = if x0 == -1000 { -EAGAIN } else { x0 }
                     if x < 0 { if total == 0 { res = x }; break }
                     total += x
                     if (x as u64) < l { break }
@@ -845,10 +1107,10 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         24 => 0
         32 | 33 | 292 => {
             // dup / dup2 / dup3
-            if !st.valid(i0) { -EBADF } else if nr == 32 { st.alloc_fd(*fd(a[0])) } else {
+            if !st.valid(i0) { -EBADF } else if nr == 32 { dup_fd(*fd(a[0])) } else {
                 let nf = a[1] as i64
                 if nf < 0 || nf >= st.NFD as i64 { -EBADF } else {
-                    if nf != i0 { if st.valid(nf) { close(nf); }; *fd(a[1]) = *fd(a[0]) }
+                    if nf != i0 { if st.valid(nf) { close(nf); }; *fd(a[1]) = *fd(a[0]); pipe_ref(fd(a[1]), 1) }
                     nf
                 }
             }
@@ -899,11 +1161,12 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             }
         }
         41 => {
-            // socket：IPv4・IPv6 の TCP（ストリーム）だけ
+            // socket：IPv4・IPv6 の TCP（ストリーム）と UDP（データグラム）
             let ty = a[1] & 0xF
-            if a[0] != 2 && a[0] != 10 { -EAFNOSUPPORT } else if ty != 1 { -EPROTONOSUPPORT } else {
+            if a[0] != 2 && a[0] != 10 { -EAFNOSUPPORT } else if ty != 1 && ty != 2 { -EPROTONOSUPPORT } else {
                 let mut f = st.none_fd()
-                f.kind = F_SOCK
+                f.kind = if ty == 2 { F_UDP } else { F_SOCK }
+                if ty == 2 { f.id = st.UNBOUND }
                 f.nonblock = a[1] & 0x800 != 0
                 st.alloc_fd(f)
             }
@@ -911,7 +1174,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         49 => {
             if !st.valid(i0) { -EBADF } else {
                 match sockaddr_port(a[1], a[2]) {
-                    Some(p) => { fd(a[0]).port = p; 0 }
+                    Some(p) => if fd(a[0]).kind == F_UDP { udp_bind(a[0], p) } else { fd(a[0]).port = p; 0 }
                     None => -EINVAL
                 }
             }
@@ -921,6 +1184,18 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 let r = net1(kura_abi.NET_LISTEN, fd(a[0]).port)
                 let e = r.mr(0)
                 if e == kura_abi.OK { fd(a[0]).kind = F_LISTEN; fd(a[0]).id = r.mr(1); 0 } else if e == kura_abi.E_PERMISSION_DENIED { -EACCES } else if e == kura_abi.E_DELETE_FIRST { -EADDRINUSE } else { -EINVAL }
+            }
+        }
+        42 if st.valid(i0) && fd(a[0]).kind == F_UDP => {
+            // UDP の connect：既定の宛先を覚える（結び付けがなければ一時ポートに）
+            match (sockaddr_port(a[1], a[2]), sockaddr_ip(a[1], a[2])) {
+                (Some(p), Some(ip)) => {
+                    if ip == 1 { -ENETUNREACH } else {
+                        let b = udp_bind(a[0], 0)
+                        if b < 0 { b } else { fd(a[0]).peer_ip = ip; fd(a[0]).peer_port = p; 0 }
+                    }
+                }
+                _ => -EINVAL
             }
         }
         42 => {
@@ -950,7 +1225,83 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             if x == -1000 { return Res.Defer(st.P_ACCEPT, 0, a) }
             x
         }
-        44 => write(i0, a[1], a[2])
+        44 if st.valid(i0) && fd(a[0]).kind == F_UDP => {
+            // sendto：宛先があればそこへ、なければ connect した宛先へ
+            if !mem.ok(a[1], a[2], false) { -EFAULT } else if a[4] != 0 {
+                match (sockaddr_port(a[4], a[5]), sockaddr_ip(a[4], a[5])) {
+                    (Some(p), Some(ip)) => if ip == 1 { -ENETUNREACH } else { udp_send(a[0], a[1], a[2], ip, p) }
+                    _ => -EINVAL
+                }
+            } else { let (ip, p) = (fd(a[0]).peer_ip, fd(a[0]).peer_port); udp_send(a[0], a[1], a[2], ip, p) }
+        }
+        45 if st.valid(i0) && fd(a[0]).kind == F_UDP => {
+            if !mem.ok(a[1], a[2], true) { -EFAULT } else {
+                let x = udp_recv(a[0], a[1], a[2], a[4], a[5], a[3] & 0x40 != 0)
+                if x == -1000 { return Res.Defer(st.P_RECVFROM, 0, a) }
+                x
+            }
+        }
+        46 | 47 => {
+            // sendmsg・recvmsg：iovec を一時領域に集めて送る・受け取って散らす（宛先・送り元は msg_name）
+            let m = a[1]
+            if !st.valid(i0) { -EBADF } else if !mem.ok(m, 56, true) { -EFAULT } else {
+                let name = mem.r64(m)
+                let namelen = mem.r32(m + 8) as u64
+                let iov = mem.r64(m + 16)
+                let cnt = mem.r64(m + 24)
+                if cnt > 64 || !mem.ok(iov, cnt * 16, false) { -EFAULT } else {
+                    let total = iov_total(iov, cnt)
+                    let tmp_n = if total > 928 { 928 } else { total }
+                    let tmp = mem.mmap_anon(4096, 3)
+                    if tmp < 0 { -ENOMEM } else {
+                        let tb = tmp as u64
+                        let res: i64 = if nr == 46 {
+                            let mut off: u64 = 0
+                            let mut k: u64 = 0
+                            while k < cnt && off < tmp_n {
+                                let base = mem.r64(iov + 16 * k)
+                                let l = mem.r64(iov + 16 * k + 8)
+                                let c = if l > tmp_n - off { tmp_n - off } else { l }
+                                if mem.ok(base, c, false) { let mut q: u64 = 0; while q < c { mem.w8(tb + off + q, mem.bytes(base + q, 1)[0]); q += 1 } }
+                                off += c
+                                k += 1
+                            }
+                            if fd(a[0]).kind == F_UDP {
+                                if name != 0 {
+                                    match (sockaddr_port(name, namelen), sockaddr_ip(name, namelen)) {
+                                        (Some(p), Some(ip)) => udp_send(a[0], tb, off, ip, p)
+                                        _ => -EINVAL
+                                    }
+                                } else { let (ip, p) = (fd(a[0]).peer_ip, fd(a[0]).peer_port); udp_send(a[0], tb, off, ip, p) }
+                            } else { let w = write(i0, tb, off); if w == -1000 { -EAGAIN } else { w } }
+                        } else {
+                            let x = if fd(a[0]).kind == F_UDP { udp_recv(a[0], tb, tmp_n, name, if name != 0 { m + 8 } else { 0 }, true) } else { read(i0, tb, tmp_n, true) }
+                            if x > 0 {
+                                let mut off: u64 = 0
+                                let mut k: u64 = 0
+                                while k < cnt && off < x as u64 {
+                                    let base = mem.r64(iov + 16 * k)
+                                    let l = mem.r64(iov + 16 * k + 8)
+                                    let c = if l > x as u64 - off { x as u64 - off } else { l }
+                                    if mem.ok(base, c, true) { let mut q: u64 = 0; while q < c { mem.w8(base + q, mem.bytes(tb + off + q, 1)[0]); q += 1 } }
+                                    off += c
+                                    k += 1
+                                }
+                            }
+                            mem.w32(m + 48, 0)
+                            x
+                        }
+                        mem.munmap(tb, 4096);
+                        res
+                    }
+                }
+            }
+        }
+        44 => {
+            let x = write(i0, a[1], a[2])
+            if x == -1000 { return Res.Defer(st.P_WRITE, 0, a) }
+            x
+        }
         45 => {
             let x = read(i0, a[1], a[2], a[3] & 0x40 != 0)
             if x == -1000 { return Res.Defer(st.P_READ, 0, a) }
@@ -964,7 +1315,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             }
         }
         51 => if st.valid(i0) { write_sockaddr(a[1], a[2], fd(a[0]).port, 0); 0 } else { -EBADF }
-        52 => if !st.valid(i0) { -EBADF } else if fd(a[0]).kind != F_STREAM { -ENOTCONN } else { write_sockaddr(a[1], a[2], fd(a[0]).peer_port, fd(a[0]).peer_ip); 0 }
+        52 => if !st.valid(i0) { -EBADF } else if fd(a[0]).kind != F_STREAM && !(fd(a[0]).kind == F_UDP && fd(a[0]).peer_port != 0) { -ENOTCONN } else { write_sockaddr(a[1], a[2], fd(a[0]).peer_port, fd(a[0]).peer_ip); 0 }
         54 => 0
         55 => {
             if mem.ok(a[3], 4, true) && mem.ok(a[4], 4, true) { mem.w32(a[3], 0); mem.w32(a[4], 4); 0 } else { -EFAULT }
@@ -1000,7 +1351,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             // fcntl
             if !st.valid(i0) { -EBADF } else {
                 match a[1] {
-                    0 | 1030 => st.alloc_fd(*fd(a[0]))
+                    0 | 1030 => dup_fd(*fd(a[0]))
                     1 | 2 => 0
                     3 => if fd(a[0]).nonblock { 0x802 } else { 2 }
                     4 => { fd(a[0]).nonblock = a[2] & 0x800 != 0; 0 }
@@ -1008,7 +1359,397 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 }
             }
         }
-        79 => if mem.ok(a[0], 2, true) && a[1] >= 2 { mem.w8(a[0], 47); mem.w8(a[0] + 1, 0); a[0] as i64 } else { -34 }
+        79 => {
+            // getcwd
+            // SAFETY: 互換レイヤは単一スレッド
+            let cl = unsafe { st.CWD_LEN }
+            let n = if cl == 0 { 1 } else { cl as u64 }
+            if !mem.ok(a[0], n + 1, true) || a[1] < n + 1 { -34 } else {
+                if cl == 0 { mem.w8(a[0], 47) } else { let mut k: u64 = 0; while k < n { mem.w8(a[0] + k, unsafe { st.CWD[k as usize] }); k += 1 } }
+                mem.w8(a[0] + n, 0)
+                a[0] as i64
+            }
+        }
+        80 => {
+            // chdir：開けるディレクトリなら作業ディレクトリにする
+            let mut p: [256]u8 = [0; 256]
+            match path_arg(-100, a[0], &mut p) {
+                Some(n) => {
+                    let r = fs_path(kura_abi.FS_OPEN, &p[0..n], kura_abi.FS_O_DIR)
+                    if r.mr(0) != kura_abi.OK { if r.mr(0) == kura_abi.E_INVALID_ARGUMENT { -ENOTDIR } else { fs_err(r.mr(0)) } } else {
+                        sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [r.mr(1), 0, 0, 0]);
+                        let mut m = n
+                        while m > 1 && p[m - 1] == 47 { m -= 1 }
+                        // SAFETY: 互換レイヤは単一スレッド
+                        unsafe {
+                            let mut k: usize = 0
+                            while k < m { st.CWD[k] = p[k]; k += 1 }
+                            st.CWD_LEN = m
+                        }
+                        0
+                    }
+                }
+                None => -EFAULT
+            }
+        }
+        // ---- シグナル ----
+        13 => {
+            // rt_sigaction（k_sigaction：handler、flags、restorer、mask）
+            let s = a[0]
+            if s == 0 || s > 64 || (a[1] != 0 && (s == sig.SIGKILL || s == sig.SIGSTOP)) { -EINVAL } else {
+                let old = *st.sa(s)
+                if a[2] != 0 {
+                    if !mem.ok(a[2], 32, true) { return Res.Done(-EFAULT) }
+                    mem.w64(a[2], old.handler)
+                    mem.w64(a[2] + 8, old.flags)
+                    mem.w64(a[2] + 16, old.restorer)
+                    mem.w64(a[2] + 24, old.mask)
+                }
+                if a[1] != 0 {
+                    if !mem.ok(a[1], 32, false) { return Res.Done(-EFAULT) }
+                    *st.sa(s) = st.SigAct { handler: mem.r64(a[1]), flags: mem.r64(a[1] + 8), restorer: mem.r64(a[1] + 16), mask: mem.r64(a[1] + 24) }
+                }
+                0
+            }
+        }
+        14 => {
+            // rt_sigprocmask（0 BLOCK、1 UNBLOCK、2 SETMASK）
+            let old = st.thr(t).sigmask
+            if a[2] != 0 { if mem.ok(a[2], 8, true) { mem.w64(a[2], old) } else { return Res.Done(-EFAULT) } }
+            if a[1] != 0 {
+                if !mem.ok(a[1], 8, false) { return Res.Done(-EFAULT) }
+                let v = mem.r64(a[1])
+                let nm = match a[0] { 0 => old | v, 1 => old & !v, 2 => v, _ => return Res.Done(-EINVAL) }
+                st.thr(t).sigmask = nm & !(sig.bit(sig.SIGKILL) | sig.bit(sig.SIGSTOP))
+            }
+            0
+        }
+        127 => {
+            // rt_sigpending
+            // SAFETY: 互換レイヤは単一スレッド
+            let p = (st.thr(t).pending | unsafe { st.PROC_PENDING }) & st.thr(t).sigmask
+            if mem.ok(a[0], 8, true) { mem.w64(a[0], p); 0 } else { -EFAULT }
+        }
+        130 => {
+            // rt_sigsuspend：一時的にマスクを置き換え、シグナルが来るまで待つ（ハンドラの後に元のマスクへ戻る）
+            if !mem.ok(a[0], 8, false) { -EFAULT } else {
+                let old = st.thr(t).sigmask
+                st.thr(t).sigmask = mem.r64(a[0]) & !(sig.bit(sig.SIGKILL) | sig.bit(sig.SIGSTOP))
+                let mut b = a
+                b[5] = old + 1
+                return Res.Defer(st.P_PAUSE, 0, b)
+            }
+        }
+        34 => {
+            let mut b = a
+            b[5] = 0
+            return Res.Defer(st.P_PAUSE, 0, b)
+        }
+        62 => {
+            // kill：このプロセス（PID・0・-1）だけ
+            let pid = a[0] as i64
+            if a[1] > 64 { -EINVAL } else if pid != PID as i64 && pid != 0 && pid != -1 { -ESRCH } else {
+                // SAFETY: 互換レイヤは単一スレッド
+                if a[1] != 0 { unsafe { st.PROC_PENDING |= sig.bit(a[1]) } }
+                0
+            }
+        }
+        200 | 234 => {
+            // tkill（tid、sig）・tgkill（tgid、tid、sig）
+            let (tid, s) = if nr == 200 { (a[0], a[1]) } else { (a[1], a[2]) }
+            if s > 64 || (nr == 234 && a[0] != PID) { if s > 64 { -EINVAL } else { -ESRCH } } else {
+                let mut found: u64 = st.NTHR as u64
+                let mut i: u64 = 0
+                while i < st.NTHR as u64 { if st.thr(i).alive && st.thr(i).tid == tid { found = i }; i += 1 }
+                if found == st.NTHR as u64 { -ESRCH } else { if s != 0 { st.thr(found).pending |= sig.bit(s) }; 0 }
+            }
+        }
+        37 => {
+            // alarm（秒）：前の残りの秒を返す
+            let now = sys.time_ns()
+            // SAFETY: 互換レイヤは単一スレッド
+            unsafe {
+                let left = if st.ALARM_AT > now { (st.ALARM_AT - now + 999_999_999) / 1_000_000_000 } else { 0 }
+                st.ALARM_AT = if a[0] == 0 { 0 } else { now + a[0] * 1_000_000_000 }
+                st.ALARM_INTERVAL = 0
+                left as i64
+            }
+        }
+        36 | 38 => {
+            // getitimer / setitimer（ITIMER_REAL だけ）。itimerval = { interval timeval, value timeval }
+            if a[0] != 0 { -EINVAL } else {
+                let now = sys.time_ns()
+                // SAFETY: 互換レイヤは単一スレッド
+                let (old_at, old_iv) = unsafe { (st.ALARM_AT, st.ALARM_INTERVAL) }
+                let outp = if nr == 36 { a[1] } else { a[2] }
+                if outp != 0 && mem.ok(outp, 32, true) {
+                    let left = if old_at > now { old_at - now } else { 0 }
+                    mem.w64(outp, old_iv / 1_000_000_000)
+                    mem.w64(outp + 8, (old_iv % 1_000_000_000) / 1000)
+                    mem.w64(outp + 16, left / 1_000_000_000)
+                    mem.w64(outp + 24, (left % 1_000_000_000) / 1000)
+                }
+                if nr == 38 {
+                    if !mem.ok(a[1], 32, false) { return Res.Done(-EFAULT) }
+                    let iv = mem.r64(a[1]) * 1_000_000_000 + mem.r64(a[1] + 8) * 1000
+                    let v = mem.r64(a[1] + 16) * 1_000_000_000 + mem.r64(a[1] + 24) * 1000
+                    // SAFETY: 互換レイヤは単一スレッド
+                    unsafe {
+                        st.ALARM_AT = if v == 0 { 0 } else { now + v }
+                        st.ALARM_INTERVAL = iv
+                    }
+                }
+                0
+            }
+        }
+        // ---- パイプ・eventfd・socketpair ----
+        22 | 293 => {
+            if !mem.ok(a[0], 8, true) { -EFAULT } else {
+                match pipe_new() {
+                    Some(p) => {
+                        let nb = nr == 293 && a[1] & 0x800 != 0
+                        let mut r = st.none_fd()
+                        r.kind = F_PIPE
+                        r.id = p
+                        r.port = st.NOPIPE
+                        r.nonblock = nb
+                        let mut w = r
+                        w.id = st.NOPIPE
+                        w.port = p
+                        let fr = st.alloc_fd(r)
+                        if fr < 0 { st.pipe(p).used = false; fr } else {
+                            st.pipe(p).readers = 1
+                            let fw = st.alloc_fd(w)
+                            if fw < 0 { close(fr); fw } else {
+                                st.pipe(p).writers = 1
+                                mem.w32(a[0], fr as u32)
+                                mem.w32(a[0] + 4, fw as u32)
+                                0
+                            }
+                        }
+                    }
+                    None => -24
+                }
+            }
+        }
+        53 => {
+            // socketpair（AF_UNIX のストリーム）：2 本のパイプを交差させる
+            let ty = a[1] & 0xF
+            if a[0] != 1 { -EAFNOSUPPORT } else if ty != 1 { -EPROTONOSUPPORT } else if !mem.ok(a[3], 8, true) { -EFAULT } else {
+                match (pipe_new(), pipe_new()) {
+                    (Some(p), Some(q)) => {
+                        let mut x = st.none_fd()
+                        x.kind = F_PIPE
+                        x.nonblock = a[1] & 0x800 != 0
+                        x.id = p
+                        x.port = q
+                        let mut y = x
+                        y.id = q
+                        y.port = p
+                        let fx = st.alloc_fd(x)
+                        let fy = if fx >= 0 { st.alloc_fd(y) } else { -24 }
+                        if fx < 0 || fy < 0 {
+                            if fx >= 0 { *fd(fx as u64) = st.none_fd() }
+                            st.pipe(p).used = false
+                            st.pipe(q).used = false
+                            -24
+                        } else {
+                            st.pipe(p).readers = 1
+                            st.pipe(p).writers = 1
+                            st.pipe(q).readers = 1
+                            st.pipe(q).writers = 1
+                            mem.w32(a[3], fx as u32)
+                            mem.w32(a[3] + 4, fy as u32)
+                            0
+                        }
+                    }
+                    (Some(p), None) => { st.pipe(p).used = false; -24 }
+                    _ => -24
+                }
+            }
+        }
+        284 | 290 => {
+            // eventfd / eventfd2（EFD_SEMAPHORE 1、EFD_NONBLOCK 0x800）
+            let flags = if nr == 290 { a[1] } else { 0 }
+            let mut e: u64 = 0
+            // SAFETY: 互換レイヤは単一スレッド
+            while e < st.NEVF as u64 && unsafe { st.EVF_USED[e as usize] } { e += 1 }
+            if e == st.NEVF as u64 { -24 } else {
+                unsafe {
+                    st.EVF_USED[e as usize] = true
+                    st.EVF[e as usize] = a[0] & 0xFFFF_FFFF
+                    st.EVF_SEM[e as usize] = flags & 1 != 0
+                }
+                let mut f = st.none_fd()
+                f.kind = F_EVENTFD
+                f.id = e
+                f.nonblock = flags & 0x800 != 0
+                st.alloc_fd(f)
+            }
+        }
+        // ---- poll・select ----
+        7 | 271 => {
+            let n = a[1]
+            if n > 64 || !mem.ok(a[0], n * 8, true) { -EINVAL } else {
+                let c = poll_scan(a[0], n)
+                let deadline = if nr == 7 { if (a[2] as i64) < 0 { 0 } else if a[2] == 0 { 1 } else { sys.time_ns() + a[2] * 1_000_000 } } else if a[2] == 0 { 0 } else if mem.ok(a[2], 16, false) && mem.r64(a[2]) == 0 && mem.r64(a[2] + 8) == 0 { 1 } else { rel_deadline(a[2]) }
+                if c != 0 || deadline == 1 { c } else { return Res.Defer(st.P_POLL, deadline, a) }
+            }
+        }
+        23 | 270 => {
+            let n = a[0]
+            if n > st.NFD as u64 || !sets_ok(n, a[1], a[2], a[3]) { -EINVAL } else {
+                let c = select_scan(n, a[1], a[2], a[3], false)
+                let zero = a[4] != 0 && mem.ok(a[4], 16, false) && mem.r64(a[4]) == 0 && mem.r64(a[4] + 8) == 0
+                if c != 0 || zero { select_scan(n, a[1], a[2], a[3], true) } else {
+                    let deadline = if a[4] == 0 || !mem.ok(a[4], 16, false) { 0 } else if nr == 23 { sys.time_ns() + mem.r64(a[4]) * 1_000_000_000 + mem.r64(a[4] + 8) * 1000 } else { rel_deadline(a[4]) }
+                    return Res.Defer(st.P_SELECT, deadline, a)
+                }
+            }
+        }
+        // ---- ファイルの状態 ----
+        332 => {
+            // statx（AT_EMPTY_PATH 0x1000 なら dirfd そのもの）
+            if a[2] & 0x1000 != 0 { if st.valid(i0) { statx_into(a[0], a[4]) } else { -EBADF } } else {
+                let mut p: [256]u8 = [0; 256]
+                match path_arg(i0, a[1], &mut p) {
+                    Some(n) => {
+                        let f = open(&p[0..n], 0)
+                        if f < 0 { f } else { let x = statx_into(f as u64, a[4]); close(f); x }
+                    }
+                    None => -EFAULT
+                }
+            }
+        }
+        439 => {
+            // faccessat2
+            let mut p: [256]u8 = [0; 256]
+            match path_arg(i0, a[1], &mut p) {
+                Some(n) => { let f = open(&p[0..n], 0); if f < 0 { f } else { close(f); 0 } }
+                None => -EFAULT
+            }
+        }
+        85 => {
+            // creat = open(O_CREAT | O_WRONLY | O_TRUNC)
+            let mut p: [256]u8 = [0; 256]
+            match path_arg(-100, a[0], &mut p) { Some(n) => open(&p[0..n], 0x241), None => -EFAULT }
+        }
+        76 => {
+            // truncate（パス）
+            let mut p: [256]u8 = [0; 256]
+            match path_arg(-100, a[0], &mut p) {
+                Some(n) => {
+                    let f = open(&p[0..n], 1)
+                    if f < 0 { f } else {
+                        let r = sys.call(CAP_FS, kura_abi.FS_TRUNCATE, 2, [fd(f as u64).id, a[1], 0, 0])
+                        close(f);
+                        if r.mr(0) == kura_abi.OK { 0 } else { fs_err(r.mr(0)) }
+                    }
+                }
+                None => -EFAULT
+            }
+        }
+        137 | 138 => {
+            // statfs / fstatfs：KuraFS の大きさの目安（f_type、f_bsize、f_blocks…）
+            let b = a[1]
+            if !mem.ok(b, 120, true) { -EFAULT } else {
+                let mut z: u64 = 0
+                while z < 120 { mem.w64(b + z, 0); z += 8 }
+                mem.w64(b, 0x4B55_5241)
+                mem.w64(b + 8, 4096)
+                mem.w64(b + 16, 16000)
+                mem.w64(b + 24, 8000)
+                mem.w64(b + 32, 8000)
+                mem.w64(b + 40, 1024)
+                mem.w64(b + 48, 512)
+                mem.w64(b + 64, 255)
+                mem.w64(b + 72, 4096)
+                0
+            }
+        }
+        295 | 296 => {
+            // preadv / pwritev（位置 a[3]）
+            let cnt = a[2]
+            if !st.valid(i0) || fd(a[0]).kind != F_FILE { -ESPIPE } else if cnt > 64 || !mem.ok(a[1], cnt * 16, false) { -EFAULT } else {
+                let mut total: i64 = 0
+                let mut k: u64 = 0
+                let mut pos = a[3]
+                let mut res: i64 = 0
+                while k < cnt {
+                    let base = mem.r64(a[1] + 16 * k)
+                    let l = mem.r64(a[1] + 16 * k + 8)
+                    let x = if nr == 295 { if mem.ok(base, l, true) { fs_read_into(fd(a[0]).id, pos, base, l) } else { -EFAULT } } else if fd(a[0]).oflags & 1 == 0 { -EBADF } else if mem.ok(base, l, false) { fs_write_from(fd(a[0]).id, pos, base, l) } else { -EFAULT }
+                    if x < 0 { if total == 0 { res = x }; break }
+                    total += x
+                    pos += x as u64
+                    if (x as u64) < l { break }
+                    k += 1
+                }
+                if res < 0 { res } else { total }
+            }
+        }
+        // ---- 資格情報・プロセス・その他（単一ユーザ・単一プロセス） ----
+        105 | 106 | 113 | 114 | 117 | 119 => if a[0] == 0 || a[0] == 0xFFFF_FFFF_FFFF_FFFF { 0 } else { -EPERM }
+        118 | 120 => {
+            if mem.ok(a[0], 4, true) && mem.ok(a[1], 4, true) && mem.ok(a[2], 4, true) { mem.w32(a[0], 0); mem.w32(a[1], 0); mem.w32(a[2], 0); 0 } else { -EFAULT }
+        }
+        115 => 0
+        116 => -EPERM
+        109 => 0
+        111 | 112 | 121 | 124 => PID as i64
+        95 => {
+            // SAFETY: 互換レイヤは単一スレッド
+            unsafe { let o = st.UMASK; st.UMASK = a[0] & 0o777; o as i64 }
+        }
+        160 => 0
+        99 => {
+            // sysinfo（起動からの秒、メモリの目安、プロセス 1 つ）
+            if !mem.ok(a[0], 112, true) { -EFAULT } else {
+                let mut z: u64 = 0
+                while z < 112 { mem.w64(a[0] + z, 0); z += 8 }
+                mem.w64(a[0], sys.time_ns() / 1_000_000_000)
+                mem.w64(a[0] + 32, 64 * 1048576)
+                mem.w64(a[0] + 40, 32 * 1048576)
+                mem.w16(a[0] + 80, 1)
+                mem.w32(a[0] + 104, 1)
+                0
+            }
+        }
+        100 => {
+            // times：CPU 時間は数えていない（0）。戻り値は起動からのクロック刻み（100 Hz）
+            if a[0] != 0 && mem.ok(a[0], 32, true) { mem.w64(a[0], 0); mem.w64(a[0] + 8, 0); mem.w64(a[0] + 16, 0); mem.w64(a[0] + 24, 0) }
+            (sys.time_ns() / 10_000_000) as i64
+        }
+        98 => {
+            if !mem.ok(a[1], 144, true) { -EFAULT } else { let mut z: u64 = 0; while z < 144 { mem.w64(a[1] + z, 0); z += 8 }; 0 }
+        }
+        204 => {
+            // sched_getaffinity：このプロセスはコア 1 つ
+            if a[1] < 8 || !mem.ok(a[2], 8, true) { -EINVAL } else { mem.w64(a[2], 1); 8 }
+        }
+        203 => 0
+        309 => {
+            if a[0] != 0 && mem.ok(a[0], 4, true) { mem.w32(a[0], 0) }
+            if a[1] != 0 && mem.ok(a[1], 4, true) { mem.w32(a[1], 0) }
+            0
+        }
+        201 => {
+            let s = EPOCH_BASE + sys.time_ns() / 1_000_000_000
+            if a[0] != 0 && mem.ok(a[0], 8, true) { mem.w64(a[0], s) }
+            s as i64
+        }
+        157 => {
+            // prctl：PR_SET_NAME 15・PR_GET_NAME 16 だけ
+            match a[0] {
+                15 => 0
+                16 => if mem.ok(a[1], 16, true) { let nm = app_name(); let mut k: u64 = 0; while k < 16 { mem.w8(a[1] + k, if k < 15 && (k as usize) < nm.len() { nm[k as usize] } else { 0 }); k += 1 }; 0 } else { -EFAULT }
+                _ => -EINVAL
+            }
+        }
+        // 権限・所有者・時刻の変更：KuraFS は持たないので受け付けて無視する。リンクは作れない
+        221 | 73 | 90 | 91 | 268 | 92 | 93 | 94 | 260 | 132 | 235 | 280 => 0
+        86 | 88 | 265 | 266 => -EPERM
+        25 => -ENOMEM
         89 | 267 => -ENOENT
         96 => {
             if a[0] != 0 && mem.ok(a[0], 16, true) {
@@ -1207,6 +1948,25 @@ pub fn retry(p: &st.Pend, now: u64) -> Option[i64] {
             let x = read(p.a[0] as i64, p.a[1], p.a[2], false)
             if x == -1000 { None } else { Some(x) }
         }
+        st.P_RECVFROM => {
+            if !st.valid(p.a[0] as i64) { return Some(-EBADF) }
+            let x = udp_recv(p.a[0], p.a[1], p.a[2], p.a[4], p.a[5], false)
+            if x == -1000 { None } else { Some(x) }
+        }
+        st.P_WRITE => {
+            let x = write(p.a[0] as i64, p.a[1], p.a[2])
+            if x == -1000 { None } else { Some(x) }
+        }
+        st.P_POLL => {
+            let c = poll_scan(p.a[0], p.a[1])
+            if c != 0 { Some(c) } else if p.deadline != 0 && now >= p.deadline { Some(0) } else { None }
+        }
+        st.P_SELECT => {
+            let n = p.a[0]
+            let c = select_scan(n, p.a[1], p.a[2], p.a[3], false)
+            if c != 0 { Some(select_scan(n, p.a[1], p.a[2], p.a[3], true)) } else if p.deadline != 0 && now >= p.deadline { select_scan(n, p.a[1], p.a[2], p.a[3], true); Some(0) } else { None }
+        }
+        st.P_PAUSE => None
         st.P_CONNECT => {
             let i = p.a[0] as i64
             if !st.valid(i) { return Some(-EBADF) }

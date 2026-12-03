@@ -29,6 +29,9 @@ enum {
     SYS_set_tid_address = 218, SYS_clock_gettime = 228, SYS_exit_group = 231, SYS_epoll_wait = 232, SYS_epoll_ctl = 233,
     SYS_openat = 257, SYS_accept4 = 288, SYS_epoll_create1 = 291, SYS_getrandom = 318, SYS_futex = 202, SYS_arch_prctl = 158,
     SYS_io_uring_setup = 425, SYS_io_uring_enter = 426, SYS_gettid = 186,
+    SYS_rt_sigaction = 13, SYS_rt_sigprocmask = 14, SYS_rt_sigpending = 127, SYS_kill = 62, SYS_tgkill = 234, SYS_alarm = 37,
+    SYS_pause = 34, SYS_pipe2 = 293, SYS_eventfd2 = 290, SYS_socketpair = 53, SYS_poll = 7, SYS_select = 23, SYS_statx = 332,
+    SYS_getcwd = 79, SYS_chdir = 80, SYS_getsockname = 51, SYS_umask = 95, SYS_getresuid = 118, SYS_sysinfo = 99,
     SYS_pwrite64 = 18, SYS_fsync = 74, SYS_ftruncate = 77, SYS_rename = 82, SYS_mkdir = 83, SYS_rmdir = 84, SYS_unlink = 87,
 };
 #define AT_FDCWD (-100)
@@ -40,6 +43,7 @@ enum {
 #define EROFS 30
 #define ENOENT 2
 #define EEXIST 17
+#define EINTR 4
 
 static void out(const char *s) { u64 n = 0; while (s[n]) n++; SC(SYS_write, 1, s, n); }
 static void outn(i64 v) {
@@ -110,6 +114,30 @@ struct sqe { u8 opcode, flags; u16 ioprio; i32 fd; u64 off, addr; u32 len, rw_fl
 struct cqe { u64 user_data; i32 res; u32 flags; };
 
 static char filebuf[4096];
+
+/* ---- シグナル：rt_sigaction の構造体（カーネルの形）と、ハンドラから戻るための sa_restorer ---- */
+struct ksigaction { void *handler; u64 flags; void (*restorer)(void); u64 mask; };
+struct ksiginfo { i32 signo, errno_, code, pad; u64 addr; u64 rest[14]; };
+#define SA_SIGINFO 4
+#define SA_RESTORER 0x04000000
+void restore_rt(void);
+__asm__(".globl restore_rt\nrestore_rt:\n movq $15, %rax\n syscall\n");
+static volatile int got_sig, got_sig2, got_alrm;
+static volatile u64 segv_addr;
+static void on_usr(int s, struct ksiginfo *si, void *uc) { got_sig = s * 100 + si->signo; (void)uc; }
+static void on_usr2(int s, struct ksiginfo *si, void *uc) { got_sig2 = s; (void)si; (void)uc; }
+static void on_alrm(int s, struct ksiginfo *si, void *uc) { got_alrm = s; (void)si; (void)uc; }
+static void on_segv(int s, struct ksiginfo *si, void *uc) {
+    /* 書けなかったページを書けるようにして戻る（同じ命令がもう一度実行されて成功する） */
+    segv_addr = si->addr;
+    SC(SYS_mprotect, si->addr & ~4095UL, 4096, 3);
+    (void)s; (void)uc;
+}
+static i64 sigact(int s, void *h) {
+    struct ksigaction a = {h, SA_SIGINFO | SA_RESTORER, restore_rt, 0};
+    return SC(SYS_rt_sigaction, s, &a, 0, 8);
+}
+struct pollfd { i32 fd; short events, revents; };
 
 void _start_c(void) {
     out("hello from a static Linux binary\n");
@@ -308,6 +336,118 @@ void _start_c(void) {
         if (v) { struct timespec to = {0, 10000000}; SC(SYS_futex, &ctid, 0, v, &to); }
     }
     result("clone+futex", tid > 0 && flag == 1 && shared == 42 && ptid == tid && ctid == 0, 0);
+
+    /* ---- UDP（ループバック）：8080 番に結び付けたソケットと、一時ポートのソケットの間でデータグラムを往復させる ---- */
+    {
+        struct sockaddr_in us_a = {2, (u16)((8080 >> 8) | ((8080 & 0xff) << 8)), 0x0100007f, {0}};
+        i64 us = SC(SYS_socket, 2, 2 /* DGRAM */, 0);
+        i64 ub = SC(SYS_bind, us, &us_a, sizeof us_a);
+        i64 uc = SC(SYS_socket, 2, 2, 0);
+        i64 s1 = SC(SYS_sendto, uc, "ping-udp", 8, 0, &us_a, sizeof us_a);
+        struct pollfd pf = {(i32)us, 1, 0};
+        i64 pr = SC(SYS_poll, &pf, 1, 2000);
+        char ub2[64]; struct sockaddr_in from; u32 fl = sizeof from;
+        i64 r1 = SC(SYS_recvfrom, us, ub2, sizeof ub2, 0, &from, &fl);
+        i64 s2 = SC(SYS_sendto, us, "pong", 4, 0, &from, fl);
+        char ub3[64]; i64 r2 = SC(SYS_recvfrom, uc, ub3, sizeof ub3, 0, 0, 0);
+        i64 cn = SC(SYS_connect, uc, &us_a, sizeof us_a);
+        i64 w3 = SC(SYS_write, uc, "c2", 2);
+        char ub4[8]; i64 r3 = SC(SYS_read, us, ub4, sizeof ub4);
+        struct sockaddr_in me; u32 ml = sizeof me;
+        SC(SYS_getsockname, uc, &me, &ml);
+        result("udp: bind+sendto+poll+recvfrom+connect+write+read", ub == 0 && s1 == 8 && pr == 1 && (pf.revents & 1) && r1 == 8 && contains(ub2, 8, "ping-udp")
+               && from.port != 0 && s2 == 4 && r2 == 4 && contains(ub3, 4, "pong") && cn == 0 && w3 == 2 && r3 == 2 && me.port == from.port, 0);
+        SC(SYS_close, us); SC(SYS_close, uc);
+    }
+
+    /* ---- シグナル ---- */
+    {
+        i64 a1 = sigact(10 /* SIGUSR1 */, on_usr);
+        volatile u64 keep = 0x1234567890abcdefUL;
+        i64 k1 = SC(SYS_kill, SC(SYS_getpid, 0), 10);
+        result("signal: sigaction+kill+handler+sigreturn", a1 == 0 && k1 == 0 && got_sig == 1010 && keep == 0x1234567890abcdefUL, 0);
+        /* マスク：ブロック中は届かず保留になり、外すと届く */
+        sigact(12 /* SIGUSR2 */, on_usr2);
+        u64 m = 1UL << 11, old = 0, pend = 0;
+        SC(SYS_rt_sigprocmask, 0 /* BLOCK */, &m, &old, 8);
+        SC(SYS_tgkill, SC(SYS_getpid, 0), SC(SYS_gettid, 0), 12);
+        int before = got_sig2;
+        SC(SYS_rt_sigpending, &pend, 8);
+        SC(SYS_rt_sigprocmask, 1 /* UNBLOCK */, &m, 0, 8);
+        result("signal: sigprocmask+tgkill+sigpending", before == 0 && (pend & m) && got_sig2 == 12, 0);
+        /* SIG_IGN：届いても何も起きない */
+        struct ksigaction ign = {(void *)1, SA_RESTORER, restore_rt, 0};
+        SC(SYS_rt_sigaction, 10, &ign, 0, 8);
+        got_sig = 0;
+        SC(SYS_kill, SC(SYS_getpid, 0), 10);
+        result("signal: SIG_IGN", got_sig == 0, 0);
+        /* SIGSEGV：読取専用のページへの書込み → ハンドラが書けるようにして戻ると、同じ書込みが成功する */
+        sigact(11, on_segv);
+        volatile int *pg = (volatile int *)SC(SYS_mmap, 0, 4096, 1 /* PROT_READ */, 0x22, -1, 0);
+        *pg = 5;
+        result("signal: SIGSEGV handler fixes the page and resumes", *pg == 5 && segv_addr == (u64)pg, 0);
+        /* alarm と pause：1 秒後の SIGALRM で pause が EINTR で戻る */
+        sigact(14, on_alrm);
+        i64 t0 = now_ns();
+        SC(SYS_alarm, 1);
+        i64 pz = SC(SYS_pause, 0);
+        i64 el = now_ns() - t0;
+        result("signal: alarm+pause (EINTR)", pz == -EINTR && got_alrm == 14 && el > 500000000 && el < 3000000000L, 0);
+    }
+
+    /* ---- パイプ・eventfd・socketpair・poll・select ---- */
+    {
+        i32 pf2[2];
+        i64 pp = SC(SYS_pipe2, pf2, 0x800 /* O_NONBLOCK */);
+        char pb2[8];
+        i64 e0 = SC(SYS_read, pf2[0], pb2, 8);
+        i64 w0 = SC(SYS_write, pf2[1], "abc", 3);
+        struct pollfd q = {pf2[0], 1, 0};
+        i64 pl = SC(SYS_poll, &q, 1, 0);
+        u64 rset = 1UL << pf2[0];
+        struct timespec zero = {0, 0};
+        i64 sl = SC(SYS_select, pf2[0] + 1, &rset, 0, 0, &zero);
+        i64 r0 = SC(SYS_read, pf2[0], pb2, 8);
+        SC(SYS_close, pf2[1]);
+        i64 eof = SC(SYS_read, pf2[0], pb2, 8);
+        SC(SYS_close, pf2[0]);
+        result("pipe2+poll+select (EAGAIN, data, EOF)", pp == 0 && e0 == -EAGAIN && w0 == 3 && pl == 1 && (q.revents & 1) && sl == 1 && (rset >> pf2[0] & 1) && r0 == 3 && contains(pb2, 3, "abc") && eof == 0, 0);
+        i64 ev = SC(SYS_eventfd2, 5, 0);
+        u64 v = 0, three = 3;
+        i64 er1 = SC(SYS_read, ev, &v, 8);
+        u64 v1 = v;
+        SC(SYS_write, ev, &three, 8);
+        i64 er2 = SC(SYS_read, ev, &v, 8);
+        SC(SYS_close, ev);
+        i32 sp[2];
+        i64 spr = SC(SYS_socketpair, 1 /* AF_UNIX */, 1, 0, sp);
+        SC(SYS_write, sp[0], "to-b", 4);
+        SC(SYS_write, sp[1], "to-a", 4);
+        char sa1[8], sb1[8];
+        i64 rb = SC(SYS_read, sp[1], sb1, 8), ra = SC(SYS_read, sp[0], sa1, 8);
+        SC(SYS_close, sp[0]); SC(SYS_close, sp[1]);
+        result("eventfd+socketpair", ev >= 0 && er1 == 8 && v1 == 5 && er2 == 8 && v == 3 && spr == 0 && rb == 4 && contains(sb1, 4, "to-b") && ra == 4 && contains(sa1, 4, "to-a"), 0);
+    }
+
+    /* ---- statx・chdir・getcwd と、いくつかの問い合わせ ---- */
+    {
+        u8 sx[256];
+        i64 sxr = SC(SYS_statx, AT_FDCWD, "/srv/www/index.html", 0, 0x7ff, sx);
+        i64 sxsize = *(i64 *)(sx + 40);
+        i64 cd = SC(SYS_chdir, "/srv/www");
+        char cw[64]; memset_(cw, 0, sizeof cw);
+        i64 gc = SC(SYS_getcwd, cw, sizeof cw);
+        i64 rel = SC(SYS_openat, AT_FDCWD, "index.html", 0);
+        if (rel >= 0) SC(SYS_close, rel);
+        SC(SYS_chdir, "/");
+        u32 ru[3] = {9, 9, 9};
+        i64 gr = SC(SYS_getresuid, &ru[0], &ru[1], &ru[2]);
+        u8 si[112];
+        i64 sy = SC(SYS_sysinfo, si);
+        i64 um = SC(SYS_umask, 022);
+        result("statx+chdir+getcwd+getresuid+sysinfo+umask", sxr == 0 && sxsize == st.size && cd == 0 && gc > 0 && streq(cw, "/srv/www") && rel >= 0
+               && gr == 0 && sy == 0 && um >= 0, 0);
+    }
 
     /* 対象外の syscall：ENOSYS（Kura では監査ログにも記録される） */
     result("unknown syscall", SC(999, 0) == -ENOSYS, 0);

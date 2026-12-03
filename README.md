@@ -90,7 +90,7 @@ QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`p
 | `servers/fs` | ファイルサーバ：/srv/www（署名済み initrd、読取専用）と /data（KuraFS：スーパーブロック・ビットマップ・inode・ディレクトリ、操作ごとにブロックサーバのトランザクション） | 993 |
 | `servers/blk` | ブロックサーバ：ブロックごとの ChaCha20 と HMAC-SHA256、メタデータのハッシュの一覧と HMAC 付きのヘッダ、ジャーナル（コミットの記録・起動時の書き直し） | 662 |
 | `servers/` の他 | audit・keys・drv | 208 |
-| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する） | 1,901 |
+| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP を含む） | 2,978 |
 | `tests/ktest` | 結合テスト | 888 |
 | `tests/linux` | 互換レイヤの試験用の Linux 実行ファイル（C、libc なし。Linux 上と Kura 上で同じ結果になる）：`hello.c`（機能の試験）、`httpd.c`（HTTP サーバ） | — |
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
@@ -141,6 +141,7 @@ SMP の試験（FR-10）：
 | F-3 | 名前の変更・一覧・空でないディレクトリの削除・削除 | 合格（空でなければ拒否） |
 | F-4 | badge による権限 | 合格（/srv/www の権限では /data に触れず、/data の権限では /srv/www に触れない。.. でも出られない。PermissionDenied は監査に記録） |
 | F-5 | 64 KiB を書いて fsync | 合格（QEMU の終了後、ホストがディスクから読んで一致を確認） |
+| LINUX-TEST udp・signal・pipe | Linux の実行ファイルから UDP（ループバックで sendto・recvfrom・connect・poll）、シグナル（ハンドラと siginfo・マスクと保留・SIG_IGN・SIGSEGV のハンドラでページを直して再実行・alarm と pause の EINTR）、pipe2・eventfd・socketpair・poll・select・statx・chdir/getcwd | 合格（同じ実行ファイルが Linux でも同じ結果） |
 | LINUX-TEST disk | Linux の実行ファイルから mkdir・open（O_CREAT・O_TRUNC・O_APPEND）・write・pwrite64・fsync・read・fstat・ftruncate・rename・getdents64・unlink・rmdir | 合格（/srv/www への書込みは EROFS） |
 | J-1 | ブロックサーバをジャーナルのコミットの記録を書いた直後に異常終了させる | 合格（root task が再起動し、ブロックサーバが確定済みのトランザクションを書き直す。書いた内容はホストの検査で確認） |
 | B-1 | 通常の動作での改ざんの検知 | 合格（0 件。すべての読込みが tag で検証される） |
@@ -184,7 +185,7 @@ SMP の試験（FR-10）：
 | FR-22 | △ | virtio-net（`servers/vnet`）と virtio-blk（`servers/vblk`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。virtio-console・NVMe・実機 NIC はない |
 | FR-23 | △ | TCP/IP スタック（`servers/net`、Tsurugi で新規に実装）：Ethernet・ARP・IPv4・ICMP・UDP・TCP・DHCP。ソケットは badge に結び付け、待受ポート・外への接続・UDP はポリシーで許可したものだけ。パケットフィルタは既定で全拒否。IPv6・マルチキュー・輻輳制御・SACK・ウィンドウスケール・IP の断片化はない。ゼロコピーはドライバとスタックの間（共有 DMA メモリ）まで |
 | FR-24 | △ | 改ざん検知付きの読取専用 FS（/srv/www、署名済み initrd）と、書き込める FS（/data、KuraFS：ファイル・ディレクトリ・作成・書込み・切り詰め・名前の変更・削除・fsync）。/data はブロックサーバが暗号化・改ざん検知し、操作ごとにジャーナルで原子的に書く。どのディレクトリに触れるか・書けるかは badge で決まる。tmpfs、パーミッション・所有者・ハードリンク・シンボリックリンクはない。ファイルは最大 約 4 MiB（直接 20 ＋ 間接 1,024 ブロック） |
-| FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 80 の syscall（ファイル・ソケット・epoll・io_uring のサブセット・mmap/brk/mprotect・clone（スレッド）・futex・時刻・乱数など）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。要件の約 150 には未達で、対応一覧は nginx の実測で確定する予定（9.3） |
+| FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 160 の syscall 番号を扱う（ファイル・ディレクトリ・TCP と UDP のソケット・sendmsg/recvmsg・epoll・poll/select・io_uring のサブセット・パイプ・socketpair・eventfd・mmap/brk/mprotect・clone（スレッド）・futex・シグナル（sigaction・sigprocmask・kill/tgkill・ハンドラとフレーム・rt_sigreturn・例外の SIGSEGV/SIGILL/SIGFPE・alarm/setitimer・pause/sigsuspend）・statx・chdir/getcwd・時刻・乱数・資格情報など。うち約 20 は権限・所有者の変更など受け付けて無視するもの）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。glibc / musl の動的リンクは未確認 |
 | FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
 | FR-27 | △ | 監査ログの収集のみ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
@@ -222,6 +223,7 @@ SMP の試験（FR-10）：
 | IOSpace の割当て | ケイパビリティの word1 が PCI の番号 | 未割当ての IOSpace を Untyped から retype し、制御用の IOSpace（root の SLOT_IO_SPACE）の Assign でバス 0 の devfn に結び付ける。元のケイパビリティを消すとコンテキストを消し、そのデバイスの DMA は再び拒否される | 番号を決める権限を root task だけに置く |
 | PCI の構成空間 | （記載なし） | root task だけが ECAM を触り、BAR の大きさを測ってその範囲のデバイス Untyped から Frame を切り出す。ドライバには構成空間の写しを渡す | ドライバが BAR を通常メモリに向けて DMA の制限を破ることを防ぐ |
 | デバイス領域の Untyped | PCI の MMIO 窓 | メモリマップの RAM 以外の物理アドレス全体（4 GiB 未満の窓と、64 ビットの窓）。デバイス Untyped はより小さいデバイス Untyped に分けられる | 64 ビットの BAR（OVMF は virtio の BAR を 0xC0_0000_0000 に置く）を扱うため |
+| Linux のシグナルの配送 | （記載なし） | 互換レイヤが、syscall を終えて戻るとき・待っている syscall（futex・sleep・read・poll など）を EINTR で終えるとき・例外のときに、スレッドのレジスタを読んでユーザのスタックに rt_sigframe（ucontext・siginfo）を作り、ハンドラへ向ける。rt_sigreturn で戻す。syscall をせずに計算し続けるスレッドには次の syscall まで届かない。FPU・SSE の状態は保存しない。停止のシグナル（SIGSTOP など）は無視、SIGPIPE は送らない（EPIPE だけ） | 走っている他のスレッドを止めて書き換えると、送信中の syscall を失うおそれがあるため |
 | KPTI | （記載なし。SR-06 は要件のみ） | VSpace は 8 KiB（カーネル用とユーザ用の最上位の表）。入口で CR3 のビット 12 を落とし、出口で立てる。CPU の入口の領域は固定の仮想アドレス（0xFFFF_FE00_0000_0000）で、コアごとに入口のページ（GDT・TSS・トランポリンのスタック・退避用の欄）・カーネル専用の非公開のページ（GS + 4 KiB）・IST のスタック。出口の最後の数語はトランポリンのスタックか入口のページに移してから表を切り替える | Linux と同じ考え方を最小の形で。PCID は使わず、CR3 の切替えで TLB が消える（性能は今後） |
 | SMP の同期 | （記載なし） | 他のコアへの TLB の消去・スレッドからの退避の要求は、相手がロック待ちの間にも処理し、要求元はロックを持ったまま完了を待つ | ロックを持ったまま他のコアを待っても行き詰まらない（TLA+ の KuraSmpSync で検査） |
 | CDT の下位ビット | prev の bit0 revocable、next の bit0 first_badged | prev・next の下位 5 ビットずつに CDT 上の深さ（10 ビット） | 深さがあれば子孫の範囲が「直後の、深さが大きい並び」で決まり、revoke と検証（cdt_insert_remove）が単純になる。追加メモリなしは同じ |
@@ -239,7 +241,7 @@ SMP の試験（FR-10）：
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、PCID（KPTI の CR3 切替えでの TLB の消去を避ける）と Spectre v2 の対策、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
 TPM によるディスクの鍵の封印と単調カウンタ（ディスク全体の差戻しの検知）、大きなファイル、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
-Linux 互換（nginx の実測による syscall の確定、UDP ソケット、glibc / musl の動的リンク、シグナルの配送）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
+Linux 互換（nginx の実測による syscall の確定、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
 
 ## 履歴
 
