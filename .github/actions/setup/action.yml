@@ -1,0 +1,39 @@
+name: setup Kura toolchain
+description: Install QEMU/OVMF/clang, enable KVM, and build the Tsurugi compiler next to the checkout
+inputs:
+  tsurugi-token:
+    description: token with read access to TakayukiOshima/tsurugi
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: check the TSURUGI_TOKEN secret
+      shell: bash
+      env: { TOKEN: "${{ inputs.tsurugi-token }}" }
+      run: |
+        if [ -z "$TOKEN" ]; then
+          echo "::error::secret TSURUGI_TOKEN is not set (needed to check out the private Tsurugi compiler)"; exit 1
+        fi
+    - uses: actions/checkout@v4
+      with:
+        repository: TakayukiOshima/tsurugi
+        token: ${{ inputs.tsurugi-token }}
+        path: tsurugi
+    - name: packages
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends clang lld llvm qemu-system-x86 ovmf python3-cryptography
+    - name: enable KVM
+      shell: bash
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm || true
+        ls -l /dev/kvm || echo "no KVM: QEMU falls back to TCG (slower)"
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+      with: { workspaces: tsurugi }
+    - name: build the Tsurugi compiler
+      shell: bash
+      run: cd tsurugi && cargo build --release --locked

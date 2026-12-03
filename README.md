@@ -74,6 +74,41 @@ QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`p
 単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
 形式検証：`python3 verify/z3/check.py`、TLA+ は `verify/README.md` を参照。
 
+## CI とファジング（NR-03）
+
+`tools/ci.sh` が CI の中身で、GitHub Actions（`.github/workflows/ci.yml`）でも手元でも同じものを動かす。
+
+```bash
+tools/ci.sh unit
+```
+
+```bash
+tools/ci.sh integration
+```
+
+```bash
+tools/ci.sh fuzz
+```
+
+- `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
+  単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
+  initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
+- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・1 コアと 2 コアの `test`。
+- `fuzz`（`python3 tools/kura.py test-fuzz`）：QEMU の中でのファジング。ktest の代わりにファジング用のサーバ（`tests/fuzz`）を、hello-linux の代わりに `tests/linux/fuzz.c` を入れて起動する。
+  - カーネル・IPC・サーバ：毎回、使い捨ての砂場（CNode・Untyped・各種オブジェクト・実際のファイル・ネットワーク・鍵・監査サーバへの送信権）を作り、
+    被験スレッドに乱数の syscall（番号・ケイパビリティのアドレス・タグ・メッセージ・IPC バッファの中身）を呼ばせる。40 回の後、
+    カーネルが落ちず、被験スレッドの例外が知らない syscall 番号の通知だけで、どのサーバも再起動せず、ファイルサーバが答え続けることを確かめる。
+    タイムアウトのない待ち（相手のいない Endpoint への Send など）で止まったら同じ砂場で始め直し、各回の後に砂場を revoke で丸ごと消す。
+  - Linux 互換レイヤ：互換レイヤが扱う syscall を乱数の引数（正しい・壊れたポインタ、記述子、フラグ、長さ）で 20,000 回呼び、互換レイヤが落ちないことを確かめる。
+
+CI は push（main）・プルリクエスト・毎日の定期実行（ファジングを 3 回）で動く。Tsurugi のコンパイラは非公開のリポジトリにあるため、
+読み取り権限のあるトークンをリポジトリのシークレット `TSURUGI_TOKEN` に置く必要がある（ないと最初の手順で止まる）。
+
+ファジングで見つけて直したもの：initrd の項目数が壊れているとブートローダが最大 2^32 回まわる（項目数を大きさで抑えた）、
+Linux 互換レイヤの時刻の計算（nanosleep・poll・select・futex・setitimer・alarm）の掛け算の桁あふれ、mmap・munmap・mprotect・epoll_wait の長さの桁あふれ
+（どれもアプリの値で互換レイヤが落ちた）。合わせて、ファイルサーバとネットワークサーバに 1 クライアントあたりの上限（ハンドル・ソケット 16 個）を入れ、
+1 つのクライアントが表を使い切って他を締め出すことを防いだ。サーバのパニックはソースの位置も出す。
+
 ## 構成
 
 | ディレクトリ | 内容 | 行数（Tsurugi） |
@@ -204,7 +239,7 @@ SMP の試験（FR-10）：
 | LR-05 | △ | Cap は Copy を持たない型で、派生は `derive()` だけ。カーネル内の受け渡し用 `dup()` は残る |
 | LR-08、LR-10〜LR-12 | × | 非同期ランタイム、AArch64・RISC-V、再現可能ビルドの検証、検証用 IR の出力 |
 | NR-01 | ○ | 異常終了から 約 3 ms で再起動（T-05） |
-| NR-03 | △ | 単体テスト・QEMU の結合テスト。ファジングと CI はない |
+| NR-03 | ○ | 単体テスト（ケイパビリティ操作・initrd・ELF のファジングを含む）・`tsr audit`・QEMU の結合テスト・QEMU の中での syscall / IPC / Linux 互換のファジング。`tools/ci.sh` と GitHub Actions（`TSURUGI_TOKEN` が必要） |
 
 性能要件（PR-01〜PR-10）は、この環境に KVM がなく実機・クラウドで測れないため未評価です。
 
@@ -241,7 +276,7 @@ SMP の試験（FR-10）：
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、PCID（KPTI の CR3 切替えでの TLB の消去を避ける）と Spectre v2 の対策、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
 TPM によるディスクの鍵の封印と単調カウンタ（ディスク全体の差戻しの検知）、大きなファイル、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
-Linux 互換（nginx の実測による syscall の確定、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
+Linux 互換（nginx の実測による syscall の確定、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、TPM の計測ブート、Isabelle/HOL・Coq による証明、カバレッジに導かれたファジング（ネットワークのパケット・ディスクの形式）、実機での性能測定。
 
 ## 履歴
 

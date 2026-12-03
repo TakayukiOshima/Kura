@@ -8,7 +8,7 @@ use kura_libos.virtio.{r8, r32, w8, w32, w64, va, dma}
 use kura_abi
 
 @panic_handler
-fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 
 const NQ: u64 = 32
 const S_IRQ_NTFN: u64 = 64

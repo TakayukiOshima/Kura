@@ -121,7 +121,7 @@ fn fs_write_from(id: u64, pos: u64, src: u64, n: u64) -> i64 {
     while done < n {
         let chunk = if n - done > sys.BYTES_MAX { sys.BYTES_MAX } else { n - done }
         sys.put_bytes(mem.bytes(src + done, chunk))
-        let r = sys.call(CAP_FS, kura_abi.FS_WRITE, sys.words_for(chunk), [id, pos + done, chunk, 0])
+        let r = sys.call(CAP_FS, kura_abi.FS_WRITE, sys.words_for(chunk), [id, pos.wrapping_add(done), chunk, 0])
         if r.mr(0) != kura_abi.OK { return if done > 0 { done as i64 } else { fs_err(r.mr(0)) } }
         done += r.mr(1)
         if r.mr(1) < chunk { break }
@@ -338,7 +338,7 @@ fn statx_into(i: u64, b: u64) -> i64 {
 fn iov_total(iov: u64, cnt: u64) -> u64 {
     let mut t: u64 = 0
     let mut k: u64 = 0
-    while k < cnt { t += mem.r64(iov + 16 * k + 8); k += 1 }
+    while k < cnt { t = t.saturating_add(mem.r64(iov + 16 * k + 8)); k += 1 }
     t
 }
 /// ファイルの pos から最大 n バイトを dst（アプリのメモリ）へ読む
@@ -346,7 +346,7 @@ fn fs_read_into(id: u64, pos: u64, dst: u64, n: u64) -> i64 {
     let mut done: u64 = 0
     while done < n {
         let want = if n - done > sys.BYTES_MAX { sys.BYTES_MAX } else { n - done }
-        let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [id, pos + done, 0, want])
+        let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [id, pos.wrapping_add(done), 0, want])
         if r.mr(0) != kura_abi.OK { return if done > 0 { done as i64 } else { -EINVAL } }
         let got = r.mr(1)
         let mut i: u64 = 0
@@ -700,7 +700,8 @@ fn readiness(i: i64) -> u32 {
 /// epoll の準備のできた記述子を書く。数を返す
 pub fn epoll_collect(epfd: i64, evs: u64, max: u64) -> i64 {
     if !st.valid(epfd) || fd(epfd as u64).kind != F_EPOLL { return -EBADF }
-    if max == 0 || !mem.ok(evs, max * 12, true) { return -EFAULT }
+    if max == 0 || max > 0x7FFF_FFFF { return -EINVAL }
+    if !mem.ok(evs, max * 12, true) { return -EFAULT }
     let e = st.ep(fd(epfd as u64).id)
     let mut n: u64 = 0
     let mut k: usize = 0
@@ -968,9 +969,16 @@ fn write_ts(addr: u64, ns: u64) -> i64 {
     0
 }
 
+/// 秒と端数（unit 倍してナノ秒）をナノ秒へ。利用者の値は大きすぎることがあるので上限で抑える（約 136 年）
+fn to_ns(sec: u64, sub: u64, unit: u64) -> u64 {
+    let s = if sec > 0xFFFF_FFFF { 0xFFFF_FFFF } else { sec }
+    let f = if sub > 1_000_000_000 { 1_000_000_000 } else { sub }
+    s * 1_000_000_000 + f * unit
+}
+
 fn rel_deadline(ts: u64) -> u64 {
     if ts == 0 || !mem.ok(ts, 16, false) { return 0 }
-    let ns = mem.r64(ts) * 1_000_000_000 + mem.r64(ts + 8)
+    let ns = to_ns(mem.r64(ts), mem.r64(ts + 8), 1)
     sys.time_ns() + if ns == 0 { 1 } else { ns }
 }
 
@@ -1036,7 +1044,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             if flags & 0x20 != 0 {
                 if flags & 0x10 != 0 && a[0] != 0 {
                     // MAP_FIXED：その場所に作り直す
-                    if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else {
+                    if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else if len == 0 || len > 0x200_0000 || a[0] > kura_abi.USER_MAX - len { -EINVAL } else {
                         mem.munmap(a[0] & !0xFFF, len)
                         let mut va = a[0] & !0xFFF
                         let mut ok = true
@@ -1122,7 +1130,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         230 => {
             // clock_nanosleep（TIMER_ABSTIME なら期限そのもの）
             if a[1] & 1 != 0 && mem.ok(a[2], 16, false) {
-                return Res.Defer(st.P_SLEEP, mem.r64(a[2]) * 1_000_000_000 + mem.r64(a[2] + 8), a)
+                return Res.Defer(st.P_SLEEP, to_ns(mem.r64(a[2]), mem.r64(a[2] + 8), 1), a)
             }
             let d = rel_deadline(a[2])
             return Res.Defer(st.P_SLEEP, if d == 0 { sys.time_ns() + 1 } else { d }, a)
@@ -1470,7 +1478,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             // SAFETY: 互換レイヤは単一スレッド
             unsafe {
                 let left = if st.ALARM_AT > now { (st.ALARM_AT - now + 999_999_999) / 1_000_000_000 } else { 0 }
-                st.ALARM_AT = if a[0] == 0 { 0 } else { now + a[0] * 1_000_000_000 }
+                st.ALARM_AT = if a[0] == 0 { 0 } else { now + to_ns(a[0], 0, 1) }
                 st.ALARM_INTERVAL = 0
                 left as i64
             }
@@ -1491,8 +1499,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 }
                 if nr == 38 {
                     if !mem.ok(a[1], 32, false) { return Res.Done(-EFAULT) }
-                    let iv = mem.r64(a[1]) * 1_000_000_000 + mem.r64(a[1] + 8) * 1000
-                    let v = mem.r64(a[1] + 16) * 1_000_000_000 + mem.r64(a[1] + 24) * 1000
+                    let iv = to_ns(mem.r64(a[1]), mem.r64(a[1] + 8), 1000)
+                    let v = to_ns(mem.r64(a[1] + 16), mem.r64(a[1] + 24), 1000)
                     // SAFETY: 互換レイヤは単一スレッド
                     unsafe {
                         st.ALARM_AT = if v == 0 { 0 } else { now + v }
@@ -1592,7 +1600,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             let n = a[1]
             if n > 64 || !mem.ok(a[0], n * 8, true) { -EINVAL } else {
                 let c = poll_scan(a[0], n)
-                let deadline = if nr == 7 { if (a[2] as i64) < 0 { 0 } else if a[2] == 0 { 1 } else { sys.time_ns() + a[2] * 1_000_000 } } else if a[2] == 0 { 0 } else if mem.ok(a[2], 16, false) && mem.r64(a[2]) == 0 && mem.r64(a[2] + 8) == 0 { 1 } else { rel_deadline(a[2]) }
+                let deadline = if nr == 7 { if (a[2] as i64) < 0 { 0 } else if a[2] == 0 { 1 } else { sys.time_ns() + to_ns(a[2] / 1000, a[2] % 1000, 1_000_000) } } else if a[2] == 0 { 0 } else if mem.ok(a[2], 16, false) && mem.r64(a[2]) == 0 && mem.r64(a[2] + 8) == 0 { 1 } else { rel_deadline(a[2]) }
                 if c != 0 || deadline == 1 { c } else { return Res.Defer(st.P_POLL, deadline, a) }
             }
         }
@@ -1602,7 +1610,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 let c = select_scan(n, a[1], a[2], a[3], false)
                 let zero = a[4] != 0 && mem.ok(a[4], 16, false) && mem.r64(a[4]) == 0 && mem.r64(a[4] + 8) == 0
                 if c != 0 || zero { select_scan(n, a[1], a[2], a[3], true) } else {
-                    let deadline = if a[4] == 0 || !mem.ok(a[4], 16, false) { 0 } else if nr == 23 { sys.time_ns() + mem.r64(a[4]) * 1_000_000_000 + mem.r64(a[4] + 8) * 1000 } else { rel_deadline(a[4]) }
+                    let deadline = if a[4] == 0 || !mem.ok(a[4], 16, false) { 0 } else if nr == 23 { sys.time_ns() + to_ns(mem.r64(a[4]), mem.r64(a[4] + 8), 1000) } else { rel_deadline(a[4]) }
                     return Res.Defer(st.P_SELECT, deadline, a)
                 }
             }
@@ -1789,7 +1797,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             match cmd {
                 0 | 9 => {
                     if !mem.ok(a[0], 4, false) { -EFAULT } else if mem.r32(a[0]) as u64 != (a[2] & 0xFFFF_FFFF) { -EAGAIN } else {
-                        let d = if cmd == 0 { rel_deadline(a[3]) } else if a[3] != 0 && mem.ok(a[3], 16, false) { mem.r64(a[3]) * 1_000_000_000 + mem.r64(a[3] + 8) } else { 0 }
+                        let d = if cmd == 0 { rel_deadline(a[3]) } else if a[3] != 0 && mem.ok(a[3], 16, false) { to_ns(mem.r64(a[3]), mem.r64(a[3] + 8), 1) } else { 0 }
                         return Res.Defer(st.P_FUTEX, d, a)
                     }
                 }
@@ -1844,7 +1852,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             let n = epoll_collect(i0, a[1], a[2])
             let to = a[3] as i32 as i64
             if n == 0 && to != 0 {
-                let d = if to > 0 { sys.time_ns() + (to as u64) * 1_000_000 } else { 0 }
+                let d = if to > 0 { sys.time_ns() + to_ns((to as u64) / 1000, (to as u64) % 1000, 1_000_000) } else { 0 }
                 return Res.Defer(st.P_EPOLL, d, a)
             }
             n

@@ -4,7 +4,7 @@ use kura_libos.{io, sys, server, rt}
 use kura_abi
 
 @panic_handler
-fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 
 @export
 extern "C" fn _start(info: u64) -> ! {

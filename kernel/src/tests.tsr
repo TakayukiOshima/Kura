@@ -231,3 +231,69 @@ fn iospace_assign_map_unmap() {
     assert(iommu.map(idx, 1, fp, true) == kura_abi.E_INVALID_CAPABILITY)
     assert(iommu.assign(sp, 16).is_some())
 }
+
+fn xs(x: &mut u64) -> u64 {
+    let mut v = *x
+    v ^= v << 13
+    v ^= v >> 7
+    v ^= v << 17
+    *x = v
+    v
+}
+
+/// CDT の不変条件：リンクが相互に一致し深さが 1 ずつ増え、空でないスロットはちょうど根（スロット 0）からたどれるもの
+fn cdt_consistent() -> bool {
+    if !cdt.check_list(s(0)) { return false }
+    let mut seen: [64]bool = [false; 64]
+    let mut p = s(0)
+    let mut steps = 0
+    while p != 0 && steps < 200 {
+        if p < CN_PA || p >= CN_PA + 64 * 32 { return false }
+        let i = ((p - CN_PA) / 32) as usize
+        if seen[i] { return false }
+        seen[i] = true
+        p = cdt.next_of(cte(p))
+        steps += 1
+    }
+    let mut i: u64 = 0
+    while i < 64 {
+        if cte(s(i)).cap.is_null() == seen[i as usize] { return false }
+        i += 1
+    }
+    true
+}
+
+@test
+fn fuzz_capability_operations() {
+    // ケイパビリティの操作（retype・Copy/Mint・Move・Revoke・Delete）をランダムに 20,000 回行い、
+    // 毎回 CDT の不変条件と、取り消し後の Untyped が再利用できることを確かめる（エラーを返すのは構わない。壊れないこと）
+    let cn = setup()
+    let types: [7]u64 = [kura_abi.OBJ_ENDPOINT, kura_abi.OBJ_NOTIFICATION, kura_abi.OBJ_FRAME, kura_abi.OBJ_UNTYPED, kura_abi.OBJ_REPLY, kura_abi.OBJ_CNODE, kura_abi.OBJ_TCB]
+    let mut seed: u64 = 0x0F0F_1234_5555_AAAA
+    let mut ops: u64 = 0
+    while ops < 20000 {
+        let a = 1 + xs(&mut seed) % 63
+        let b = 1 + xs(&mut seed) % 63
+        let src = if xs(&mut seed) % 4 == 0 { 0 } else { a }
+        match xs(&mut seed) % 6 {
+            0 => {
+                let t = types[(xs(&mut seed) % 7) as usize]
+                let bits = if t == kura_abi.OBJ_FRAME { 12 } else if t == kura_abi.OBJ_UNTYPED { 12 + xs(&mut seed) % 5 } else if t == kura_abi.OBJ_CNODE { 1 + xs(&mut seed) % 2 } else { 0 }
+                let _ = untyped.retype(s(src), t, bits, &cn, b, 1 + xs(&mut seed) % 3)
+            }
+            1 => { let _ = cnode.copy(s(src), s(b), xs(&mut seed) & 31, if xs(&mut seed) % 2 == 0 { Some(xs(&mut seed) % 1000) } else { None }) }
+            2 => { let _ = cnode.move_cap(s(a), s(b)) }
+            3 => { while cnode.revoke(s(src), true) == kura_abi.E_PREEMPTED {} }
+            4 => { let _ = cnode.delete(s(a)) }
+            _ => { let _ = cnode.copy(s(a), s(b), kura_abi.R_ALL, None) }
+        }
+        assert(cdt_consistent())
+        ops += 1
+    }
+    // 最後に全部を取り消すと、根の Untyped は空になり、全体をもう一度切り出せる
+    while cnode.revoke(s(0), true) == kura_abi.E_PREEMPTED {}
+    let mut i: u64 = 1
+    while i < 64 { assert(cte(s(i)).cap.is_null()); i += 1 }
+    assert(untyped.watermark(&cte(s(0)).cap) == 0)
+    assert(untyped.retype(s(0), kura_abi.OBJ_UNTYPED, 20 - 1, &cn, 1, 2) == kura_abi.OK)
+}

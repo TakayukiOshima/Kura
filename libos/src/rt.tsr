@@ -12,10 +12,17 @@ pub fn name() -> &'static []u8 {
 }
 
 /// サーバのパニック：プロセスを止める（LR-06）。不正命令でフォールトを起こし、root task が再起動する
-pub fn die(msg: &str) -> ! {
+pub fn die(msg: &str) -> ! { die_at(msg, "") }
+
+/// パニックの場所（ソースの位置。コンパイラが渡す）も出す
+pub fn die_at(msg: &str, loc: &str) -> ! {
     io.put_bytes(name())
     io.puts(": panic: ")
     io.puts(msg)
+    if loc.len() != 0 {
+        io.puts(" at ")
+        io.puts(loc)
+    }
     io.puts("\n")
     loop {
         // SAFETY: 意図的に不正命令（ud2）を実行してフォールトを起こす

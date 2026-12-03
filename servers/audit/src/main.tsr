@@ -6,7 +6,7 @@ use kura_crypto.sha256
 use kura_abi
 
 @panic_handler
-fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 
 struct Log {
     chain: [32]u8
