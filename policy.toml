@@ -25,7 +25,7 @@ memory_mib = 2
 restart = "always"
 caps = []
 
-# ファイルサーバ：/srv/www（initrd）と /data（ブロックドライバの上の KuraFS）。ブロックドライバへの送信権と、その DMA 用メモリの共有だけを持つ
+# ファイルサーバ：/srv/www（initrd）と /data（ブロックサーバの上の KuraFS）。ブロックサーバへの送信権と、そのデータ領域の共有だけを持つ
 [[server]]
 name = "fs"
 core = 2
@@ -37,8 +37,8 @@ memory_mib = 4
 restart = "always"
 initrd = true
 caps = [
-  { to = "vblk", kind = "endpoint", rights = "W", badge = 1 },
-  { to = "vblk", kind = "shared" },
+  { to = "blk",  kind = "endpoint", rights = "W", badge = 1 },
+  { to = "blk",  kind = "shared" },
 ]
 
 # ネットワークサーバ（TCP/IP スタック）：ドライバの Notification（送るものができたら知らせる）と、ドライバの DMA 用メモリの共有だけを持つ
@@ -86,10 +86,30 @@ caps = [
   { to = "net", kind = "endpoint", rights = "W", badge = 0x1000000 },
 ]
 
+# ブロックサーバ（FR-24・SR-08）：/data のブロックを暗号化・改ざん検知し、ジャーナルで書込みをまとめる。
+# virtio-blk ドライバへの送信権とそのデータ領域の共有、鍵管理サーバからストレージの鍵を受け取る権限だけ。
+# dma_kib はファイルサーバと共有するデータ領域（デバイスはない）
+[[server]]
+name = "blk"
+core = 2
+image = "blk.elf"
+priority = 170
+budget_us = 4000
+period_us = 10000
+memory_mib = 4
+restart = "always"
+dma_kib = 76
+caps = [
+  { to = "vblk", kind = "endpoint", rights = "W", badge = 1 },
+  { to = "vblk", kind = "shared" },
+  { to = "keys", kind = "endpoint", rights = "W", badge = 0x100 },
+]
+
 [[server]]
 name = "keys"
 core = 3
 image = "keys.elf"
+machine_key = true
 priority = 140
 budget_us = 2000
 period_us = 10000
@@ -159,4 +179,7 @@ caps = [
   { to = "vnet",  kind = "notification", badge = 8 },
   # /data の読み書き（FS_DIR_DATA | 読取 | 書込）
   { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3002 },
+  # ブロックサーバの状態の問い合わせ（badge 2）と、ジャーナルの試験のための異常終了の合図（badge 4）
+  { to = "blk",   kind = "endpoint", rights = "W", badge = 2 },
+  { to = "blk",   kind = "notification", badge = 4 },
 ]

@@ -203,7 +203,7 @@ fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
 
 @export
 extern "C" fn _start(info: u64) -> ! {
-    io.puts("fs: started (/srv/www read-only from the signed initrd, /data read-write on virtio-blk)\n")
+    io.puts("fs: started (/srv/www read-only from the signed initrd, /data read-write through the block server)\n")
     if server.info().policy_caps == 0 || server.info().shm_pages < kura_abi.BLKDRV_DMA_PAGES || !kfs.mount() {
         io.puts("fs: /data is not available (no block device)\n")
     }

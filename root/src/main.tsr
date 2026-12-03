@@ -298,6 +298,9 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.dma_pages = g.ndma
     info.dma_pa = g.dma_pa
     info.shm_pages = 0
+    info.has_machine_key = if p.machine_key { bi().has_machine_key } else { 0 }
+    let mut mk = 0
+    while mk < 32 { info.machine_key[mk] = if p.machine_key { bi().machine_key[mk] } else { 0 }; mk += 1 }
     let mut q = 0
     while q < p.ncaps {
         if eq(p.caps[q].kind, "shared") {

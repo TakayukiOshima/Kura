@@ -1,0 +1,57 @@
+//! ChaCha20（RFC 8439）。ブロックサーバのディスク暗号化に使う（鍵 256 ビット、nonce 96 ビット、ブロック番号 32 ビット）。
+
+fn rotl(x: u32, n: u32) -> u32 { (x << n) | (x >> (32 - n)) }
+
+fn qr(s: &mut [16]u32, a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]); s[d] = rotl(s[d] ^ s[a], 16)
+    s[c] = s[c].wrapping_add(s[d]); s[b] = rotl(s[b] ^ s[c], 12)
+    s[a] = s[a].wrapping_add(s[b]); s[d] = rotl(s[d] ^ s[a], 8)
+    s[c] = s[c].wrapping_add(s[d]); s[b] = rotl(s[b] ^ s[c], 7)
+}
+
+fn le32(b: &[]u8, o: usize) -> u32 { (b[o] as u32) | ((b[o + 1] as u32) << 8) | ((b[o + 2] as u32) << 16) | ((b[o + 3] as u32) << 24) }
+
+/// 64 バイトの鍵ストリームのブロック（RFC 8439 の 2.3）
+pub fn block(key: &[32]u8, counter: u32, nonce: &[12]u8, out: &mut [64]u8) {
+    let mut s: [16]u32 = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut i: usize = 0
+    while i < 8 { s[4 + i] = le32(key, 4 * i); i += 1 }
+    s[12] = counter
+    s[13] = le32(nonce, 0)
+    s[14] = le32(nonce, 4)
+    s[15] = le32(nonce, 8)
+    let init = s
+    let mut r = 0
+    while r < 10 {
+        qr(&mut s, 0, 4, 8, 12)
+        qr(&mut s, 1, 5, 9, 13)
+        qr(&mut s, 2, 6, 10, 14)
+        qr(&mut s, 3, 7, 11, 15)
+        qr(&mut s, 0, 5, 10, 15)
+        qr(&mut s, 1, 6, 11, 12)
+        qr(&mut s, 2, 7, 8, 13)
+        qr(&mut s, 3, 4, 9, 14)
+        r += 1
+    }
+    i = 0
+    while i < 16 {
+        let v = s[i].wrapping_add(init[i])
+        out[4 * i] = (v & 0xFF) as u8
+        out[4 * i + 1] = ((v >> 8) & 0xFF) as u8
+        out[4 * i + 2] = ((v >> 16) & 0xFF) as u8
+        out[4 * i + 3] = ((v >> 24) & 0xFF) as u8
+        i += 1
+    }
+}
+
+/// data を暗号化・復号する（同じ操作）。ブロック番号は counter から数える
+pub fn xor(key: &[32]u8, counter: u32, nonce: &[12]u8, data: &mut [4096]u8) {
+    let mut ks: [64]u8 = [0; 64]
+    let mut b: usize = 0
+    while b < 64 {
+        block(key, counter + b as u32, nonce, &mut ks)
+        let mut i: usize = 0
+        while i < 64 { data[b * 64 + i] ^= ks[i]; i += 1 }
+        b += 1
+    }
+}

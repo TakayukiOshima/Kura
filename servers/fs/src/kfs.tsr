@@ -94,8 +94,22 @@ fn write_slot(slot: usize) -> bool {
     ok
 }
 
-/// 汚れたブロックを、汚した順にディスクへ書く
+/// 汚れたブロックを、汚した順にディスクへ書く。ブロックサーバのトランザクションにまとめる（1 つの操作がすべてか無か）
 pub fn sync() -> bool {
+    let mut any = false
+    let mut d: usize = 0
+    while d < NC { unsafe { if CDIRTY[d] != 0 { any = true } }; d += 1 }
+    if !any { return true }
+    let b = sys.call(BLK, kura_abi.BLK_TX_BEGIN, 0, [0; 4])
+    let in_tx = b.err() == kura_abi.OK && b.mr(0) == kura_abi.OK
+    let ok = sync_blocks()
+    if !in_tx { return ok }
+    let c = sys.call(BLK, kura_abi.BLK_TX_COMMIT, 0, [0; 4])
+    if c.err() != kura_abi.OK || c.mr(0) != kura_abi.OK { unsafe { IO_ERRORS += 1 }; return false }
+    ok
+}
+
+fn sync_blocks() -> bool {
     let mut ok = true
     loop {
         let mut best: usize = NC
@@ -210,7 +224,7 @@ pub fn mount() -> bool {
         DATA_START = rd64(0, 64)
         MOUNTED = true
     }
-    io.puts("fs: /data: KuraFS on virtio-blk, ")
+    io.puts("fs: /data: KuraFS on the block server, ")
     io.dec(nb * 4 / 1024)
     io.puts(" MiB, ")
     io.dec(free_blocks())

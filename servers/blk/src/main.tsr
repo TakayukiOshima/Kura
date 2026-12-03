@@ -1,0 +1,704 @@
+//! ブロックサーバ（基本設計書 7.3、FR-24・SR-08）：ファイルサーバと virtio-blk ドライバの間に入り、
+//!   - 暗号化：論理ブロック（4 KiB）ごとに ChaCha20。nonce は書くたびに増える全体の通し番号（同じ nonce を二度使わない）
+//!   - 改ざん検知：ブロックごとの HMAC-SHA256 の tag（ブロック番号・通し番号・暗号文に対して）。tag を並べたメタデータの
+//!     ブロックのハッシュの一覧を作り、その一覧のハッシュをヘッダに入れて、ヘッダを HMAC で守る。
+//!     ブロックの書換え・入替え・古い版への差戻し（個々のブロック）を検知する
+//!   - ジャーナル：TxBegin〜TxCommit の書込みを 1 つのトランザクションにする。書く物理ブロックをすべてジャーナルに書き、
+//!     コミットの記録（HMAC 付き）を書いてから元の位置へ書く。起動時に確定済みのトランザクションがあれば書き直す
+//! 鍵は鍵管理サーバから受け取るストレージの鍵（機械の秘密から導く）から、暗号用と HMAC 用を導く。
+//!
+//! ディスク（物理ブロック）の配置：
+//!   0              ヘッダ：magic "KURABLK1"、版、物理・論理のブロック数、各領域の位置、通し番号、一覧のハッシュ、HMAC
+//!   1              ジャーナルのヘッダ：magic "KURAJNL1"、番号、数、（物理ブロック、SHA-256）× 数、HMAC
+//!   2..129         ジャーナルの中身（最大 128 ブロック）
+//!   その後          メタデータのハッシュの一覧（32 バイト × 128 / ブロック）
+//!   その後          メタデータ（64 バイト × 64 / ブロック：通し番号 u64・tag 32 バイト。通し番号 0 はまだ書いていない）
+//!   その後          データ（論理ブロック）
+
+use kura_libos.{io, sys, server, rt}
+use kura_abi
+use kura_crypto.sha256
+use kura_crypto.chacha20
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+const VBLK: u64 = server.S_POLICY_CAPS
+const KEYS: u64 = server.S_POLICY_CAPS + 2
+const BS: u64 = 4096
+const MAGIC: u64 = 0x3154_4C42_4152_554B
+const JMAGIC: u64 = 0x314C_4E4A_4152_554B
+const J_START: u64 = 1
+const J_MAX: u64 = 100
+const J_AREA: u64 = 129
+/// 1 つのトランザクションの論理ブロックの上限（超えたら途中で確定する）
+const MAX_TX: usize = 40
+const META_PER: u64 = 64
+const HL_PER: u64 = 128
+const MAX_HL: u64 = 8
+/// メタデータのキャッシュ（1 つのトランザクションの上限 MAX_TX より多く、確定まで汚れたまま置ける）
+const NMC: usize = 48
+
+// ---------------- 状態 ----------------
+
+static mut ENC: [32]u8 = [0; 32]
+static mut MAC: [32]u8 = [0; 32]
+static mut READY: bool = false
+static mut P: u64 = 0
+static mut N: u64 = 0
+static mut HL_START: u64 = 0
+static mut NHL: u64 = 0
+static mut META_START: u64 = 0
+static mut NMETA: u64 = 0
+static mut DATA_START: u64 = 0
+static mut GEN: u64 = 0
+static mut JSEQ: u64 = 0
+/// メタデータのハッシュの一覧（全部メモリに置く）と、書き換えたブロックの印
+static mut HL: [32768]u8 = [0; 32768]
+static mut HL_DIRTY: [8]bool = [false; 8]
+/// メタデータのキャッシュ（読み込むときに一覧のハッシュと比べる）
+static mut MC: [196608]u8 = [0; 196608]
+static mut MC_TAG: [48]u64 = [0; 48]
+static mut MC_DIRTY: [48]bool = [false; 48]
+static mut MC_USE: [48]u64 = [0; 48]
+static mut CLOCK: u64 = 0
+/// トランザクションの中で書かれた論理ブロック（平文）
+static mut STAGE: [163840]u8 = [0; 163840]
+static mut ST_BLK: [40]u64 = [0; 40]
+static mut NST: usize = 0
+static mut IN_TX: bool = false
+/// ジャーナルに書く物理ブロックの中身
+static mut JBUF: [409600]u8 = [0; 409600]
+static mut J_PHYS: [100]u64 = [0; 100]
+static mut NJ: usize = 0
+/// 作業用のブロック
+static mut WORK: [4096]u8 = [0; 4096]
+static mut INTEGRITY_ERRORS: u64 = 0
+static mut COMMITS: u64 = 0
+static mut REPLAYED: u64 = 0
+/// 結合テスト：次のコミットでジャーナルを書いた直後に異常終了する
+static mut CRASH_AFTER_JOURNAL: bool = false
+
+// SAFETY（この節）：ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+
+fn le64(b: &[]u8, o: usize) -> u64 {
+    let mut v: u64 = 0
+    let mut i: usize = 0
+    while i < 8 { v |= (b[o + i] as u64) << (8 * i as u64); i += 1 }
+    v
+}
+fn put64(b: &mut [4096]u8, o: usize, v: u64) {
+    let mut i: usize = 0
+    while i < 8 { b[o + i] = ((v >> (8 * i as u64)) & 0xFF) as u8; i += 1 }
+}
+
+// ---------------- ドライバとのやりとり（ドライバの DMA 用メモリのデータ領域を共有） ----------------
+
+fn vbuf() -> u64 { server.SHM_VA + kura_abi.BLKDRV_DATA_OFF }
+
+fn vio(label: u64, b: u64, n: u64) -> bool {
+    let r = sys.call(VBLK, label, 2, [b, n, 0, 0])
+    r.err() == kura_abi.OK && r.mr(0) == kura_abi.OK
+}
+
+/// 物理ブロック b を dst（4 KiB）へ読む
+fn pread(b: u64, dst: &mut [4096]u8) -> bool {
+    if !vio(kura_abi.BLK_READ, b, 1) { return false }
+    let base = vbuf()
+    let mut i: usize = 0
+    // SAFETY: ドライバのデータ領域は SHM_VA + BLKDRV_DATA_OFF からマップされている（16 ページ）
+    while i < 4096 { dst[i] = unsafe { *((base + i as u64) as *const u8) }; i += 1 }
+    true
+}
+
+/// src のアドレスから 4 KiB × n を物理ブロック b から書く（n ≤ 16）
+fn pwrite_raw(b: u64, src: u64, n: u64) -> bool {
+    let base = vbuf()
+    let mut i: u64 = 0
+    // SAFETY: src は呼出し側の静的な領域の中（n × 4 KiB）、書く先はドライバのデータ領域
+    while i < n * 4096 { unsafe { *((base + i) as *mut u8) = *((src + i) as *const u8) }; i += 1 }
+    vio(kura_abi.BLK_WRITE, b, n)
+}
+fn pwrite(b: u64, src: &[4096]u8) -> bool { pwrite_raw(b, src as *const [4096]u8 as u64, 1) }
+fn pflush() -> bool { vio(kura_abi.BLK_FLUSH, 0, 0) }
+
+// ---------------- 鍵 ----------------
+
+// SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+fn enc() -> &'static [32]u8 { unsafe { &ENC } }
+// SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+fn mac() -> &'static [32]u8 { unsafe { &MAC } }
+
+fn tag_of(l: u64, gen: u64, ct: &[4096]u8) -> [32]u8 {
+    let mut h: [16]u8 = [0; 16]
+    let mut i: usize = 0
+    while i < 8 { h[i] = ((l >> (8 * i as u64)) & 0xFF) as u8; h[8 + i] = ((gen >> (8 * i as u64)) & 0xFF) as u8; i += 1 }
+    // HMAC(鍵, ブロック番号 ‖ 通し番号 ‖ 暗号文) を、内側のハッシュを逐次で計算して求める
+    let k = mac()
+    let mut ipad: [64]u8 = [0x36; 64]
+    let mut opad: [64]u8 = [0x5c; 64]
+    i = 0
+    while i < 32 { ipad[i] ^= k[i]; opad[i] ^= k[i]; i += 1 }
+    let mut inner = sha256.Sha256.new()
+    inner.update(&ipad)
+    inner.update(&h)
+    inner.update(ct)
+    let ih = inner.finish()
+    let mut outer = sha256.Sha256.new()
+    outer.update(&opad)
+    outer.update(&ih)
+    outer.finish()
+}
+
+fn nonce(l: u64, gen: u64) -> [12]u8 {
+    let mut n: [12]u8 = [0; 12]
+    let mut i: usize = 0
+    while i < 8 { n[i] = ((gen >> (8 * i as u64)) & 0xFF) as u8; i += 1 }
+    i = 0
+    while i < 4 { n[8 + i] = ((l >> (8 * i as u64)) & 0xFF) as u8; i += 1 }
+    n
+}
+
+fn same32(a: &[]u8, b: &[]u8) -> bool {
+    // 時間が中身に依存しない比較
+    let mut d: u8 = 0
+    let mut i: usize = 0
+    while i < 32 { d |= a[i] ^ b[i]; i += 1 }
+    d == 0
+}
+
+fn integrity_error(l: u64, what: &str) {
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe { INTEGRITY_ERRORS += 1 }
+    io.puts("blk: integrity check failed: ")
+    io.puts(what)
+    io.puts(" (block ")
+    io.dec(l)
+    io.puts(")\n")
+    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_INTEGRITY, l, 0, 0])
+}
+
+// ---------------- メタデータとハッシュの一覧 ----------------
+
+fn hl_entry(m: u64) -> &'static mut [32]u8 {
+    // SAFETY: 単一スレッド。m < NMETA ≤ MAX_HL × HL_PER
+    unsafe { &mut *((&mut HL as *mut [32768]u8 as u64 + m * 32) as *mut [32]u8) }
+}
+
+/// メタデータのブロック m のキャッシュの位置（読み込むときに一覧のハッシュと比べる。合わなければ None）
+fn meta_slot(m: u64) -> Option[usize] {
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        CLOCK += 1
+        let mut i: usize = 0
+        while i < NMC {
+            if MC_TAG[i] == m + 1 { MC_USE[i] = CLOCK; return Some(i) }
+            i += 1
+        }
+        // 追い出す：汚れていない最も古いもの（汚れたものはトランザクションの確定まで残す）
+        let mut v: usize = NMC
+        let mut j: usize = 0
+        while j < NMC {
+            if !MC_DIRTY[j] && (v == NMC || MC_TAG[j] == 0 || MC_USE[j] < MC_USE[v]) { v = j; if MC_TAG[j] == 0 { break } }
+            j += 1
+        }
+        if v == NMC { return None }
+        if !pread(META_START + m, &mut WORK) { return None }
+        let h = sha256.hash(&WORK)
+        if !same32(&h, hl_entry(m)) { integrity_error(m, "metadata block does not match the hash list"); return None }
+        let mut k: usize = 0
+        while k < 4096 { MC[v * 4096 + k] = WORK[k]; k += 1 }
+        MC_TAG[v] = m + 1
+        MC_USE[v] = CLOCK
+        MC_DIRTY[v] = false
+        Some(v)
+    }
+}
+
+/// 論理ブロック l の（通し番号、tag）
+fn meta_get(l: u64) -> Option[(u64, [32]u8)] {
+    let s = meta_slot(l / META_PER)?
+    let o = s * 4096 + ((l % META_PER) * 64) as usize
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        let mut t: [32]u8 = [0; 32]
+        let mut i: usize = 0
+        while i < 32 { t[i] = MC[o + 8 + i]; i += 1 }
+        Some((le64(&MC, o), t))
+    }
+}
+
+fn meta_set(l: u64, gen: u64, t: &[32]u8) -> bool {
+    match meta_slot(l / META_PER) {
+        Some(s) => {
+            let o = s * 4096 + ((l % META_PER) * 64) as usize
+            // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+            unsafe {
+                let mut i: usize = 0
+                while i < 8 { MC[o + i] = ((gen >> (8 * i as u64)) & 0xFF) as u8; i += 1 }
+                i = 0
+                while i < 32 { MC[o + 8 + i] = t[i]; i += 1 }
+                MC_DIRTY[s] = true
+            }
+            true
+        }
+        None => false
+    }
+}
+
+// ---------------- ヘッダ ----------------
+
+fn header_block(out: &mut [4096]u8) {
+    let mut i: usize = 0
+    while i < 4096 { out[i] = 0; i += 1 }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        put64(out, 0, MAGIC)
+        put64(out, 8, 1)
+        put64(out, 16, P)
+        put64(out, 24, N)
+        put64(out, 32, J_START)
+        put64(out, 40, J_AREA)
+        put64(out, 48, HL_START)
+        put64(out, 56, NHL)
+        put64(out, 64, META_START)
+        put64(out, 72, NMETA)
+        put64(out, 80, DATA_START)
+        put64(out, 88, GEN)
+        let root = sha256.hash(&HL[0..(NHL * 4096) as usize])
+        i = 0
+        while i < 32 { out[96 + i] = root[i]; i += 1 }
+    }
+    let m = sha256.hmac(mac(), &out[0..128])
+    i = 0
+    while i < 32 { out[128 + i] = m[i]; i += 1 }
+}
+
+// ---------------- トランザクション ----------------
+
+/// 物理ブロック b に src（4 KiB）を書く予定をジャーナルの作業領域に足す
+fn jadd(b: u64, src: &[4096]u8) {
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        let mut i: usize = 0
+        // 同じ物理ブロックは後の内容で置き換える
+        while i < NJ { if J_PHYS[i] == b { break }; i += 1 }
+        if i == NJ { J_PHYS[NJ] = b; NJ += 1 }
+        let mut k: usize = 0
+        while k < 4096 { JBUF[i * 4096 + k] = src[k]; k += 1 }
+    }
+}
+
+/// ジャーナルのヘッダ（数 n、番号 seq）を作る
+fn jheader(n: usize, seq: u64, out: &mut [4096]u8) {
+    let mut i: usize = 0
+    while i < 4096 { out[i] = 0; i += 1 }
+    put64(out, 0, JMAGIC)
+    put64(out, 8, seq)
+    put64(out, 16, n as u64)
+    let mut e: usize = 0
+    while e < n {
+        // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+        unsafe {
+            put64(out, 24 + e * 40, J_PHYS[e])
+            let h = sha256.hash(&JBUF[e * 4096..(e + 1) * 4096])
+            let mut k: usize = 0
+            while k < 32 { out[24 + e * 40 + 8 + k] = h[k]; k += 1 }
+        }
+        e += 1
+    }
+    let m = sha256.hmac(mac(), &out[0..4064])
+    i = 0
+    while i < 32 { out[4064 + i] = m[i]; i += 1 }
+}
+
+/// 作業領域の n ブロックを元の位置へ書く
+fn japply(n: usize) -> bool {
+    let mut ok = true
+    let mut e: usize = 0
+    while e < n {
+        // SAFETY: JBUF の e 番目の 4 KiB
+        let src = unsafe { &JBUF as *const [409600]u8 as u64 } + (e as u64) * 4096
+        // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+        if !pwrite_raw(unsafe { J_PHYS[e] }, src, 1) { ok = false }
+        e += 1
+    }
+    ok
+}
+
+/// 書かれた論理ブロックを暗号化し、メタデータ・一覧・ヘッダと一緒にジャーナル経由で書く
+fn commit() -> bool {
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    let n = unsafe { NST }
+    if n == 0 { return true }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe { NJ = 0 }
+    let mut ok = true
+    let mut i: usize = 0
+    while i < n {
+        // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+        let l = unsafe { ST_BLK[i] }
+        // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+        unsafe {
+            GEN += 1
+            let mut k: usize = 0
+            while k < 4096 { WORK[k] = STAGE[i * 4096 + k]; k += 1 }
+            chacha20.xor(enc(), 1, &nonce(l, GEN), &mut WORK)
+            let t = tag_of(l, GEN, &WORK)
+            if !meta_set(l, GEN, &t) { ok = false }
+            jadd(DATA_START + l, &WORK)
+        }
+        i += 1
+    }
+    // 書き換えたメタデータのブロック → 一覧 → ヘッダ
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        let mut s: usize = 0
+        while s < NMC {
+            if MC_DIRTY[s] {
+                let m = MC_TAG[s] - 1
+                let mut k: usize = 0
+                while k < 4096 { WORK[k] = MC[s * 4096 + k]; k += 1 }
+                let h = sha256.hash(&WORK)
+                let e = hl_entry(m)
+                k = 0
+                while k < 32 { e[k] = h[k]; k += 1 }
+                HL_DIRTY[(m / HL_PER) as usize] = true
+                jadd(META_START + m, &WORK)
+            }
+            s += 1
+        }
+        let mut b: u64 = 0
+        while b < NHL {
+            if HL_DIRTY[b as usize] {
+                let mut k: usize = 0
+                while k < 4096 { WORK[k] = HL[(b * 4096) as usize + k]; k += 1 }
+                jadd(HL_START + b, &WORK)
+            }
+            b += 1
+        }
+        header_block(&mut WORK)
+        jadd(0, &WORK)
+    }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    let nj = unsafe { NJ }
+    // 1. 中身をジャーナルへ（連続しているので 16 ブロックずつ）
+    let mut e: u64 = 0
+    while e < nj as u64 {
+        let cnt = if nj as u64 - e > 16 { 16 } else { nj as u64 - e }
+        // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+        let src = unsafe { &JBUF as *const [409600]u8 as u64 } + e * 4096
+        if !pwrite_raw(J_START + 1 + e, src, cnt) { ok = false }
+        e += cnt
+    }
+    pflush();
+    // 2. コミットの記録（これを書いた時点でトランザクションは確定）
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    let seq = unsafe { JSEQ + 1 }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe { jheader(nj, seq, &mut WORK) }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    if !pwrite(J_START, unsafe { &WORK }) { ok = false }
+    pflush();
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe { JSEQ = seq }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    if unsafe { CRASH_AFTER_JOURNAL } {
+        io.puts("blk: test: crashing after the journal commit record, before writing in place\n")
+        // SAFETY: 意図的に未マップのアドレスへ書き、ページフォールトを起こす（root task が再起動する）
+        unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
+    }
+    // 3. 元の位置へ書き、4. ジャーナルを空にする
+    if !japply(nj) { ok = false }
+    pflush();
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe { jheader(0, seq, &mut WORK) }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    if !pwrite(J_START, unsafe { &WORK }) { ok = false }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        let mut s: usize = 0
+        while s < NMC { MC_DIRTY[s] = false; s += 1 }
+        let mut b: usize = 0
+        while b < MAX_HL as usize { HL_DIRTY[b] = false; b += 1 }
+        NST = 0
+        COMMITS += 1
+    }
+    ok
+}
+
+/// 論理ブロック l を書く（平文は p から 4 KiB）
+fn stage(l: u64, p: u64) -> bool {
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        let mut i: usize = 0
+        while i < NST { if ST_BLK[i] == l { break }; i += 1 }
+        if i == NST {
+            if NST == MAX_TX {
+                // 大きすぎるトランザクションは途中で確定する（この境界では原子性が分かれる）
+                if !commit() { return false }
+                i = 0
+            }
+            ST_BLK[NST] = l
+            NST += 1
+        }
+        let mut k: u64 = 0
+        // SAFETY: p は共有のデータ領域の中の 4 KiB
+        while k < 4096 { STAGE[i * 4096 + k as usize] = *((p + k) as *const u8); k += 1 }
+        if !IN_TX { return commit() }
+    }
+    true
+}
+
+/// 論理ブロック l を dst（アドレス、4 KiB）へ読む：まだ確定していなければ書いた内容、そうでなければ検証して復号
+fn read_block(l: u64, dst: u64) -> bool {
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        let mut i: usize = 0
+        while i < NST {
+            if ST_BLK[i] == l {
+                let mut k: u64 = 0
+                // SAFETY: dst は共有のデータ領域の中の 4 KiB
+                while k < 4096 { *((dst + k) as *mut u8) = STAGE[i * 4096 + k as usize]; k += 1 }
+                return true
+            }
+            i += 1
+        }
+    }
+    let (gen, t) = match meta_get(l) { Some(x) => x, None => return false }
+    if gen == 0 {
+        // まだ書いていないブロックは 0
+        let mut k: u64 = 0
+        // SAFETY: 同上
+        while k < 4096 { unsafe { *((dst + k) as *mut u8) = 0 }; k += 1 }
+        return true
+    }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        if !pread(DATA_START + l, &mut WORK) { return false }
+        if !same32(&tag_of(l, gen, &WORK), &t) { integrity_error(l, "data block was modified"); return false }
+        chacha20.xor(enc(), 1, &nonce(l, gen), &mut WORK)
+        let mut k: u64 = 0
+        // SAFETY: 同上
+        while k < 4096 { *((dst + k) as *mut u8) = WORK[k as usize]; k += 1 }
+    }
+    true
+}
+
+// ---------------- 起動：鍵、フォーマット、ジャーナルの書き直し、検証 ----------------
+
+fn layout(p: u64) {
+    let mut n = p - 1 - J_AREA
+    loop {
+        let nm = (n + META_PER - 1) / META_PER
+        let nh = (nm + HL_PER - 1) / HL_PER
+        if n + nm + nh + 1 + J_AREA <= p { break }
+        n -= 1
+    }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        P = p
+        N = n
+        NMETA = (n + META_PER - 1) / META_PER
+        NHL = (NMETA + HL_PER - 1) / HL_PER
+        HL_START = 1 + J_AREA
+        META_START = HL_START + NHL
+        DATA_START = META_START + NMETA
+    }
+}
+
+fn format() -> bool {
+    io.puts("blk: formatting the disk (encrypted, authenticated, journaled)\n")
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        // メタデータは全部 0（まだ書いていない）。一覧は 0 のブロックのハッシュ
+        let mut k: usize = 0
+        while k < 4096 { WORK[k] = 0; k += 1 }
+        let zh = sha256.hash(&WORK)
+        k = 0
+        while k < 32768 { HL[k] = 0; k += 1 }
+        let mut m: u64 = 0
+        while m < NMETA {
+            let e = hl_entry(m)
+            let mut j: usize = 0
+            while j < 32 { e[j] = zh[j]; j += 1 }
+            m += 1
+        }
+        // メタデータの領域を 0 で埋める（16 ブロックずつ）
+        let mut z: [4096]u8 = [0; 4096]
+        let mut b: u64 = 0
+        while b < NMETA {
+            if !pwrite(META_START + b, &z) { return false }
+            b += 1
+        }
+        b = 0
+        while b < NHL {
+            let mut j: usize = 0
+            while j < 4096 { z[j] = HL[(b * 4096) as usize + j]; j += 1 }
+            if !pwrite(HL_START + b, &z) { return false }
+            b += 1
+        }
+        GEN = 0
+        JSEQ = 0
+        NJ = 0
+        jheader(0, 0, &mut WORK)
+        if !pwrite(J_START, &WORK) { return false }
+        header_block(&mut WORK)
+        if !pwrite(0, &WORK) { return false }
+    }
+    pflush()
+}
+
+/// 確定済みでまだ元の位置へ書いていないトランザクションがあれば書き直す
+fn recover() -> bool {
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        if !pread(J_START, &mut WORK) { return false }
+        if le64(&WORK, 0) != JMAGIC { return true }
+        let m = sha256.hmac(mac(), &WORK[0..4064])
+        if !same32(&m, &WORK[4064..4096]) { integrity_error(J_START, "journal header MAC mismatch"); return false }
+        JSEQ = le64(&WORK, 8)
+        let n = le64(&WORK, 16) as usize
+        if n == 0 { return true }
+        if n > J_MAX as usize { return false }
+        let mut hdr: [4096]u8 = [0; 4096]
+        let mut k: usize = 0
+        while k < 4096 { hdr[k] = WORK[k]; k += 1 }
+        let mut e: usize = 0
+        while e < n {
+            if !pread(J_START + 1 + e as u64, &mut WORK) { return false }
+            let h = sha256.hash(&WORK)
+            if !same32(&h, &hdr[24 + e * 40 + 8..24 + e * 40 + 40]) { integrity_error(J_START + 1 + e as u64, "journal block does not match its hash"); return false }
+            J_PHYS[e] = le64(&hdr, 24 + e * 40)
+            k = 0
+            while k < 4096 { JBUF[e * 4096 + k] = WORK[k]; k += 1 }
+            e += 1
+        }
+        if !japply(n) { return false }
+        pflush();
+        jheader(0, JSEQ, &mut WORK)
+        pwrite(J_START, &WORK);
+        pflush();
+        REPLAYED += 1
+        io.puts("blk: journal: replayed committed transaction ")
+        io.dec(JSEQ)
+        io.puts(" (")
+        io.dec(n as u64)
+        io.puts(" blocks)\n")
+    }
+    true
+}
+
+fn mount() -> bool {
+    // 鍵：ストレージの鍵から、暗号用と HMAC 用を導く
+    let r = sys.call(KEYS, kura_abi.KEYS_STORAGE_KEY, 0, [0; 4])
+    if r.err() != kura_abi.OK || r.mr(0) != kura_abi.OK { io.puts("blk: no storage key from the key server\n"); return false }
+    let mut sk: [32]u8 = [0; 32]
+    let mut i: u64 = 0
+    while i < 32 { sk[i as usize] = sys.get_byte(i); i += 1 }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        ENC = sha256.hmac(&sk, "kura blk enc".as_bytes())
+        MAC = sha256.hmac(&sk, "kura blk mac".as_bytes())
+    }
+    let inf = sys.call(VBLK, kura_abi.BLK_INFO, 0, [0; 4])
+    if inf.err() != kura_abi.OK || inf.mr(0) != kura_abi.OK || inf.mr(1) < 1024 { io.puts("blk: no block device\n"); return false }
+    let p = inf.mr(1)
+    layout(p)
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    if unsafe { NHL } > MAX_HL { io.puts("blk: disk is too large\n"); return false }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        if !pread(0, &mut WORK) { return false }
+        if le64(&WORK, 0) != MAGIC || le64(&WORK, 16) != p {
+            if !format() { return false }
+        }
+    }
+    // ジャーナルを先に書き直す（ヘッダや一覧も新しくなりうる）
+    if !recover() { io.puts("blk: journal recovery failed; refusing to serve\n"); return false }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        if !pread(0, &mut WORK) { return false }
+        let m = sha256.hmac(mac(), &WORK[0..128])
+        if !same32(&m, &WORK[128..160]) { integrity_error(0, "disk header MAC mismatch (wrong machine key or modified disk)"); return false }
+        GEN = le64(&WORK, 88)
+        let mut root: [32]u8 = [0; 32]
+        let mut k: usize = 0
+        while k < 32 { root[k] = WORK[96 + k]; k += 1 }
+        let mut b: u64 = 0
+        let mut tmp: [4096]u8 = [0; 4096]
+        while b < NHL {
+            if !pread(HL_START + b, &mut tmp) { return false }
+            k = 0
+            while k < 4096 { HL[(b * 4096) as usize + k] = tmp[k]; k += 1 }
+            b += 1
+        }
+        let h = sha256.hash(&HL[0..(NHL * 4096) as usize])
+        if !same32(&h, &root) { integrity_error(HL_START, "hash list does not match the header"); return false }
+        READY = true
+        io.puts("blk: ready: ")
+        io.dec(N * 4 / 1024)
+        io.puts(" MiB usable of ")
+        io.dec(P * 4 / 1024)
+        io.puts(" MiB (ChaCha20 + HMAC-SHA256 per block, hash list, journal), ")
+        io.dec(GEN)
+        io.puts(" block writes so far\n")
+    }
+    true
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    if server.info().dma_pages < kura_abi.BLKDRV_DMA_PAGES || server.info().shm_pages < kura_abi.BLKDRV_DMA_PAGES {
+        io.puts("blk: shared memory with the file server or the driver is missing\n")
+    } else if !mount() {
+        io.puts("blk: storage is unavailable\n")
+    }
+    let fsbuf = server.DMA_VA + kura_abi.BLKDRV_DATA_OFF
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        // 結合テストの合図（badge 4：次のコミットの途中で異常終了する）
+        let (_, bits) = { let q = sys.nbrecv(server.S_NTFN, 0); (q.err(), q.badge()) }
+        // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+        if bits & 4 != 0 { unsafe { CRASH_AFTER_JOURNAL = true } }
+        let badge = r.badge()
+        let label = r.label()
+        // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+        let ready = unsafe { READY }
+        let out: [4]u64 = if label == kura_abi.BLK_STATUS {
+            // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+            unsafe { [kura_abi.OK, INTEGRITY_ERRORS, COMMITS, REPLAYED] }
+        } else if badge != kura_abi.BLK_BADGE_IO {
+            [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+        } else if !ready {
+            [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
+        } else if label == kura_abi.BLK_INFO {
+            // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+            [kura_abi.OK, unsafe { N }, kura_abi.BLKDRV_MAX_BLOCKS, 1]
+        } else if label == kura_abi.BLK_READ || label == kura_abi.BLK_WRITE {
+            let b = r.mr(0)
+            let n = r.mr(1)
+            // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+            if n == 0 || n > kura_abi.BLKDRV_MAX_BLOCKS || b >= unsafe { N } || n > unsafe { N } - b { [kura_abi.E_RANGE, 0, 0, 0] } else {
+                let mut ok = true
+                let mut k: u64 = 0
+                while k < n && ok {
+                    ok = if label == kura_abi.BLK_READ { read_block(b + k, fsbuf + k * 4096) } else { stage(b + k, fsbuf + k * 4096) }
+                    k += 1
+                }
+                if ok { [kura_abi.OK, n, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+            }
+        } else if label == kura_abi.BLK_TX_BEGIN {
+            // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+            unsafe { IN_TX = true }
+            [kura_abi.OK, 0, 0, 0]
+        } else if label == kura_abi.BLK_TX_COMMIT {
+            // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+            unsafe { IN_TX = false }
+            if commit() { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+        } else if label == kura_abi.BLK_FLUSH {
+            if commit() && pflush() { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+        } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 4, out)
+    }
+}

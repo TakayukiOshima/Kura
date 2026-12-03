@@ -36,6 +36,10 @@ const CAP_VNET_CRASH: u64 = server.S_POLICY_CAPS + 9
 const VNET_ID: u64 = 6
 const CAP_VNET_ROGUE: u64 = server.S_POLICY_CAPS + 10
 const CAP_FS_DATA: u64 = server.S_POLICY_CAPS + 11
+const CAP_BLK: u64 = server.S_POLICY_CAPS + 12
+const CAP_BLK_CRASH: u64 = server.S_POLICY_CAPS + 13
+/// root task から見たブロックサーバの番号（policy.toml の順）
+const BLK_ID: u64 = 7
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
 const HOST: u64 = 0x0A00_0202
 const ECHO_TCP: u64 = 17007
@@ -569,6 +573,42 @@ fn fs_tests() {
     let fs5 = sys.call(CAP_FS_DATA, kura_abi.FS_FSYNC, 1, [o5.mr(1), 0, 0, 0]).mr(0)
     sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [o5.mr(1), 0, 0, 0]);
     result("F-5", w5 == 65536 && fs5 == kura_abi.OK, "64 KiB file written and flushed (checked on the host after shutdown)")
+
+    // J-1（ジャーナル）：ファイルを作っておき、ブロックサーバに「次のコミットでジャーナルを書いた直後に異常終了」を合図してから書く。
+    // root task が再起動し、ブロックサーバは起動時に確定済みのトランザクションを書き直す（内容は QEMU の終了後にホストが確かめる）
+    let oj = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/journal.txt", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE | kura_abi.FS_O_TRUNC)
+    let st0 = sys.call(CAP_BLK, kura_abi.BLK_STATUS, 0, [0; 4])
+    let rs0 = sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [BLK_ID, 0, 0, 0]).mr(1)
+    sys.signal(CAP_BLK_CRASH);
+    let msg = "committed to the journal before the crash\n".as_bytes()
+    sys.put_bytes(msg)
+    sys.call(CAP_FS_DATA, kura_abi.FS_WRITE, sys.words_for(msg.len() as u64), [oj.mr(1), 0, msg.len() as u64, 0]);
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [oj.mr(1), 0, 0, 0]);
+    let tj = sys.time_ns()
+    let mut st1 = sys.call(CAP_BLK, kura_abi.BLK_STATUS, 0, [0; 4])
+    while st1.mr(3) == st0.mr(3) && sys.time_ns() - tj < 10_000_000_000 {
+        busy_ns(20_000_000)
+        st1 = sys.call(CAP_BLK, kura_abi.BLK_STATUS, 0, [0; 4])
+    }
+    let rs1 = sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [BLK_ID, 0, 0, 0]).mr(1)
+    io.puts("KTEST: J-1 block server restarts ")
+    io.dec(rs0)
+    io.puts(" -> ")
+    io.dec(rs1)
+    io.puts(", journal replays ")
+    io.dec(st0.mr(3))
+    io.puts(" -> ")
+    io.dec(st1.mr(3))
+    io.puts("\n")
+    result("J-1", oj.mr(0) == kura_abi.OK && rs1 == rs0 + 1 && st1.mr(3) == st0.mr(3) + 1, "crash after the journal commit: the transaction is replayed at restart")
+    // B-1：通常の動作で改ざんの検知はなく、トランザクションが確定している
+    let sb = sys.call(CAP_BLK, kura_abi.BLK_STATUS, 0, [0; 4])
+    io.puts("KTEST: B-1 integrity errors ")
+    io.dec(sb.mr(1))
+    io.puts(", transactions since the restart ")
+    io.dec(sb.mr(2))
+    io.puts("\n")
+    result("B-1", sb.mr(0) == kura_abi.OK && sb.mr(1) == 0, "every block read was authenticated (ChaCha20 + HMAC-SHA256, hash list)")
 }
 
 /// TCP のソケットが状態 want（NET_POLL_* のどれか）になるまで待つ（最大 ms ミリ秒）。戻り値は最後の状態

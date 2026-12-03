@@ -47,6 +47,10 @@ pub struct Handoff {
     pub image_version: u64
     pub mem_count: u64
     pub mem: [128]MemRegion
+    /// 機械の秘密（ESP の \kura\machine.key、32 バイト。has_machine_key = 1 のときだけ有効）。
+    /// TPM がないための代わりで、鍵管理サーバだけに渡り、/data の暗号化の鍵の元になる
+    pub has_machine_key: u64
+    pub machine_key: [32]u8
 }
 
 // ---------------- initrd（"KURAINRD"） ----------------

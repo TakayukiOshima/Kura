@@ -256,6 +256,9 @@ pub struct BootInfo {
     /// PCI の構成空間（ECAM、ACPI の MCFG）の物理アドレスと、最後のバス番号（なければ 0）
     pub pci_ecam: u64
     pub pci_bus_end: u64
+    /// 機械の秘密（Handoff から写す。root task は policy の machine_key = true のサーバにだけ渡す）
+    pub has_machine_key: u64
+    pub machine_key: [32]u8
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------
@@ -350,6 +353,9 @@ pub const FS_DIR_DATA: u64 = 2
 pub const LINUX_STATUS: u64 = 0x800
 pub const KEYS_SIGN: u64 = 0x300
 pub const KEYS_RANDOM: u64 = 0x301
+/// ストレージの鍵（機械の秘密から導いた 32 バイト、IPC バッファ）。KEYS_BADGE_STORAGE を持つ相手（ブロックサーバ）だけ
+pub const KEYS_STORAGE_KEY: u64 = 0x302
+pub const KEYS_BADGE_STORAGE: u64 = 0x100
 pub const AUDIT_EVENT: u64 = 0x400
 /// 監査サーバへの問い合わせ：種別 MR0 の件数と、ハッシュ鎖の先頭 8 バイト
 pub const AUDIT_QUERY: u64 = 0x401
@@ -366,6 +372,17 @@ pub const BLK_READ: u64 = 0x500
 pub const BLK_WRITE: u64 = 0x501
 pub const BLK_INFO: u64 = 0x502
 pub const BLK_FLUSH: u64 = 0x503
+// ブロックサーバ（servers/blk、FR-24・SR-08）はファイルサーバとドライバの間で同じ形の要求を受け、
+// ブロックを暗号化（ChaCha20）・改ざん検知（HMAC-SHA256 とハッシュの一覧）し、ジャーナルで書込みをまとめる。
+//   TxBegin  ここから TxCommit までの書込みを 1 つのトランザクションにする（途中で止まってもすべてか無か）
+//   TxCommit ジャーナルに書いてから元の位置へ書く
+//   Status   → MR1 改ざんを検知した数、MR2 確定したトランザクションの数、MR3 起動時にジャーナルから戻したトランザクションの数
+pub const BLK_TX_BEGIN: u64 = 0x504
+pub const BLK_TX_COMMIT: u64 = 0x505
+pub const BLK_STATUS: u64 = 0x506
+/// ブロックサーバへの badge：ファイルサーバ（読み書き）と、状態の問い合わせだけ
+pub const BLK_BADGE_IO: u64 = 1
+pub const BLK_BADGE_STATUS: u64 = 2
 pub const BLKDRV_BLOCK: u64 = 4096
 pub const BLKDRV_MAX_BLOCKS: u64 = 16
 /// DMA 用メモリの配置：virtqueue（ページ 0・1）、要求のヘッダと状態（ページ 2）、データ（ページ 3 から 16 ページ）
@@ -385,6 +402,8 @@ pub const AUD_PROCESS_START: u64 = 4
 pub const AUD_PROCESS_FAULT: u64 = 5
 pub const AUD_UNSUPPORTED_SYSCALL: u64 = 6
 pub const AUD_WX_REMAP: u64 = 7
+/// ディスクの改ざんを検知した（ブロックサーバ）
+pub const AUD_INTEGRITY: u64 = 8
 
 /// ファイルサーバの badge（9.1）
 pub const FS_BADGE_READ: u64 = 1 << 12
