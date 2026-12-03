@@ -31,10 +31,21 @@ def find_tsr():
 TSR = find_tsr()
 BUILD = os.path.join(KURA, "build")
 KEY = os.path.join(KURA, "keys", "dev_ed25519.pem")
+# 機械の秘密（/data の暗号化の鍵の元。TPM の代わりに ESP に置く。リポジトリには入れない）
+MACHINE_KEY = os.path.join(KURA, "keys", "machine.key")
+
+
+def machine_key():
+    if not os.path.exists(MACHINE_KEY):
+        os.makedirs(os.path.dirname(MACHINE_KEY), exist_ok=True)
+        with open(MACHINE_KEY, "wb") as f:
+            f.write(os.urandom(32))
+        os.chmod(MACHINE_KEY, 0o600)
+    return open(MACHINE_KEY, "rb").read()[:32]
 IMAGE_VERSION = 1
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("keys.elf", "servers/keys"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
+            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
 
 
@@ -136,6 +147,7 @@ def build(tamper=False):
     shutil.copy(kernel, os.path.join(esp, "kura", "kernel.elf"))
     open(os.path.join(esp, "kura", "initrd.img"), "wb").write(initrd)
     open(os.path.join(esp, "kura", "boot.sig"), "wb").write(sig)
+    open(os.path.join(esp, "kura", "machine.key"), "wb").write(machine_key())
     print("kura: image ready: kernel %d bytes, initrd %d bytes (%d files)" % (len(kimg), len(initrd), len(files)))
 
 
@@ -160,11 +172,100 @@ def ktest_pattern():
     return bytes((i * 13 + (i >> 8)) % 256 for i in range(64 * 1024))
 
 
-def disk_check():
-    """QEMU の終了後、ディスクの KuraFS をホストで読み、ゲストが書いたファイルとブロックの使用状況を確かめる"""
+def decrypt_disk(raw):
+    """ブロックサーバの形式（servers/blk）のディスクを、機械の秘密から導いた鍵で検証・復号して論理ブロックの並びにする。
+    戻り値は（論理イメージ、メッセージ）。検証に失敗すれば論理イメージは None"""
+    import hashlib
+    import hmac as hm
     import struct
-    img = open(DISK, "rb").read()
-    out = []
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+
+    def mac_of(key, data):
+        return hm.new(key, data, hashlib.sha256).digest()
+    storage = mac_of(machine_key(), b"kura storage key v1")
+    enc = mac_of(storage, b"kura blk enc")
+    mac = mac_of(storage, b"kura blk mac")
+    magic, ver, p, n, js, jn, hls, nhl, ms, nm, ds, gen = struct.unpack_from("<12Q", raw, 0)
+    if magic != 0x3154_4C42_4152_554B:
+        return None, ["DISK-CHECK: FAIL no block-server header"]
+    if not hm.compare_digest(mac_of(mac, raw[0:128]), raw[128:160]):
+        return None, ["DISK-CHECK: FAIL header MAC mismatch"]
+    jcount = struct.unpack_from("<Q", raw, js * 4096 + 16)[0]
+    hl = raw[hls * 4096:(hls + nhl) * 4096]
+    if hashlib.sha256(hl).digest() != raw[96:128]:
+        return None, ["DISK-CHECK: FAIL hash list does not match the header"]
+    out = bytearray(n * 4096)
+    written = 0
+    for m in range(nm):
+        mb = raw[(ms + m) * 4096:(ms + m + 1) * 4096]
+        if hashlib.sha256(mb).digest() != hl[m * 32:m * 32 + 32]:
+            return None, ["DISK-CHECK: FAIL metadata block %d does not match the hash list" % m]
+        for e in range(64):
+            l = m * 64 + e
+            g = struct.unpack_from("<Q", mb, e * 64)[0]
+            if g == 0 or l >= n:
+                continue
+            ct = raw[(ds + l) * 4096:(ds + l + 1) * 4096]
+            if not hm.compare_digest(mac_of(mac, struct.pack("<QQ", l, g) + ct), mb[e * 64 + 8:e * 64 + 40]):
+                return None, ["DISK-CHECK: FAIL tag mismatch for block %d" % l]
+            nonce = struct.pack("<I", 1) + struct.pack("<Q", g) + struct.pack("<I", l)
+            out[l * 4096:(l + 1) * 4096] = Cipher(algorithms.ChaCha20(enc, nonce), None).decryptor().update(ct)
+            written += 1
+    return bytes(out), ["DISK-CHECK: block server: %d of %d blocks written, %d block writes, journal %s, all tags and hashes verified"
+                        % (written, n, gen, "empty" if jcount == 0 else "NOT EMPTY")]
+
+
+def kfs_first_block(img, path):
+    """復号した KuraFS の中のファイルの最初のデータブロック（論理ブロック番号）"""
+    import struct
+    ins = struct.unpack_from("<Q", img, 48)[0]
+
+    def inode(i):
+        o = ins * 4096 + i * 128
+        size = struct.unpack_from("<Q", img, o + 8)[0]
+        return size, struct.unpack_from("<20I", img, o + 24)
+
+    cur = 1
+    for part in path.strip("/").split("/"):
+        size, direct = inode(cur)
+        raw = b"".join(img[b * 4096:(b + 1) * 4096] for b in direct[:(size + 4095) // 4096])[:size]
+        nxt = 0
+        for k in range(0, len(raw), 64):
+            ino = struct.unpack_from("<I", raw, k)[0]
+            if ino and raw[k + 8:k + 8 + raw[k + 4]].decode() == part:
+                nxt = ino
+        cur = nxt
+        if not cur:
+            return None
+    return inode(cur)[1][0]
+
+
+def tamper_disk(path):
+    """ホストでディスクを書き換える：ファイルの最初のデータブロックの暗号文を 1 バイト変える（鍵を持たない攻撃者の想定）"""
+    import struct
+    raw = bytearray(open(DISK, "rb").read())
+    img, _ = decrypt_disk(bytes(raw))
+    l = kfs_first_block(img, path)
+    ds = struct.unpack_from("<Q", raw, 80)[0]
+    off = (ds + l) * 4096 + 123
+    raw[off] ^= 0x01
+    open(DISK, "wb").write(raw)
+    return l
+
+
+def disk_check():
+    """QEMU の終了後、ディスクをホストで読む：ブロックサーバの暗号と改ざん検知を検証して復号し、平文がディスクに出ていないこと、
+    KuraFS のゲストが書いたファイルとブロックの使用状況を確かめる"""
+    import struct
+    raw = open(DISK, "rb").read()
+    img, out = decrypt_disk(raw)
+    if img is None:
+        return out
+    leak = b"written by a static Linux binary" in raw
+    out.append("DISK-CHECK: plaintext on the raw disk: %s" % ("FOUND (not encrypted!)" if leak else "none"))
+    if leak:
+        out.append("DISK-CHECK: FAIL")
+        return out
     magic, ver, nb, ni, bms, bmn, ins, inn, data = struct.unpack_from("<9Q", img, 0)
     if magic != 0x31305346_4152554B:
         return ["DISK-CHECK: FAIL no KuraFS on the disk"]
@@ -208,7 +309,8 @@ def disk_check():
                 return 0
         return cur
 
-    expect = {"/linux.txt": b"written by a static Linux binary on Kura\n", "/ktest.bin": ktest_pattern()}
+    expect = {"/linux.txt": b"written by a static Linux binary on Kura\n", "/ktest.bin": ktest_pattern(),
+              "/journal.txt": b"committed to the journal before the crash\n"}
     ok = True
     for p, want in expect.items():
         i = lookup(p)
@@ -436,6 +538,19 @@ def main():
         ok = ("KTEST: ALL PASSED" in out1 and "formatted a new disk" in out1 and "KTEST: ALL PASSED" in out2
               and "formatted a new disk" not in out2 and "KTEST: F-0 PASS" in out2 and "DISK-CHECK: PASS" in "\n".join(disk_check()))
         print("\nkura: persistence across reboot", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-tamper":
+        # 1 回目の起動で書いたファイルの暗号文をホストで 1 バイト変え、2 回目の起動でブロックサーバが検知して読ませないことを確かめる
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        rc1, out1 = qemu(timeout=t)
+        l = tamper_disk("/ktest.bin")
+        print("\nkura: flipped one bit of the ciphertext of logical block %d (first block of /data/ktest.bin)" % l)
+        rc2, out2 = qemu(timeout=t)
+        ok = ("KTEST: ALL PASSED" in out1 and "integrity check failed: data block was modified (block %d)" % l in out2
+              and "KTEST: F-0 PASS" not in out2 and "KTEST: F-0 FAIL" in out2)
+        print("\nkura: tamper detection", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)

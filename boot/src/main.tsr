@@ -211,6 +211,8 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     let (kaddr, klen) = match read_file(&e, root, "\\kura\\kernel.elf") { Some(x) => x, None => refuse("\\kura\\kernel.elf not found") }
     let (iaddr, ilen) = match read_file(&e, root, "\\kura\\initrd.img") { Some(x) => x, None => refuse("\\kura\\initrd.img not found") }
     let (saddr, slen) = match read_file(&e, root, "\\kura\\boot.sig") { Some(x) => x, None => refuse("\\kura\\boot.sig not found (unsigned image)") }
+    // 機械の秘密（任意）。署名の対象ではない（イメージを配っても秘密は配らない）
+    let mkey = read_file(&e, root, "\\kura\\machine.key")
 
     // ---- 2. 署名の検証 ----
     let kimg = bytes(kaddr, klen)
@@ -346,6 +348,20 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     h.random_seed = random()
     h.verified = 3
     h.image_version = version
+    match mkey {
+        Some((ma, ml)) => {
+            if ml >= 32 {
+                let mb = bytes(ma, 32)
+                let mut q = 0
+                while q < 32 { h.machine_key[q] = mb[q]; q += 1 }
+                h.has_machine_key = 1
+                // 読んだ写しは消す
+                let mut z: u64 = 0
+                while z < ml { efi.wr8(ma + z, 0); z += 1 }
+            }
+        }
+        None => serial.puts("KURA-BOOT: no machine key (\\kura\\machine.key); encrypted storage is unavailable\n")
+    }
     efi.guid(gp, 0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81])
     // EFI_ACPI_20_TABLE_GUID（RSDP、MADT からコアの一覧を得るのに使う）
     h.rsdp_phys = e.config_table(gp)

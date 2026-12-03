@@ -3,6 +3,7 @@
 use kura_crypto.sha256
 use kura_crypto.sha512
 use kura_crypto.ed25519
+use kura_crypto.chacha20
 
 fn hex(s: &str) -> [64]u8 {
     let b = s.as_bytes()
@@ -76,4 +77,25 @@ fn ed25519_rfc8032_test2() {
     assert(ed25519.verify(&p, &m, &sig))
     let m2: [1]u8 = [0x73]
     assert(!ed25519.verify(&p, &m2, &sig))
+}
+
+@test
+fn chacha20_rfc8439_block_and_stream() {
+    let mut key: [32]u8 = [0; 32]
+    let mut i = 0
+    while i < 32 { key[i] = i as u8; i += 1 }
+    let nonce: [12]u8 = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0]
+    // RFC 8439 2.3.2
+    let mut out: [64]u8 = [0; 64]
+    chacha20.block(&key, 1, &nonce, &mut out)
+    assert(eq(&out, &hex("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")))
+    // 4 KiB の鍵ストリームの最後の 64 バイト（Python の cryptography で計算）、2 回で元に戻る
+    let mut d: [4096]u8 = [0; 4096]
+    chacha20.xor(&key, 1, &nonce, &mut d)
+    assert(eq(&d[4032..4096], &hex("9ac4aa49bd8bf1ebaad54d4a0864a38a34f3d67486ef6dd59df562432f5d285959d0d027e1a599213754d7031c6540fcffe14cd62f8737099feb3a02c78edf93")))
+    chacha20.xor(&key, 1, &nonce, &mut d)
+    let mut zero = true
+    i = 0
+    while i < 4096 { if d[i] != 0 { zero = false }; i += 1 }
+    assert(zero)
 }

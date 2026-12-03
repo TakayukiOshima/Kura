@@ -28,7 +28,11 @@ extern "C" fn _start(info: u64) -> ! {
         }
         k += 1
     }
-    io.puts("keys: started (4 keys generated from RDRAND)\n")
+    // ストレージの鍵：機械の秘密から導く（再起動しても同じ。機械の秘密そのものは外へ出さない）
+    let inf = server.info()
+    let has_storage = inf.has_machine_key == 1
+    let storage = sha256.hmac(&inf.machine_key, "kura storage key v1".as_bytes())
+    io.puts(if has_storage { "keys: started (4 keys generated from RDRAND, storage key derived from the machine key)\n" } else { "keys: started (4 keys generated from RDRAND; no machine key, no storage key)\n" })
     let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
     loop {
         let badge = r.badge()
@@ -61,6 +65,17 @@ extern "C" fn _start(info: u64) -> ! {
                     while i < n { d[i as usize] = sys.get_byte(i); i += 1 }
                     let mac = sha256.hmac(&keys[badge as usize], &d[0..n as usize])
                     sys.put_bytes(&mac)
+                    len = sys.words_for(32)
+                    [kura_abi.OK, 32, 0, 0]
+                }
+            }
+            kura_abi.KEYS_STORAGE_KEY => {
+                // ブロックサーバ（badge に KEYS_BADGE_STORAGE）だけが受け取れる
+                if badge & kura_abi.KEYS_BADGE_STORAGE == 0 {
+                    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, kura_abi.KEYS_STORAGE_KEY, badge, 0])
+                    [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+                } else if !has_storage { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else {
+                    sys.put_bytes(&storage)
                     len = sys.words_for(32)
                     [kura_abi.OK, 32, 0, 0]
                 }
