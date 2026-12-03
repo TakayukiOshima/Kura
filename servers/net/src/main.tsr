@@ -540,7 +540,8 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         }
         kura_abi.NET_UDP_BIND => {
             let port = r.mr(0)
-            let allowed = if port == 0 { badge & kura_abi.NET_BADGE_CONNECT != 0 } else { badge & kura_abi.NET_BADGE_UDP != 0 && (badge & 0xFFFF) == port }
+            // 一時ポート：外への送信（NET_BADGE_CONNECT）か UDP（ループバックの相手に送るだけ）の権限で。外への送信は SendTo で確かめる
+            let allowed = if port == 0 { badge & (kura_abi.NET_BADGE_CONNECT | kura_abi.NET_BADGE_UDP) != 0 } else { badge & kura_abi.NET_BADGE_UDP != 0 && (badge & 0xFFFF) == port }
             if !allowed || port > 65535 {
                 audit_denied(kura_abi.NET_UDP_BIND, port)
                 [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]

@@ -8,6 +8,7 @@ use kura_linux.mem
 use kura_linux.st
 use kura_linux.calls
 use kura_linux.calls.Res
+use kura_linux.sig
 use kura_libos.{io, sys, inv, server, rt}
 use kura_abi
 use kura_abi.boot
@@ -119,6 +120,116 @@ fn stack(entry: u64, phdr: u64, phnum: u64) -> u64 {
     sp
 }
 
+// ---------------- シグナルの配送 ----------------
+
+fn regs_of(t: u64) -> Option[[18]u64] {
+    let r = sys.call(st.thr(t).tcb, kura_abi.L_TCB_READ_REGISTERS, 1, [18, 0, 0, 0])
+    if r.err() != kura_abi.OK { return None }
+    let mut g: [18]u64 = [0; 18]
+    let mut i: u64 = 0
+    while i < 18 { g[i as usize] = r.mr(i); i += 1 }
+    Some(g)
+}
+
+fn set_regs(t: u64, g: &[18]u64) -> bool {
+    let mut i: u64 = 0
+    while i < 18 { sys.crate_ipcbuf_set(i + 1, g[i as usize]); i += 1 }
+    sys.call(st.thr(t).tcb, kura_abi.L_TCB_WRITE_REGISTERS, 19, [0, g[0], g[1], g[2]]).err() == kura_abi.OK
+}
+
+/// スレッド t の要求（syscall なら結果 v）を終える。届けるシグナルがあれば（first を先に）届けてから再開させる
+fn finish(t: u64, reply: u64, v: i64, syscall: bool, first: u64) {
+    let mut s = first
+    loop {
+        if s == 0 { s = sig.deliverable(t) }
+        if s == 0 { break }
+        sig.take(t, s)
+        let act = sig.action(s)
+        if act == sig.ACT_IGNORE { s = 0; continue }
+        if act == sig.ACT_TERM {
+            calls.exit_group(128 + s)
+            calls.free_reply(reply)
+            return
+        }
+        match regs_of(t) {
+            Some(g0) => {
+                let mut g = g0
+                if syscall { g[8] = v as u64 }
+                let saved = st.thr(t).sigmask
+                if !sig.build_frame(t, s, &mut g, saved) || !set_regs(t, &g) {
+                    k.log("cannot deliver a signal (no SA_RESTORER or bad stack); terminating")
+                    calls.exit_group(128 + sig.SIGSEGV)
+                    calls.free_reply(reply)
+                    return
+                }
+                sys.reply(reply, 0, 1, [0, 0, 0, 0]);
+                calls.free_reply(reply)
+                return
+            }
+            None => break
+        }
+    }
+    sys.reply(reply, 0, 1, [v as u64, 0, 0, 0]);
+    calls.free_reply(reply)
+}
+
+fn fault_sig(label: u64) -> u64 {
+    if label == kura_abi.L_FAULT_INVALID_OP { sig.SIGILL } else if label == kura_abi.L_FAULT_DIVIDE { sig.SIGFPE } else { sig.SIGSEGV }
+}
+
+/// 例外をシグナルとして届ける。ハンドラがあり、ブロックされていなければ true（そうでなければ呼出し側がプロセスを終える）
+fn fault_signal(t: u64, label: u64, addr: u64, err: u64, rip: u64, reply: u64) -> bool {
+    let s = fault_sig(label)
+    if sig.action(s) != sig.ACT_HANDLER || st.thr(t).sigmask & sig.bit(s) != 0 { return false }
+    let th = st.thr(t)
+    // si_code：SEGV_MAPERR 1・SEGV_ACCERR 2（ページはあった）、一般保護例外は SI_KERNEL 0x80、ILL_ILLOPN・FPE_INTDIV は 1
+    th.si_code = if label == kura_abi.L_FAULT_PAGE { if err & 1 != 0 { 2 } else { 1 } } else if label == kura_abi.L_FAULT_GP { 0x80 } else { 1 }
+    th.si_addr = if label == kura_abi.L_FAULT_PAGE { addr } else if label == kura_abi.L_FAULT_GP { 0 } else { rip }
+    th.pending |= sig.bit(s)
+    finish(t, reply, 0, false, s)
+    true
+}
+
+/// 待ちの要求を進め（期限・ソケットの状態・futex）、シグナルが来たものは EINTR で終え、alarm を鳴らす
+fn continue_loop(now: u64) {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe {
+        if st.ALARM_AT != 0 && now >= st.ALARM_AT {
+            st.PROC_PENDING |= sig.bit(sig.SIGALRM)
+            st.ALARM_AT = if st.ALARM_INTERVAL != 0 { now + st.ALARM_INTERVAL } else { 0 }
+        }
+    }
+    let mut j: usize = 0
+    while j < st.NPEND {
+        let p = *st.pend(j)
+        if p.kind != st.P_NONE {
+            match calls.retry(&p, now) {
+                Some(v) => {
+                    st.pend(j).kind = st.P_NONE
+                    finish(p.thread, p.reply, v, true, 0)
+                }
+                None => {
+                    let s = sig.deliverable(p.thread)
+                    if s != 0 {
+                        if sig.action(s) == sig.ACT_IGNORE { sig.take(p.thread, s) } else {
+                            // シグナルで待ちを終える（EINTR）。rt_sigsuspend はハンドラの後に元のマスクへ戻す
+                            st.pend(j).kind = st.P_NONE
+                            if p.kind == st.P_PAUSE && p.a[5] != 0 {
+                                sig.take(p.thread, s)
+                                st.thr(p.thread).sigmask = p.a[5] - 1
+                                finish(p.thread, p.reply, -4, true, s)
+                            } else {
+                                finish(p.thread, p.reply, -4, true, 0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+}
+
 fn service_queries() {
     // ktest などからのアプリの状態の問い合わせ（待たずに確かめる）
     let q = sys.nbrecv(server.S_SERVICE, server.S_REPLY)
@@ -185,11 +296,22 @@ extern "C" fn _start(info: u64) -> ! {
             // MR4 以降は IPC バッファにあるため、他の要求を出す前に読む
             let nr = r.mr(0)
             let a: [6]u64 = [r.mr(1), r.mr(2), r.mr(3), r.mr(4), r.mr(5), r.mr(6)]
-            match calls.handle(t, nr, a) {
-                Res.Done(v) => {
-                    sys.reply(reply, 0, 1, [v as u64, 0, 0, 0])
+            if nr == 15 {
+                // rt_sigreturn：ハンドラの前のレジスタとマスクに戻す
+                let ok = match regs_of(t) {
+                    Some(g0) => { let mut g = g0; if sig.sigreturn(t, &mut g) && set_regs(t, &g) { finish(t, reply, g[8] as i64, true, 0); true } else { false } }
+                    None => false
+                }
+                if !ok {
+                    k.log("bad signal frame in rt_sigreturn; terminating")
+                    calls.exit_group(128 + sig.SIGSEGV)
                     calls.free_reply(reply)
                 }
+                continue_loop(now)
+                continue
+            }
+            match calls.handle(t, nr, a) {
+                Res.Done(v) => finish(t, reply, v, true, 0)
                 Res.Defer(kind, deadline, args) => {
                     let mut j: usize = 0
                     while j < st.NPEND && st.pend(j).kind != st.P_NONE { j += 1 }
@@ -202,8 +324,10 @@ extern "C" fn _start(info: u64) -> ! {
                 }
                 Res.Gone => calls.free_reply(reply)
             }
+        } else if r.err() == kura_abi.OK && r.label() >= 0xF00 && r.label() < 0xF10 && fault_signal(r.badge() - 1, r.label(), r.mr(0), r.mr(1), r.mr(2), reply) {
+            // 例外をシグナル（SIGSEGV・SIGILL・SIGFPE）のハンドラへ届けた
         } else if r.err() == kura_abi.OK && r.label() >= 0xF00 && r.label() < 0xF10 {
-            // アプリの例外（ページフォールトなど）：Linux ならシグナルで終わる。ここではプロセスを終了する（SIGSEGV = 139）
+            // ハンドラのない例外：Linux と同じくシグナルで終わる（終了コード 128 + シグナル番号。SIGSEGV なら 139）
             io.puts("linux: ")
             io.put_bytes(name)
             io.puts(" fault (label ")
@@ -213,26 +337,11 @@ extern "C" fn _start(info: u64) -> ! {
             io.puts(", rip ")
             io.hex(r.mr(2))
             io.puts(")\n")
-            calls.exit_group(139)
+            calls.exit_group(128 + fault_sig(r.label()))
             calls.free_reply(reply)
         } else {
             calls.free_reply(reply)
         }
-        // 待ちの要求を進める（期限・ソケットの状態・futex）
-        let mut j: usize = 0
-        while j < st.NPEND {
-            let p = *st.pend(j)
-            if p.kind != st.P_NONE {
-                match calls.retry(&p, now) {
-                    Some(v) => {
-                        sys.reply(p.reply, 0, 1, [v as u64, 0, 0, 0])
-                        calls.free_reply(p.reply)
-                        st.pend(j).kind = st.P_NONE
-                    }
-                    None => {}
-                }
-            }
-            j += 1
-        }
+        continue_loop(now)
     }
 }

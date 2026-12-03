@@ -11,6 +11,13 @@ pub const F_LISTEN: u8 = 5
 pub const F_STREAM: u8 = 6
 pub const F_EPOLL: u8 = 7
 pub const F_URING: u8 = 8
+/// UDP のソケット（id = ネットワークサーバのソケット、未結び付けなら UNBOUND）
+pub const F_UDP: u8 = 9
+/// パイプ・socketpair・eventfd（互換レイヤの中の通信路）。パイプは id = 読む側のパイプ、port = 書く側のパイプ（なければ NOPIPE）
+pub const F_PIPE: u8 = 10
+pub const F_EVENTFD: u8 = 11
+pub const UNBOUND: u64 = 0xFFFF
+pub const NOPIPE: u64 = 0xFF
 
 @derive(Clone, Copy)
 pub struct Fd {
@@ -61,8 +68,13 @@ pub struct Thread {
     pub tid: u64
     pub clear_tid: u64
     pub fs: u64
+    /// シグナル：ブロック中のマスク、保留中（ビット s - 1）、フォールトのシグナルの情報（si_code、si_addr）
+    pub sigmask: u64
+    pub pending: u64
+    pub si_code: u64
+    pub si_addr: u64
 }
-pub static mut THR: [16]Thread = [Thread { alive: false, tcb: 0, tid: 0, clear_tid: 0, fs: 0 }; 16]
+pub static mut THR: [16]Thread = [Thread { alive: false, tcb: 0, tid: 0, clear_tid: 0, fs: 0, sigmask: 0, pending: 0, si_code: 0, si_addr: 0 }; 16]
 pub fn thr(i: u64) -> &'static mut Thread {
     // SAFETY: 同上
     unsafe { &mut THR[(i as usize) & 15] }
@@ -77,6 +89,15 @@ pub const P_ACCEPT: u8 = 4
 pub const P_READ: u8 = 5
 /// TCP の接続の確立を待つ
 pub const P_CONNECT: u8 = 6
+/// UDP の受信（recvfrom・recvmsg）
+pub const P_RECVFROM: u8 = 7
+/// パイプへの書込み（空きを待つ）
+pub const P_WRITE: u8 = 8
+/// poll・ppoll・select・pselect6
+pub const P_POLL: u8 = 9
+/// pause・rt_sigsuspend（シグナルを待つ。a[5] = 戻すマスク + 1、0 なら戻さない）
+pub const P_PAUSE: u8 = 10
+pub const P_SELECT: u8 = 11
 pub const NPEND: usize = 16
 
 @derive(Clone, Copy)
@@ -142,3 +163,54 @@ pub const CQ_CQES: u64 = 576
 pub static mut EXITED: bool = false
 pub static mut EXIT_CODE: u64 = 0
 pub static mut UNSUPPORTED: u64 = 0
+
+// ---------------- シグナル ----------------
+@derive(Clone, Copy)
+pub struct SigAct {
+    /// 0 = SIG_DFL、1 = SIG_IGN、それ以外はハンドラのアドレス
+    pub handler: u64
+    pub flags: u64
+    pub mask: u64
+    pub restorer: u64
+}
+pub static mut SA: [65]SigAct = [SigAct { handler: 0, flags: 0, mask: 0, restorer: 0 }; 65]
+pub fn sa(s: u64) -> &'static mut SigAct {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe { &mut SA[(s as usize) % 65] }
+}
+/// プロセス全体に送られた保留中のシグナル（最初に受け取れるスレッドが受け取る）
+pub static mut PROC_PENDING: u64 = 0
+/// alarm・setitimer（ITIMER_REAL）：期限と間隔（ns、0 はなし）
+pub static mut ALARM_AT: u64 = 0
+pub static mut ALARM_INTERVAL: u64 = 0
+pub static mut UMASK: u64 = 0o022
+/// 作業ディレクトリ（"/" から始まる、末尾に "/" なし。"/" そのものは長さ 1）
+pub static mut CWD: [256]u8 = [0; 256]
+pub static mut CWD_LEN: usize = 0
+
+// ---------------- パイプと eventfd ----------------
+pub const NPIPE: usize = 8
+pub const PIPE_CAP: u64 = 4096
+@derive(Clone, Copy)
+pub struct Pipe {
+    pub used: bool
+    pub head: u64
+    pub len: u64
+    /// 読む側・書く側の記述子の数（0 になれば EOF・EPIPE）
+    pub readers: u64
+    pub writers: u64
+}
+pub static mut PIPES: [8]Pipe = [Pipe { used: false, head: 0, len: 0, readers: 0, writers: 0 }; 8]
+pub static mut PIPE_BUF: [32768]u8 = [0; 32768]
+pub fn pipe(i: u64) -> &'static mut Pipe {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe { &mut PIPES[(i as usize) % NPIPE] }
+}
+pub fn pipe_byte(i: u64, at: u64) -> &'static mut u8 {
+    // SAFETY: 同上。at < PIPE_CAP
+    unsafe { &mut PIPE_BUF[((i % 8) * PIPE_CAP + at % PIPE_CAP) as usize] }
+}
+pub const NEVF: usize = 8
+pub static mut EVF: [8]u64 = [0; 8]
+pub static mut EVF_USED: [8]bool = [false; 8]
+pub static mut EVF_SEM: [8]bool = [false; 8]

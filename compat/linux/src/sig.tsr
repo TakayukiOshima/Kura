@@ -1,0 +1,137 @@
+//! シグナル（FR-25）。保留・マスク・ハンドラの表は st にあり、ここでは配送の判断と、ユーザのスタック上の
+//! シグナルフレーム（Linux x86-64 の rt_sigframe：戻り先・ucontext・siginfo）の作成と、rt_sigreturn での復元を行う。
+//! 配送するのは、syscall を終えて戻るとき・待っている syscall を EINTR で終えるとき・例外（ページフォールトなど）のとき。
+//! syscall をせずに計算し続けているスレッドには、次の syscall まで届かない（README の「設計書との違い」）。
+//! FPU・SSE の状態はフレームに保存しない（ハンドラの中で使った値は戻った後も残る）。
+
+use kura_linux.st
+use kura_linux.mem
+
+pub const SIGILL: u64 = 4
+pub const SIGFPE: u64 = 8
+pub const SIGKILL: u64 = 9
+pub const SIGSEGV: u64 = 11
+pub const SIGALRM: u64 = 14
+pub const SIGSTOP: u64 = 19
+
+const SA_RESTORER: u64 = 0x0400_0000
+const SA_NODEFER: u64 = 0x4000_0000
+const SA_RESETHAND: u64 = 0x8000_0000
+
+/// アプリのプロセス番号（calls.PID と同じ）
+const PID: u64 = 1000
+
+pub const ACT_IGNORE: u64 = 0
+pub const ACT_TERM: u64 = 1
+pub const ACT_HANDLER: u64 = 2
+
+/// 1 + 4 + 304 + 128：戻り先、ucontext、siginfo の大きさ（バイト）
+const FRAME: u64 = 8 + 304 + 128
+
+pub fn bit(s: u64) -> u64 { if s == 0 || s > 64 { 0 } else { 1u64 << (s - 1) } }
+fn unblockable() -> u64 { bit(SIGKILL) | bit(SIGSTOP) }
+
+/// スレッド t に届けられる最初のシグナル（なければ 0）
+pub fn deliverable(t: u64) -> u64 {
+    let th = *st.thr(t)
+    // SAFETY: 互換レイヤは単一スレッド
+    let pend = th.pending | unsafe { st.PROC_PENDING }
+    let m = pend & !(th.sigmask & !unblockable())
+    if m == 0 { return 0 }
+    let mut s: u64 = 1
+    while s <= 64 && m & bit(s) == 0 { s += 1 }
+    s
+}
+
+/// 保留から外す（スレッドに来たものを先に）
+pub fn take(t: u64, s: u64) {
+    let th = st.thr(t)
+    if th.pending & bit(s) != 0 { th.pending &= !bit(s) } else {
+        // SAFETY: 同上
+        unsafe { st.PROC_PENDING &= !bit(s) }
+    }
+}
+
+/// シグナル s の扱い：無視・プロセスの終了・ハンドラ
+pub fn action(s: u64) -> u64 {
+    if s == SIGKILL { return ACT_TERM }
+    // 停止（SIGSTOP など）はこの版では扱わない（無視する）
+    if s == SIGSTOP || s == 20 || s == 21 || s == 22 { return ACT_IGNORE }
+    let h = st.sa(s).handler
+    if h == 1 { return ACT_IGNORE }
+    if h == 0 {
+        // 既定で無視：SIGCHLD・SIGCONT・SIGURG・SIGWINCH
+        return if s == 17 || s == 18 || s == 23 || s == 28 { ACT_IGNORE } else { ACT_TERM }
+    }
+    ACT_HANDLER
+}
+
+// レジスタの並び（ReadRegisters / WriteRegisters）：rip、rsp、rdi、rsi、rdx、rcx、r8、r9、rax、rbx、rbp、r10、r11、r12〜r15、FS ベース
+// sigcontext の並び：r8 r9 r10 r11 r12 r13 r14 r15 rdi rsi rbp rbx rdx rax rcx rsp rip
+const SC_ORDER: [17]usize = [6, 7, 11, 12, 13, 14, 15, 16, 2, 3, 10, 9, 4, 8, 5, 1, 0]
+
+/// スレッド t のレジスタ regs（中断した時点の値）をユーザのスタックに保存し、シグナル s のハンドラへ向ける。
+/// saved_mask はハンドラから戻ったときに戻すマスク。作れなければ false
+pub fn build_frame(t: u64, s: u64, regs: &mut [18]u64, saved_mask: u64) -> bool {
+    let a = *st.sa(s)
+    if a.flags & SA_RESTORER == 0 || a.restorer == 0 { return false }
+    // 赤ゾーン（128 バイト）を避け、ハンドラに入った時点の rsp が 16 で割って 8 余るように置く
+    let frame = ((regs[1] - 128 - FRAME) & !15) - 8
+    if !mem.ok(frame, FRAME, true) { return false }
+    let mut z: u64 = 0
+    while z < FRAME { mem.w64(frame + z, 0); z += 8 }
+    mem.w64(frame, a.restorer)
+    let uc = frame + 8
+    // uc_stack：SS_DISABLE（代替スタックは使わない）
+    mem.w32(uc + 24, 2)
+    let mc = uc + 40
+    let mut i: u64 = 0
+    while i < 17 { mem.w64(mc + i * 8, regs[SC_ORDER[i as usize]]); i += 1 }
+    // eflags、cs / ss
+    mem.w64(mc + 17 * 8, 0x202)
+    mem.w64(mc + 18 * 8, 0x23 | (0x1B << 48))
+    let th = *st.thr(t)
+    let fault = (s == SIGSEGV || s == SIGILL || s == SIGFPE) && th.si_code != 0
+    if fault {
+        // trapno・cr2
+        mem.w64(mc + 20 * 8, if s == SIGSEGV { 14 } else if s == SIGILL { 6 } else { 0 })
+        mem.w64(mc + 23 * 8, th.si_addr)
+    }
+    mem.w64(uc + 296, saved_mask)
+    // siginfo：si_signo、si_errno、si_code。例外なら si_addr、そうでなければ送り元（kill：SI_USER、pid と uid）
+    let info = frame + 8 + 304
+    mem.w32(info, s as u32)
+    if fault {
+        mem.w32(info + 8, th.si_code as u32)
+        mem.w64(info + 16, th.si_addr)
+        st.thr(t).si_code = 0
+        st.thr(t).si_addr = 0
+    } else {
+        mem.w32(info + 16, PID as u32)
+    }
+    regs[0] = a.handler
+    regs[1] = frame
+    regs[2] = s
+    regs[3] = info
+    regs[4] = uc
+    regs[8] = 0
+    // ハンドラの間のマスク：元のマスク | sa_mask | s（SA_NODEFER なら s は加えない）
+    let mut m = saved_mask | a.mask
+    if a.flags & SA_NODEFER == 0 { m |= bit(s) }
+    st.thr(t).sigmask = m & !unblockable()
+    if a.flags & SA_RESETHAND != 0 { st.sa(s).handler = 0 }
+    true
+}
+
+/// rt_sigreturn：syscall の時点の rsp（= ucontext、戻り先を ret で取り除いた後）からレジスタとマスクを戻す
+pub fn sigreturn(t: u64, regs: &mut [18]u64) -> bool {
+    let uc = regs[1]
+    if !mem.ok(uc, 304, false) { return false }
+    let mc = uc + 40
+    let mut i: u64 = 0
+    while i < 17 { regs[SC_ORDER[i as usize]] = mem.r64(mc + i * 8); i += 1 }
+    // ユーザの空間の外へは戻らない
+    if regs[0] >= 0x0000_8000_0000_0000 || regs[1] >= 0x0000_8000_0000_0000 { return false }
+    st.thr(t).sigmask = mem.r64(uc + 296) & !unblockable()
+    true
+}
