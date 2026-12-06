@@ -222,6 +222,15 @@ def indirect_branches(elf):
     return [l.strip() for l in out.splitlines() if re.search(r"\b(call|jmp)q?\s+\*", l)]
 
 
+def msi_check(out):
+    """SR-03：ドライバが出させた偽の MSI（他のデバイスの項目・作られていない項目）が 1 つも届かず、デバイスは送信を終えた（割込みを出そうとした）か。
+    互換形式は実機では拒否されるが、QEMU の intel-iommu は互換形式を通す（CFI を実装していない）ため数えない"""
+    m = re.search(r"vnet: test: forged MSIs: compatibility format (\d+) delivered \(sent (\d+)\), another device's remapping entry (\d+) delivered \(sent (\d+)\), missing entry (\d+) delivered \(sent (\d+)\)", out)
+    ok = m is not None and m.group(3) == "0" and m.group(5) == "0" and int(m.group(4)) > 0 and int(m.group(6)) > 0
+    print("MSI-CHECK:", "PASS" if ok else "FAIL", m.group(0) if m else "no result from the driver")
+    return ok
+
+
 def ring_check(out, app):
     """Linux 互換レイヤの TCP の接続が共有リング（ゼロコピー）で運ばれたか（終了時の統計を見る）"""
     m = re.search(app + r" exited with status \d+ \(.*shared ring: (\d+) connection\(s\), (\d+) bytes in, (\d+) bytes out, (\d+) notification", out)
@@ -517,7 +526,7 @@ HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
 def net_args():
     """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する"""
     return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % HTTP_PORT,
-            "-device", "intel-iommu,intremap=off",
+            "-device", "intel-iommu,intremap=on,eim=off",
             "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on",
             "-drive", "file=%s,if=none,format=raw,id=d0" % DISK,
             "-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on"]
@@ -961,7 +970,7 @@ def main():
         ok = ("KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
-              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux"))
+              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux") and msi_check(out))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "check-indirect":

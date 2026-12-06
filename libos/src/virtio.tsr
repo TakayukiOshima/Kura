@@ -110,9 +110,17 @@ pub fn begin(d: &Dev, want_lo: u64, need_lo: u64) -> Result[u64, &'static str] {
     w8(d.common + 0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK)
     if r8(d.common + 0x14) & ST_FEATURES_OK == 0 { return Err("features not accepted") }
     // MSI-X の表の 0 番：このコアの Local APIC へ、root task が割り当てたベクタで届ける。構成の変化の割込みは使わない
-    w32(d.msix_table, 0xFEE0_0000 | (sys.apic_id() << 12))
-    w32(d.msix_table + 4, 0)
-    w32(d.msix_table + 8, server.info().dev_vector)
+    // 割込みの再マップがあれば、root task が渡した再マップ形式のアドレス（カーネルの表の項目の番号だけを持つ）を書く
+    let inf = server.info()
+    if inf.dev_msi_addr != 0 {
+        w32(d.msix_table, inf.dev_msi_addr)
+        w32(d.msix_table + 4, 0)
+        w32(d.msix_table + 8, inf.dev_msi_data)
+    } else {
+        w32(d.msix_table, 0xFEE0_0000 | (sys.apic_id() << 12))
+        w32(d.msix_table + 4, 0)
+        w32(d.msix_table + 8, inf.dev_vector)
+    }
     w32(d.msix_table + 12, 0)
     w16(d.common + 0x10, 0xFFFF)
     Ok(acc)

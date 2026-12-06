@@ -5,7 +5,7 @@
 //! 送るフレームはネットワークサーバから引き取る（abi の NETDRV_*）。virtio の共通部分は libos の virtio。
 
 use kura_libos.{io, sys, server, rt, inv, virtio}
-use kura_libos.virtio.{r8, w32, w64, va, dma}
+use kura_libos.virtio.{r8, w8, w32, w64, va, dma}
 use kura_abi
 
 @panic_handler
@@ -135,6 +135,34 @@ extern "C" fn _start(info: u64) -> ! {
             qs[1].kick()
             io.puts("vnet: test: gave the device a DMA descriptor outside its IOSpace\n")
         }
+        if bits & 16 != 0 && tx_free != 0 {
+            // 結合テスト（SR-03 の割込みの再マップ）：MSI-X の表を書き換えて、(0) 互換形式（ベクタと届け先をアドレスに直接書く）、
+            // (1) 他のデバイスの再マップの項目、(2) 作られていない項目（255 番）、で割込みを出させる。
+            // (1)・(2) はカーネルの表に合わない（送信元の不一致・項目なし）ので届かない。(0) は実機では CFI = 0 で拒否されるが、
+            // QEMU の intel-iommu は互換形式を拒否しない（CFI を実装していない）ため、結果は記録するだけ
+            let (c0, t0) = msi_attempt(&d, &mut qs[1], &mut tx_free, 0xFEE0_0000 | (sys.apic_id() << 12), inf.dev_vector)
+            let own = (inf.dev_msi_addr >> 5) & 0x7FFF
+            let (c1, t1) = msi_attempt(&d, &mut qs[1], &mut tx_free, 0xFEE0_0000 | ((own ^ 1) << 5) | 0x10, 0)
+            let (c2, t2) = msi_attempt(&d, &mut qs[1], &mut tx_free, 0xFEE0_0000 | (255 << 5) | 0x10, 0)
+            // 元に戻す（この間に落ちた割込みの分は、次の周回で受信・送信の完了を回収する）
+            w32(d.msix_table, inf.dev_msi_addr)
+            w32(d.msix_table + 8, inf.dev_msi_data)
+            w32(d.msix_table + 12, 0)
+            io.puts("vnet: test: forged MSIs: compatibility format ")
+            io.dec(c0)
+            io.puts(" delivered (sent ")
+            io.dec(t0)
+            io.puts("), another device's remapping entry ")
+            io.dec(c1)
+            io.puts(" delivered (sent ")
+            io.dec(t1)
+            io.puts("), missing entry ")
+            io.dec(c2)
+            io.puts(" delivered (sent ")
+            io.dec(t2)
+            io.puts(")\n")
+            pending = 1
+        }
         if bits & 4 != 0 {
             // 結合テスト（T-05）：異常終了して root task に再起動させる（policy で ktest だけが badge 4 で signal できる）
             io.puts("vnet: crashing on request (null pointer write)\n")
@@ -142,4 +170,42 @@ extern "C" fn _start(info: u64) -> ! {
             unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
         }
     }
+}
+
+/// 試験：MSI-X の表の 0 番を (addr, data) にして送信を 1 つ出し、完了（＝デバイスが割込みを出そうとした）を待つ間に
+/// 届いた割込みを数える。戻り値は（届いた数、完了した送信の数）
+fn msi_attempt(d: &virtio.Dev, q: &mut virtio.Vq, tx_free: &mut u64, addr: u64, data: u64) -> (u64, u64) {
+    // 書き換える間は項目を止める（Vector Control の bit 0）
+    w32(d.msix_table + 12, 1)
+    w32(d.msix_table, addr)
+    w32(d.msix_table + 4, 0)
+    w32(d.msix_table + 8, data)
+    w32(d.msix_table + 12, 0)
+    // 溜まっている割込みの知らせを捨てる
+    sys.nbrecv(server.S_NTFN, 0);
+    let mut slot: u64 = 0
+    while *tx_free & (1u64 << slot) == 0 { slot += 1 }
+    let off = kura_abi.NETDRV_TX_BUF_OFF + slot * kura_abi.NETDRV_BUF_SIZE
+    let mut k: u64 = 0
+    // 宛先も送信元も 0 の 60 バイトのフレーム（どこにも届かない）
+    while k < kura_abi.NETDRV_HDR + 60 { w8(va(off + k), 0); k += 1 }
+    q.set_desc(slot, dma(off), kura_abi.NETDRV_HDR + 60, 0, 0)
+    q.push(slot)
+    *tx_free &= !(1u64 << slot)
+    q.kick()
+    let mut irqs: u64 = 0
+    let mut done: u64 = 0
+    let t0 = sys.time_ns()
+    while sys.time_ns() - t0 < 300_000_000 {
+        let r = sys.nbrecv(server.S_NTFN, 0)
+        if r.err() == kura_abi.OK && r.badge() & 1 != 0 { irqs += 1 }
+        loop {
+            match q.pop() {
+                Some((id, _)) => { if id < 64 { *tx_free |= 1u64 << id }; done += 1 }
+                None => break
+            }
+        }
+        sys.yield_now()
+    }
+    (irqs, done)
 }

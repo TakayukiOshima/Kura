@@ -412,6 +412,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     let g = unsafe { &GRANTS[i as usize] }
     info.dev_found = if g.found { 1 } else { 0 }
     info.dev_vector = g.vector
+    info.dev_msi_addr = g.msi_addr
+    info.dev_msi_data = g.msi_data
     info.dev_bar_va = g.bar_va
     info.dev_bar_size = g.bar_size
     info.dev_cfg = g.cfg
@@ -472,7 +474,9 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
             k += 1
         }
         if !g.mmio {
-            check(inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, g.vector, cn, server.S_IRQ), "irq get")
+            // 割込みの再マップがあれば root が持つ IRQHandler の複製、なければここで作る
+            if g.irq_slot != 0 { check(inv.copy(cn, server.S_IRQ, ROOT_CN, g.irq_slot, kura_abi.R_ALL), "copy irq handler") }
+            else { check(inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, g.vector, cn, server.S_IRQ), "irq get") }
             dev.bus_master(g, true)
         }
     }
@@ -683,6 +687,21 @@ extern "C" fn _start(bootinfo: u64) -> ! {
                     io.puts(" DMA pages (IOVA 0x1000-")
                     io.hex((g.ndma + 1) * 4096)
                     io.puts(")\n")
+                    if dev.bind_msi(g, core_of(&ps[i as usize])) {
+                        io.puts("root: IOMMU: ")
+                        io.put_bytes(sp.name)
+                        io.puts("'s device can raise only its own interrupt (remapped MSI ")
+                        io.hex(g.msi_addr)
+                        io.puts(", vector ")
+                        io.hex(g.vector)
+                        io.puts(" to core ")
+                        io.dec(core_of(&ps[i as usize]))
+                        io.puts(")\n")
+                    } else {
+                        io.puts("root: warning: no interrupt remapping; ")
+                        io.put_bytes(sp.name)
+                        io.puts("'s device can send any interrupt (SR-03 not fully met)\n")
+                    }
                 } else if g.ndma > 0 {
                     io.puts("root: warning: no IOMMU; ")
                     io.put_bytes(sp.name)
@@ -760,8 +779,13 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             let id = r.mr(0)
             if id >= 1 && id <= n as u64 { out = [kura_abi.OK, restarts[(id - 1) as usize], 0, 0] }
         } else if label == kura_abi.ROOT_IOMMU_STATUS {
-            let (e, n2, _, addr) = inv.io_faults(kura_abi.SLOT_IO_SPACE)
-            out = [kura_abi.OK, if e == kura_abi.OK { 1 } else { 0 }, n2, addr]
+            let (e, n2, info, addr) = inv.io_faults(kura_abi.SLOT_IO_SPACE)
+            // MR1：bit 0 IOMMU、bit 1 割込みの再マップ（どれかのデバイスの MSI を表に結び付けた）、63:8 最後のフォールトの情報
+            let mut ir: u64 = 0
+            let mut q: usize = 0
+            // SAFETY: root task は単一スレッド
+            while q < 12 { if unsafe { GRANTS[q].msi_addr } != 0 { ir = 2 }; q += 1 }
+            out = [kura_abi.OK, (if e == kura_abi.OK { 1 } else { 0 }) | ir | (info << 8), n2, addr]
         } else if label == kura_abi.ROOT_EXIT {
             out = [kura_abi.OK, 0, 0, 0]
         }
