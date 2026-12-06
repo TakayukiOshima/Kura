@@ -27,6 +27,9 @@ const RTO_INIT: u64 = 1_000_000_000
 const RTO_MIN: u64 = 200_000_000
 const RTO_MAX: u64 = 30_000_000_000
 const MAX_RETRIES: u64 = 10
+/// ゼロウィンドウの探査：間隔の上限と、答えがないときに打ち切るまでの回数（ウィンドウを開く確認応答が失われても早く立ち直るように）
+const PERSIST_MAX: u64 = 2_000_000_000
+const PERSIST_RETRIES: u64 = 60
 const TIME_WAIT_NS: u64 = 1_000_000_000
 /// 自分のウィンドウのシフト量（受信リングを大きくしたときに 65,535 を越えて知らせられるように申し出ておく）
 const RCV_WS: u64 = 2
@@ -824,10 +827,11 @@ pub fn timers(now: u64) -> u64 {
                 k.retries += 1
                 // SAFETY: 単一スレッド
                 unsafe { RETRANSMITS += 1 }
-                if k.retries > MAX_RETRIES {
+                let probing = k.st != sock.T_SYN_SENT && k.st != sock.T_SYN_RCVD && k.snd_wnd == 0 && k.tx_len > 0
+                if k.retries > (if probing { PERSIST_RETRIES } else { MAX_RETRIES }) {
                     abort(i)
                 } else {
-                    k.rto = min(k.rto * 2, RTO_MAX)
+                    k.rto = min(k.rto * 2, if probing { PERSIST_MAX } else { RTO_MAX })
                     k.rto_at = now + k.rto
                     k.rtt_t0 = 0
                     let st = k.st
