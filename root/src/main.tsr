@@ -179,6 +179,126 @@ impl Builder {
 /// サーバごとのデバイスの割当て
 static mut GRANTS: [12]dev.Grant = [dev.empty_grant(); 12]
 
+// ---------------- アプリとネットワークサーバの共有リング（policy の kind = "ring"） ----------------
+
+const MAX_RING_GROUPS: usize = 8
+const MAX_RING_FRAMES: usize = 256
+const RING_PAGES: u64 = kura_abi.RING_BYTES / 4096
+
+/// リングのグループ：持ち主のサーバ、相手（ネットワークサーバ）、ソケットの持ち主の badge、リングの数、全体の中の最初の番号、最初のフレーム
+@derive(Clone, Copy)
+struct RingGroup {
+    owner: u64
+    peer: u64
+    badge: u64
+    count: u64
+    first: u64
+    frame0: u64
+}
+
+static mut RG: [8]RingGroup = [RingGroup { owner: 0, peer: 0, badge: 0, count: 0, first: 0, frame0: 0 }; 8]
+static mut NRG: usize = 0
+/// リングのフレーム（root が持ち続ける）と、持ち主・相手にマップするための写しを置くスロット（起動のたびに作り直す）
+static mut RING_FRAME: [256]u64 = [0; 256]
+static mut RING_MAP_OWNER: [256]u64 = [0; 256]
+static mut RING_MAP_PEER: [256]u64 = [0; 256]
+static mut NRING_FRAMES: u64 = 0
+
+/// ポリシーの kind = "ring" からリングを作る（起動時に 1 回）
+fn make_rings(ps: &[12]Server, n: usize) {
+    let mut i = 0
+    while i < n {
+        let p = ps[i]
+        let mut q = 0
+        while q < p.ncaps {
+            let c = p.caps[q]
+            if eq(c.kind, "ring") {
+                let t = match find_server(ps, n, c.to) { Some(t) => t, None => panic("ring refers to an unknown server") }
+                // SAFETY: root task は単一スレッド
+                unsafe {
+                    if NRG >= MAX_RING_GROUPS || c.slots == 0 || NRING_FRAMES + c.slots * RING_PAGES > MAX_RING_FRAMES as u64 { panic("too many rings in the policy") }
+                    let mut first: u64 = 0
+                    let mut g = 0
+                    while g < NRG { if RG[g].peer == t { first += RG[g].count }; g += 1 }
+                    RG[NRG] = RingGroup { owner: i as u64, peer: t, badge: c.badge, count: c.slots, first: first, frame0: NRING_FRAMES }
+                    NRG += 1
+                    let mut k: u64 = 0
+                    while k < c.slots * RING_PAGES {
+                        let f = dev.take()
+                        let (e, _) = alloc_on_node(kura_abi.OBJ_FRAME, 12, f, bi().core_node[core_of(&ps[t as usize]) as usize] as u64)
+                        check(e, "ring frame")
+                        RING_FRAME[NRING_FRAMES as usize] = f
+                        RING_MAP_OWNER[NRING_FRAMES as usize] = dev.take()
+                        RING_MAP_PEER[NRING_FRAMES as usize] = dev.take()
+                        NRING_FRAMES += 1
+                        k += 1
+                    }
+                    io.puts("root: ")
+                    io.dec(c.slots)
+                    io.puts(" shared ring(s) ")
+                    io.put_bytes(p.name)
+                    io.puts(" <-> ")
+                    io.put_bytes(c.to)
+                    io.puts(" (badge ")
+                    io.hex(c.badge)
+                    io.puts(")\n")
+                }
+            }
+            q += 1
+        }
+        i += 1
+    }
+}
+
+/// サーバ i に関係するリングを起動情報に書く（持ち主には自分のグループ、相手には全部）
+fn ring_info(info: &mut ServerInfo, i: u64) {
+    info.ring_groups = 0
+    let mut local: u64 = 0
+    let mut g = 0
+    // SAFETY: root task は単一スレッド
+    while g < unsafe { NRG } {
+        // SAFETY: 同上
+        let r = unsafe { RG[g] }
+        if r.owner == i || r.peer == i {
+            let k = info.ring_groups as usize
+            info.ring_badge[k] = r.badge
+            info.ring_count[k] = r.count
+            info.ring_first[k] = r.first
+            info.ring_va[k] = server.RING_VA + (if r.owner == i { local } else { r.first }) * kura_abi.RING_BYTES
+            if r.owner == i { local += r.count }
+            info.ring_groups += 1
+        }
+        g += 1
+    }
+}
+
+/// サーバ i に関係するリングをマップする（起動情報と同じ配置）
+fn ring_map(b: &mut Builder, i: u64) {
+    let mut local: u64 = 0
+    let mut g = 0
+    // SAFETY: root task は単一スレッド
+    while g < unsafe { NRG } {
+        // SAFETY: 同上
+        let r = unsafe { RG[g] }
+        if r.owner == i || r.peer == i {
+            let base = server.RING_VA + (if r.owner == i { local } else { r.first }) * kura_abi.RING_BYTES
+            let mut k: u64 = 0
+            while k < r.count * RING_PAGES {
+                let fi = (r.frame0 + k) as usize
+                // SAFETY: 同上
+                let (f, m) = unsafe { (RING_FRAME[fi], if r.owner == i { RING_MAP_OWNER[fi] } else { RING_MAP_PEER[fi] }) }
+                // 前の起動の写し（消えた空間にマップされていたもの）を消してから写し直す
+                inv.delete(ROOT_CN, m);
+                check(inv.copy(ROOT_CN, m, ROOT_CN, f, kura_abi.R_READ | kura_abi.R_WRITE), "copy ring frame")
+                b.map(m, base + k * 4096, kura_abi.MAP_RW)
+                k += 1
+            }
+            if r.owner == i { local += r.count }
+        }
+        g += 1
+    }
+}
+
 /// サーバの起動情報（ServerInfo）を作るための一時的なページ
 @align(4096)
 static mut INFO_PAGE: [4096]u8 = [0; 4096]
@@ -314,6 +434,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         }
         q += 1
     }
+    ring_info(info, i)
     let mut la = 0
     while la < 48 { info.linux_app[la] = if la < p.linux_app.len() && la < 47 { p.linux_app[la] } else { 0 }; la += 1 }
     // SAFETY: 同上
@@ -363,6 +484,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         b.map(d, server.DMA_VA + k3 * 4096, kura_abi.MAP_RW)
         k3 += 1
     }
+    ring_map(&mut b, i)
     match find_server(ps, n, "audit".as_bytes()) {
         Some(a) => if a != i { check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, i + 1), "mint audit cap") }
         None => {}
@@ -416,7 +538,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
                 Some(t) => check(inv.mint(cn, dst, ROOT_CN, slot_ntfn(t), kura_abi.R_WRITE, if cs.badge == 0 { 1 } else { cs.badge }), "mint notification cap")
                 None => panic("policy cap refers to an unknown server")
             }
-        } else {
+        } else if !eq(cs.kind, "ring") {
             panic("unknown cap kind in policy")
         }
         k2 += 1
@@ -448,7 +570,7 @@ fn destroy(i: u64) {
     dev.bus_master(unsafe { &GRANTS[i as usize] }, false)
     check(inv.revoke(ROOT_CN, slot_untyped(i)), "revoke server untyped")
     let mut s = slot_base(i)
-    while s < slot_base(i) + 512 {
+    while s < slot_base(i) + 1024 {
         inv.delete(ROOT_CN, s)
         s += 1
     }
@@ -505,6 +627,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
         }
     }
     if slot_base(n as u64) > dev.SLOT_START { panic("too many servers for the root CNode") }
+    make_rings(&ps, n)
     check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, SLOT_ROOT_EP), "root endpoint")
     check(alloc_general(kura_abi.OBJ_REPLY, 0, SLOT_ROOT_REPLY), "root reply")
     let mut restarts: [12]u64 = [0; 12]

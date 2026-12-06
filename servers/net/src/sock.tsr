@@ -1,5 +1,7 @@
 //! ソケットの表と、ソケットごとの受信・送信のリングバッファ
 
+use kura_libos.{server, virtio}
+use kura_abi
 use kura_net.ipx
 use kura_net.ipx.Addr
 
@@ -163,7 +165,11 @@ pub fn alloc() -> Option[u64] {
     None
 }
 
-pub fn free(i: u64) { *s(i) = empty() }
+pub fn free(i: u64) {
+    *s(i) = empty()
+    // SAFETY: 単一スレッド
+    unsafe { RING[(i % 32) as usize] = 0 }
+}
 
 pub fn owned(i: u64, badge: u64) -> bool { i < NSOCK as u64 && s(i).kind != FREE && s(i).owner == badge }
 
@@ -171,12 +177,29 @@ pub fn owned(i: u64, badge: u64) -> bool { i < NSOCK as u64 && s(i).kind != FREE
 
 pub fn rx_space(i: u64) -> u64 { RXCAP - s(i).len }
 
+/// 受信バッファの at バイト目（共有リングに結び付いていればリングの中）
+fn rxa(i: u64, at: u64) -> *mut u8 {
+    // SAFETY: 単一スレッド。at < RXCAP、リングの番号は結び付けるときに確かめた
+    unsafe {
+        let r = RING[(i % 32) as usize]
+        if r != 0 { (server.RING_VA + (r - 1) * kura_abi.RING_BYTES + kura_abi.RING_RX_OFF + at) as *mut u8 } else { &mut RXB[((i % 32) * RXCAP + at) as usize] as *mut u8 }
+    }
+}
+
+fn txa(i: u64, at: u64) -> *mut u8 {
+    // SAFETY: 同上（at < TXCAP）
+    unsafe {
+        let r = RING[(i % 32) as usize]
+        if r != 0 { (server.RING_VA + (r - 1) * kura_abi.RING_BYTES + kura_abi.RING_TX_OFF + at) as *mut u8 } else { &mut TXB[((i % 32) * TXCAP + at) as usize] as *mut u8 }
+    }
+}
+
 /// 受信リングの末尾に 1 バイト足す（空きは呼出し側が確かめる）
 pub fn rx_push(i: u64, b: u8) {
     let k = s(i)
     let at = (k.head + k.len) % RXCAP
-    // SAFETY: 単一スレッド。添字は i × RXCAP + at < 32 × 8192
-    unsafe { RXB[((i % 32) * RXCAP + at) as usize] = b }
+    // SAFETY: rxa は受信バッファの中を指す
+    unsafe { *rxa(i, at) = b }
     k.len += 1
 }
 
@@ -185,7 +208,7 @@ pub fn rx_put(i: u64, off: u64, b: u8) {
     let k = s(i)
     let at = (k.head + k.len + off) % RXCAP
     // SAFETY: 同上
-    unsafe { RXB[((i % 32) * RXCAP + at) as usize] = b }
+    unsafe { *rxa(i, at) = b }
 }
 
 /// 末尾の後ろに置いてあった n バイトを受信済みにする
@@ -195,7 +218,7 @@ pub fn rx_commit(i: u64, n: u64) { s(i).len += n }
 pub fn rx_peek(i: u64, off: u64) -> u8 {
     let k = s(i)
     // SAFETY: 同上
-    unsafe { RXB[((i % 32) * RXCAP + (k.head + off) % RXCAP) as usize] }
+    unsafe { *rxa(i, (k.head + off) % RXCAP) }
 }
 
 pub fn rx_drop(i: u64, n: u64) {
@@ -211,15 +234,15 @@ pub fn tx_space(i: u64) -> u64 { TXCAP - s(i).tx_len }
 pub fn tx_push(i: u64, b: u8) {
     let k = s(i)
     let at = (k.tx_head + k.tx_len) % TXCAP
-    // SAFETY: 同上
-    unsafe { TXB[((i % 32) * TXCAP + at) as usize] = b }
+    // SAFETY: txa は送信バッファの中を指す
+    unsafe { *txa(i, at) = b }
     k.tx_len += 1
 }
 
 pub fn tx_peek(i: u64, off: u64) -> u8 {
     let k = s(i)
     // SAFETY: 同上
-    unsafe { TXB[((i % 32) * TXCAP + (k.tx_head + off) % TXCAP) as usize] }
+    unsafe { *txa(i, (k.tx_head + off) % TXCAP) }
 }
 
 pub fn tx_drop(i: u64, n: u64) {
@@ -227,4 +250,126 @@ pub fn tx_drop(i: u64, n: u64) {
     k.tx_head = (k.tx_head + n) % TXCAP
     k.tx_len -= n
     k.tx_seq = (k.tx_seq + n) & 0xFFFF_FFFF
+}
+
+// ---------------- アプリとの共有リング（ゼロコピー） ----------------
+// 結び付けたソケットは、受信・送信バッファとして共有リングのデータ領域を使う。位置の関係（R_CONS・T_PROD はこちらで確かめた値）：
+//   受信：アプリが読み終えた位置 = R_CONS、書いた位置 = R_CONS + len、データの位置 = 位置 % RXCAP（head = R_CONS % RXCAP）
+//   送信：アプリが書いた位置 = T_PROD、確認応答された位置 = T_PROD - tx_len（tx_head = その % TXCAP）
+// アプリが制御ページに書く値は信用せず、範囲を確かめてから使う（壊れた値は無視する）
+
+/// ソケットごとの結び付けたリング（全体の番号 + 1。0 ならなし）
+static mut RING: [32]u64 = [0; 32]
+static mut R_CONS: [32]u64 = [0; 32]
+static mut T_PROD: [32]u64 = [0; 32]
+
+// SAFETY: 単一スレッド
+pub fn ring_of(i: u64) -> u64 { unsafe { RING[(i % 32) as usize] } }
+
+fn ctl(r: u64, off: u64) -> u64 { server.RING_VA + (r - 1) * kura_abi.RING_BYTES + off }
+
+/// リング r（全体の番号 + 1）を使っているソケット（なければ NSOCK）
+pub fn ring_user(r: u64) -> u64 {
+    let mut j: u64 = 0
+    while j < NSOCK as u64 { if ring_of(j) == r { return j }; j += 1 }
+    NSOCK as u64
+}
+
+/// ソケット i を共有リング r（全体の番号 + 1）に結び付ける。今までのバッファの中身（順序の乱れたデータも）を、先頭をそろえてリングに写す
+pub fn attach(i: u64, r: u64) {
+    let k = *s(i)
+    let x = (i % 32) as usize
+    let base = server.RING_VA + (r - 1) * kura_abi.RING_BYTES
+    let mut j: u64 = 0
+    while j < RXCAP {
+        // SAFETY: 単一スレッド。リングのデータ領域と自分のバッファの中（j < RXCAP = TXCAP）
+        unsafe {
+            *((base + kura_abi.RING_RX_OFF + j) as *mut u8) = RXB[(x as u64 * RXCAP + (k.head + j) % RXCAP) as usize]
+            *((base + kura_abi.RING_TX_OFF + j) as *mut u8) = TXB[(x as u64 * TXCAP + (k.tx_head + j) % TXCAP) as usize]
+        }
+        j += 1
+    }
+    let m = s(i)
+    m.head = 0
+    m.tx_head = 0
+    // SAFETY: 単一スレッド
+    unsafe {
+        RING[x] = r
+        R_CONS[x] = 0
+        T_PROD[x] = k.tx_len
+    }
+    virtio.w64(ctl(r, kura_abi.RING_RX_HEAD), 0)
+    virtio.w64(ctl(r, kura_abi.RING_TX_TAIL), k.tx_len)
+    publish(i)
+}
+
+/// 結び付けを外す（リングの中身は先頭をそろえて自分のバッファに写す。リングはすぐに次の接続に使える）
+pub fn detach(i: u64) {
+    let r = ring_of(i)
+    if r == 0 { return }
+    sync(i)
+    let k = *s(i)
+    let x = (i % 32) as usize
+    let base = server.RING_VA + (r - 1) * kura_abi.RING_BYTES
+    let mut j: u64 = 0
+    while j < RXCAP {
+        // SAFETY: 同上
+        unsafe {
+            RXB[(x as u64 * RXCAP + j) as usize] = *((base + kura_abi.RING_RX_OFF + (k.head + j) % RXCAP) as *const u8)
+            TXB[(x as u64 * TXCAP + j) as usize] = *((base + kura_abi.RING_TX_OFF + (k.tx_head + j) % TXCAP) as *const u8)
+        }
+        j += 1
+    }
+    let m = s(i)
+    m.head = 0
+    m.tx_head = 0
+    // SAFETY: 単一スレッド
+    unsafe { RING[x] = 0 }
+}
+
+/// アプリが進めた位置を取り込む（読んだ分だけ受信バッファを空け、書いた分を送信バッファに足す）
+pub fn sync(i: u64) {
+    let r = ring_of(i)
+    if r == 0 { return }
+    let x = (i % 32) as usize
+    let k = s(i)
+    let h = virtio.r64(ctl(r, kura_abi.RING_RX_HEAD))
+    // SAFETY: 単一スレッド
+    let rc = unsafe { R_CONS[x] }
+    let used = h.wrapping_sub(rc)
+    if used <= k.len {
+        k.head = (k.head + used) % RXCAP
+        k.len -= used
+        // SAFETY: 同上
+        unsafe { R_CONS[x] = h }
+    }
+    let t = virtio.r64(ctl(r, kura_abi.RING_TX_TAIL))
+    // SAFETY: 同上
+    let tp = unsafe { T_PROD[x] }
+    let added = t.wrapping_sub(tp)
+    if added <= TXCAP - k.tx_len {
+        k.tx_len += added
+        // SAFETY: 同上
+        unsafe { T_PROD[x] = t }
+    }
+}
+
+/// こちらの位置と状態を制御ページに書く
+pub fn publish(i: u64) {
+    let r = ring_of(i)
+    if r == 0 { return }
+    let x = (i % 32) as usize
+    let k = *s(i)
+    // SAFETY: 単一スレッド
+    let (rc, tp) = unsafe { (R_CONS[x], T_PROD[x]) }
+    let f = (if k.peer_closed { kura_abi.RING_F_EOF } else { 0 }) | (if k.reset { kura_abi.RING_F_ERR } else { 0 }) | (if k.st >= T_ESTABLISHED { kura_abi.RING_F_EST } else { 0 })
+    virtio.w64(ctl(r, kura_abi.RING_TX_HEAD), tp.wrapping_sub(k.tx_len))
+    virtio.w64(ctl(r, kura_abi.RING_FLAGS), f)
+    // データを書いてから位置を見せる（x86 は書込みの順序を保つ）
+    virtio.w64(ctl(r, kura_abi.RING_RX_TAIL), rc.wrapping_add(k.len))
+}
+
+pub fn publish_all() {
+    let mut i: u64 = 0
+    while i < NSOCK as u64 { if ring_of(i) != 0 { publish(i) }; i += 1 }
 }

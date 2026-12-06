@@ -548,6 +548,8 @@ fn loopback_connect(badge: u64, port: u64) -> [4]u64 {
 }
 
 fn close_sock(i: u64, now: u64) {
+    // 共有リングは閉じた時点で放す（送り残しは自分のバッファに写して送り続ける）
+    sock.detach(i)
     let k = s(i).kind
     if k == sock.STREAM {
         let p = s(i).peer
@@ -658,6 +660,17 @@ fn udp_recvfrom(x: u64, badge: u64, m1: u64, six: bool) -> ([4]u64, u64) {
     }
 }
 
+/// 持ち主 badge のグループの idx 番目の共有リング（全体の番号 + 1。持っていなければ 0）
+fn ring_for(badge: u64, idx: u64) -> u64 {
+    let inf = server.info()
+    let mut g: usize = 0
+    while g < inf.ring_groups as usize && g < 8 {
+        if inf.ring_badge[g] == badge && idx < inf.ring_count[g] { return inf.ring_first[g] + idx + 1 }
+        g += 1
+    }
+    0
+}
+
 // ---------------- 要求の処理 ----------------
 
 /// 1 つの要求を処理する。戻り値は（返信、返信の長さ）
@@ -758,7 +771,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         kura_abi.NET_SEND => {
             let x = r.mr(0)
             let want = r.mr(1)
-            if !sock.owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).kind == sock.TCP {
+            if !sock.owned(x, badge) || sock.ring_of(x) != 0 { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).kind == sock.TCP {
                 let (e, n) = tcp.send(x, want, now)
                 [e, n, 0, 0]
             } else if s(x).kind != sock.STREAM { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).peer_closed { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] } else {
@@ -774,7 +787,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         kura_abi.NET_RECV => {
             let x = r.mr(0)
             let max = r.mr(1)
-            if !sock.owned(x, badge) || (s(x).kind != sock.STREAM && s(x).kind != sock.TCP) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).len == 0 {
+            if !sock.owned(x, badge) || (s(x).kind != sock.STREAM && s(x).kind != sock.TCP) || sock.ring_of(x) != 0 { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).len == 0 {
                 if s(x).reset { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else if s(x).peer_closed { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_TIMEOUT, 0, 0, 0] }
             } else {
                 let n = min(min(s(x).len, max), sys.BYTES_MAX)
@@ -791,6 +804,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         kura_abi.NET_POLL => {
             let x = r.mr(0)
             if !sock.owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                sock.sync(x)
                 let k = *s(x)
                 let mut bits: u64 = 0
                 if k.kind == sock.LISTEN && k.nback > 0 { bits |= kura_abi.NET_POLL_IN }
@@ -925,6 +939,35 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         }
         // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         kura_abi.NET_PING_RESULT => [kura_abi.OK, unsafe { PING_RTT }, 0, 0]
+        kura_abi.NET_RING_ATTACH => {
+            let x = r.mr(0)
+            let rg = ring_for(badge, r.mr(1))
+            if !sock.owned(x, badge) || s(x).kind != sock.TCP || s(x).owner == sock.ORPHAN { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if rg == 0 {
+                audit_denied(kura_abi.NET_RING_ATTACH, r.mr(1))
+                [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+            } else {
+                // 同じ持ち主の前の接続（閉じ忘れ・アプリの再起動）が使っていれば、そちらは自分のバッファに戻す
+                let old = sock.ring_user(rg)
+                if old < sock.NSOCK as u64 && old != x { sock.detach(old) }
+                if sock.ring_of(x) != rg {
+                    sock.detach(x)
+                    sock.attach(x, rg)
+                }
+                [kura_abi.OK, 0, 0, 0]
+            }
+        }
+        kura_abi.NET_RING_KICK => {
+            let x = r.mr(0)
+            if !sock.owned(x, badge) || sock.ring_of(x) == 0 { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                sock.sync(x)
+                if s(x).kind == sock.TCP {
+                    tcp.after_read(x)
+                    tcp.output(x, now)
+                }
+                sock.publish(x)
+                [kura_abi.OK, tcp.poll(x), 0, 0]
+            }
+        }
         kura_abi.NET_TEST => {
             // 試験用：TCP のセグメントを MR0 個に 1 個の割合でわざと落とす（0 で止める）。NET_BADGE_TEST が要る
             if badge & kura_abi.NET_BADGE_TEST == 0 {
@@ -982,6 +1025,8 @@ extern "C" fn _start(info: u64) -> ! {
         if t1 != 0 && t1 < next { next = t1 }
         if t2 != 0 && t2 < next { next = t2 }
         if t3 != 0 && t3 < next { next = t3 }
+        // 共有リングに結び付けたソケットの位置と状態をアプリに見せる
+        sock.publish_all()
         let wait = if next > now2 + 1_000_000 { next - now2 } else { 1_000_000 }
         r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, wait)
     }

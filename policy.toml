@@ -148,6 +148,8 @@ caps = [
   { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3003 },
   { to = "net",   kind = "endpoint", rights = "W", badge = 0x11F90 },
   { to = "keys",  kind = "endpoint", rights = "W", badge = 2 },
+  # TCP のソケットのデータをネットワークサーバと共有リングで受け渡す（ゼロコピー）
+  { to = "net",   kind = "ring", badge = 0x11F90, slots = 2 },
 ]
 
 # HTTP サーバ（Linux の静的な実行ファイル httpd-linux）：80 番の待受権と /srv/www の読取権だけ。
@@ -166,6 +168,7 @@ caps = [
   { to = "fs",    kind = "endpoint", rights = "W", badge = 0x1001 },
   { to = "net",   kind = "endpoint", rights = "W", badge = 80 },
   { to = "keys",  kind = "endpoint", rights = "W", badge = 2 },
+  { to = "net",   kind = "ring", badge = 80, slots = 4 },
 ]
 
 # 結合テスト（Web アプリの位置づけ：nginx と同じく、443 番の待受権・/srv/www の読取権・監査への送信権だけを持つ）
@@ -199,4 +202,7 @@ caps = [
   { to = "blk",   kind = "notification", badge = 4 },
   # TPM サーバ：PCR を読む・状態を問い合わせる（カウンタは進められない）
   { to = "tpm",   kind = "endpoint", rights = "W", badge = 0 },
+  # ネットワークサーバとの共有リング（ゼロコピー）：外への接続用の送信権の側に 1 つ、待受の側に 1 つ
+  { to = "net",   kind = "ring", badge = 0x60000, slots = 1 },
+  { to = "net",   kind = "ring", badge = 443, slots = 1 },
 ]

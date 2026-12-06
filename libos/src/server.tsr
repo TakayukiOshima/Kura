@@ -68,12 +68,21 @@ pub struct ServerInfo {
     /// TPM の状態（kura_abi.boot.TPM_* の旗）。policy の tpm = true のサーバには、TPM のレジスタ（locality 0）が DEV_VA にある
     pub tpm: u64
     pub tpm_regs: u64
+    /// アプリとネットワークサーバの共有リング（policy の kind = "ring"）。アプリには自分のグループ、ネットワークサーバには全部のグループ。
+    /// グループ g：ソケットの持ち主の badge、マップした仮想アドレス（RING_VA から）、リングの数、全体の中の最初のリングの番号
+    pub ring_groups: u64
+    pub ring_badge: [8]u64
+    pub ring_va: [8]u64
+    pub ring_count: [8]u64
+    pub ring_first: [8]u64
 }
 /// PCI デバイスの BAR をマップする位置（BAR i は DEV_VA + i × 1 MiB）
 pub const DEV_VA: u64 = 0x0000_7FFC_0000_0000
 /// デバイスの割込み（IRQHandler）と、このサーバの Notification（policy の kind = "notification" で他のサーバが signal できる）
 pub const DMA_VA: u64 = 0x0000_7FFB_0000_0000
 pub const SHM_VA: u64 = 0x0000_7FFA_0000_0000
+/// 共有リング（kura_abi.RING_BYTES ずつ並ぶ）
+pub const RING_VA: u64 = 0x0000_7FF9_0000_0000
 pub const S_IRQ: u64 = 10
 pub const S_NTFN: u64 = 11
 
