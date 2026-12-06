@@ -1,0 +1,106 @@
+//! アプリの側の共有リング（ネットワークサーバとのゼロコピーの受け渡し、kura_abi の NET_RING_*）。
+//! リングはポリシー（kind = "ring"）で root task がマップしたもの。TCP のソケットに結び付けると、送るデータはリングの
+//! 送信領域に書いて NET_RING_KICK で知らせ、届いたデータは受信領域から直接読む（IPC はデータを運ばない）。
+//! 受信の位置と状態はネットワークサーバが書くので、読むだけなら IPC は要らない。読んだ分の受信ウィンドウを開くときに知らせる
+
+use std.intrinsics
+use kura_abi
+use kura_libos.{sys, server, virtio}
+
+@derive(Clone, Copy)
+pub struct Ring {
+    /// リングの先頭（制御ページ）の仮想アドレス
+    pub base: u64
+}
+
+/// 持ち主 badge のグループのリングの数（ポリシーになければ 0）
+pub fn count(badge: u64) -> u64 {
+    let inf = server.info()
+    let mut g: usize = 0
+    while g < inf.ring_groups as usize && g < 8 {
+        if inf.ring_badge[g] == badge { return inf.ring_count[g] }
+        g += 1
+    }
+    0
+}
+
+/// 持ち主 badge のグループの idx 番目のリング
+pub fn at(badge: u64, idx: u64) -> Option[Ring] {
+    let inf = server.info()
+    let mut g: usize = 0
+    while g < inf.ring_groups as usize && g < 8 {
+        if inf.ring_badge[g] == badge && idx < inf.ring_count[g] { return Some(Ring { base: inf.ring_va[g] + idx * kura_abi.RING_BYTES }) }
+        g += 1
+    }
+    None
+}
+
+/// ソケット sock をリング idx に結び付ける（cap はネットワークサーバへの送信権で、その badge のリング）
+pub fn attach(cap: u64, badge: u64, sock: u64, idx: u64) -> Option[Ring] {
+    let r = at(badge, idx)?
+    let e = sys.call(cap, kura_abi.NET_RING_ATTACH, 2, [sock, idx, 0, 0]).mr(0)
+    if e == kura_abi.OK { Some(r) } else { None }
+}
+
+impl Ring {
+    fn ctl(&self, off: u64) -> u64 { virtio.r64(self.base + off) }
+
+    /// 読めるバイト数
+    pub fn readable(&self) -> u64 { self.ctl(kura_abi.RING_RX_TAIL).wrapping_sub(self.ctl(kura_abi.RING_RX_HEAD)) }
+    /// 書ける空き
+    pub fn writable(&self) -> u64 {
+        let used = self.ctl(kura_abi.RING_TX_TAIL).wrapping_sub(self.ctl(kura_abi.RING_TX_HEAD))
+        if used > kura_abi.RING_CAP { 0 } else { kura_abi.RING_CAP - used }
+    }
+    /// 送ったデータのうち、まだ確認応答されていない（リングに残っている）バイト数
+    pub fn unacked(&self) -> u64 { self.ctl(kura_abi.RING_TX_TAIL).wrapping_sub(self.ctl(kura_abi.RING_TX_HEAD)) }
+    pub fn flags(&self) -> u64 { self.ctl(kura_abi.RING_FLAGS) }
+    /// 相手が閉じていて、もう読むものがない
+    pub fn eof(&self) -> bool { self.flags() & kura_abi.RING_F_EOF != 0 && self.readable() == 0 }
+
+    /// 受信データを（仮想アドレス dst に）最大 n バイト写して読んだことにする。戻り値は写した数
+    pub fn read_to(&self, dst: u64, n: u64) -> u64 {
+        let avail = self.readable()
+        let want = if n < avail { n } else { avail }
+        if want == 0 || avail > kura_abi.RING_CAP { return 0 }
+        let head = self.ctl(kura_abi.RING_RX_HEAD)
+        let at = head % kura_abi.RING_CAP
+        let first = if want < kura_abi.RING_CAP - at { want } else { kura_abi.RING_CAP - at }
+        let src = self.base + kura_abi.RING_RX_OFF
+        // SAFETY: リングの受信領域（[at, at + first) と [0, want - first)）と、呼出し側が確かめた dst の n バイト
+        unsafe {
+            intrinsics.copy_nonoverlapping((src + at) as *const u8, dst as *mut u8, first as usize)
+            if want > first { intrinsics.copy_nonoverlapping(src as *const u8, (dst + first) as *mut u8, (want - first) as usize) }
+        }
+        virtio.w64(self.base + kura_abi.RING_RX_HEAD, head.wrapping_add(want))
+        want
+    }
+
+    pub fn read(&self, dst: &mut []u8) -> u64 { self.read_to(dst.as_ptr() as u64, dst.len() as u64) }
+
+    /// 送信データを（仮想アドレス src から）最大 n バイト書く。戻り値は書いた数（送るのは kick で）
+    pub fn write_from(&self, src: u64, n: u64) -> u64 {
+        let space = self.writable()
+        let want = if n < space { n } else { space }
+        if want == 0 { return 0 }
+        let tail = self.ctl(kura_abi.RING_TX_TAIL)
+        let at = tail % kura_abi.RING_CAP
+        let first = if want < kura_abi.RING_CAP - at { want } else { kura_abi.RING_CAP - at }
+        let dst = self.base + kura_abi.RING_TX_OFF
+        // SAFETY: リングの送信領域と、呼出し側が確かめた src の n バイト
+        unsafe {
+            intrinsics.copy_nonoverlapping(src as *const u8, (dst + at) as *mut u8, first as usize)
+            if want > first { intrinsics.copy_nonoverlapping((src + first) as *const u8, dst as *mut u8, (want - first) as usize) }
+        }
+        virtio.w64(self.base + kura_abi.RING_TX_TAIL, tail.wrapping_add(want))
+        want
+    }
+
+    pub fn write(&self, src: &[]u8) -> u64 { self.write_from(src.as_ptr() as u64, src.len() as u64) }
+
+    /// ネットワークサーバに知らせる（書いたデータを送り、読んだ分の受信ウィンドウを開く）。戻り値は状態（NET_POLL_*）か 0
+    pub fn kick(&self, cap: u64, sock: u64) -> u64 {
+        let r = sys.call(cap, kura_abi.NET_RING_KICK, 1, [sock, 0, 0, 0])
+        if r.mr(0) == kura_abi.OK { r.mr(1) } else { 0 }
+    }
+}

@@ -10,6 +10,8 @@ pub struct CapSpec {
     pub kind: &'static []u8
     pub rights: u64
     pub badge: u64
+    /// kind = "ring" のリングの数
+    pub slots: u64
 }
 
 @derive(Clone, Copy)
@@ -43,7 +45,7 @@ pub struct Server {
     pub seen: u64
 }
 
-pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes(), rights: 0, badge: 0 } }
+pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes(), rights: 0, badge: 0, slots: 0 } }
 
 pub fn empty_server() -> Server {
     Server {
@@ -170,6 +172,7 @@ fn cap_table(p: &mut P) -> Result[CapSpec, u64] {
         else if eq(k, "kind") { match v { Val.Str(s) => c.kind = s, _ => return Err(p.line) } }
         else if eq(k, "rights") { match v { Val.Str(s) => c.rights = rights_of(s), _ => return Err(p.line) } }
         else if eq(k, "badge") { match v { Val.Int(x) => c.badge = x, _ => return Err(p.line) } }
+        else if eq(k, "slots") { match v { Val.Int(x) => c.slots = x, _ => return Err(p.line) } }
         else { return Err(p.line) }
         p.skip_ws(true)
         if p.peek() == 44 { p.i += 1 }

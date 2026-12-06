@@ -339,6 +339,30 @@ pub const NET_PING6: u64 = 0x116
 /// Status6 の状態：リンクローカルアドレスが使える・ルータ広告からグローバルアドレスを得た
 pub const NET_V6_LINK: u64 = 1
 pub const NET_V6_GLOBAL: u64 = 2
+// アプリとネットワークサーバの共有リング（ゼロコピー）。ポリシーの { to = "net", kind = "ring", badge = B, slots = N } で、
+// root task がアプリ専用の N 個のリングを作り、アプリとネットワークサーバの両方にマップする（ServerInfo の ring_*）。
+// 1 つのリングは制御ページ（4 KiB）・受信データ（32 KiB）・送信データ（32 KiB）。TCP のソケットに結び付けると、
+// リングがそのままソケットの受信・送信バッファになり、データは IPC を通らない（IPC は通知だけ）。
+// 位置は 0 から増え続ける 64 ビットのバイト数で、データの位置はその 32 KiB の剰余。
+//   RingAttach MR0 ソケット、MR1 リングの番号（自分のグループの中の 0 から）→ OK（制御ページを 0 に戻し、たまっていたデータを写す）
+//   RingKick   MR0 ソケット → MR1 状態（NET_POLL_*）。アプリが書いた送信データを送り、読んだ分だけ受信ウィンドウを開く
+// 結び付けたソケットを閉じると、ネットワークサーバは送り残しを自分のバッファに写してからリングを放す（すぐに次の接続に使える）
+pub const NET_RING_ATTACH: u64 = 0x117
+pub const NET_RING_KICK: u64 = 0x118
+pub const RING_BYTES: u64 = 69632
+pub const RING_CAP: u64 = 32768
+pub const RING_RX_OFF: u64 = 4096
+pub const RING_TX_OFF: u64 = 4096 + 32768
+/// 制御ページ：ネットワークサーバが書く（受信の書込み位置・送信の消費位置・状態）、アプリが書く（受信の読込み位置・送信の書込み位置）
+pub const RING_RX_TAIL: u64 = 0
+pub const RING_RX_HEAD: u64 = 8
+pub const RING_TX_TAIL: u64 = 16
+pub const RING_TX_HEAD: u64 = 24
+/// 状態：相手が閉じた（読み終えたら EOF）・接続が壊れた・確立した
+pub const RING_FLAGS: u64 = 32
+pub const RING_F_EOF: u64 = 1
+pub const RING_F_ERR: u64 = 2
+pub const RING_F_EST: u64 = 4
 // ソケットの要求の形：
 //   Listen   MR0 ポート → MR1 ソケット（ループバックと TCP の両方の接続を受ける）
 //   Connect  MR0 ポート、MR1 宛先 IPv4 → MR1 ソケット（ループバックで待受がなければ FailedLookup。TCP は poll で確立を待つ）
