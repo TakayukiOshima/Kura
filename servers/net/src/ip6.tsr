@@ -1,0 +1,6 @@
+//! IPv6（仮）：後で近隣探索・SLAAC・ICMPv6 を入れる
+
+pub fn mtu() -> u64 { 1500 }
+pub fn source_for(h: u64, l: u64) -> (u64, u64) { (0, 0) }
+pub fn send(sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, len: usize) {}
+pub fn is_mine(h: u64, l: u64) -> bool { false }

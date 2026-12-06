@@ -1,8 +1,14 @@
 //! ソケットの表と、ソケットごとの受信・送信のリングバッファ
 
+use kura_net.ipx
+use kura_net.ipx.Addr
+
 pub const NSOCK: usize = 32
-pub const RXCAP: u64 = 8192
-pub const TXCAP: u64 = 8192
+/// ソケットごとのリングの大きさ。root task がサーバごとに使えるスロット（1,024）に Frame が収まる大きさ
+pub const RXCAP: u64 = 32768
+pub const TXCAP: u64 = 32768
+/// SACK の記録・順序の乱れたデータの範囲の数
+pub const NBLK: usize = 4
 pub const BACKLOG: usize = 8
 /// 持ち主（badge）が閉じた後も、接続の後始末のために残っているソケット
 pub const ORPHAN: u64 = 0xFFFF_FFFF_FFFF_FFFF
@@ -46,12 +52,16 @@ pub struct Sock {
     pub nback: u64
     // ---- TCP ----
     pub st: u64
-    pub rip: u64
+    /// 相手のアドレスと、この接続で使う自分のアドレス（IPv4 か IPv6）
+    pub ra: Addr
+    pub la: Addr
     pub rport: u64
     pub snd_una: u64
     pub snd_nxt: u64
     pub snd_wnd: u64
     pub rcv_nxt: u64
+    /// 送ったことのある最大の番号（再送と新しいデータを分ける）
+    pub snd_max: u64
     /// 送信リング：先頭のバイトの番号（シーケンス番号）と、まだ確認応答されていないバイト数
     pub tx_seq: u64
     pub tx_len: u64
@@ -68,23 +78,62 @@ pub struct Sock {
     pub tw_until: u64
     /// 前に知らせた受信ウィンドウ（0 から開いたら知らせ直す）
     pub adv_wnd: u64
+    // ---- TCP の拡張（RFC 7323 ウィンドウスケール・タイムスタンプ、RFC 2018 SACK、RFC 5681 / 6582 輻輳制御、RFC 6298 RTO） ----
+    /// 相手のウィンドウのシフト量・自分のシフト量（使わなければ 0）
+    pub snd_ws: u64
+    pub rcv_ws: u64
+    pub ts_ok: bool
+    pub ts_recent: u64
+    pub sack_ok: bool
+    /// SYN で相手が申し出たもの（SYN-ACK で答えるかどうか）
+    pub syn_ws: u64
+    pub syn_ts: bool
+    pub syn_sack: bool
+    /// 往復時間の推定（ナノ秒、0 ならまだ測っていない）と、タイムスタンプがないときに測っているセグメント
+    pub srtt: u64
+    pub rttvar: u64
+    pub rtt_seq: u64
+    pub rtt_t0: u64
+    /// 輻輳ウィンドウ・スロースタートの閾値（バイト）・重複した確認応答の数
+    pub cwnd: u64
+    pub ssthresh: u64
+    pub dupacks: u64
+    /// 高速回復の最中か・回復を終える番号・次に送り直す番号
+    pub in_rec: bool
+    pub recover: u64
+    pub rexmit_nxt: u64
+    /// 相手が SACK で知らせた受信済みの範囲（送信側の記録）
+    pub sb_s: [4]u64
+    pub sb_e: [4]u64
+    pub sb_n: u64
+    /// 順序の乱れて届いたデータの範囲（受信側、データは受信リングの rcv_nxt より後ろに置いてある）。oo_last は最後に更新した範囲
+    pub oo_s: [4]u64
+    pub oo_e: [4]u64
+    pub oo_n: u64
+    pub oo_last: u64
 }
 
 pub fn empty() -> Sock {
     Sock {
         kind: FREE, owner: 0, port: 0, peer: 0, peer_closed: false, reset: false, head: 0, len: 0, backlog: [0; 8], nback: 0,
-        st: T_CLOSED, rip: 0, rport: 0, snd_una: 0, snd_nxt: 0, snd_wnd: 0, rcv_nxt: 0, tx_seq: 0, tx_len: 0, tx_head: 0,
+        st: T_CLOSED, ra: ipx.Addr { v6: false, v4: 0, h: 0, l: 0 }, la: ipx.Addr { v6: false, v4: 0, h: 0, l: 0 }, rport: 0, snd_una: 0, snd_nxt: 0, snd_wnd: 0, rcv_nxt: 0, snd_max: 0, tx_seq: 0, tx_len: 0, tx_head: 0,
         fin_pending: false, fin_sent: false, rto_at: 0, rto: 0, retries: 0, mss: 536, tw_until: 0, adv_wnd: 0,
+        snd_ws: 0, rcv_ws: 0, ts_ok: false, ts_recent: 0, sack_ok: false, syn_ws: 0, syn_ts: false, syn_sack: false,
+        srtt: 0, rttvar: 0, rtt_seq: 0, rtt_t0: 0, cwnd: 0, ssthresh: 0, dupacks: 0, in_rec: false, recover: 0, rexmit_nxt: 0,
+        sb_s: [0; 4], sb_e: [0; 4], sb_n: 0, oo_s: [0; 4], oo_e: [0; 4], oo_n: 0, oo_last: 0,
     }
 }
 
 static mut SOCKS: [32]Sock = [Sock {
     kind: 0, owner: 0, port: 0, peer: 0, peer_closed: false, reset: false, head: 0, len: 0, backlog: [0; 8], nback: 0,
-    st: 0, rip: 0, rport: 0, snd_una: 0, snd_nxt: 0, snd_wnd: 0, rcv_nxt: 0, tx_seq: 0, tx_len: 0, tx_head: 0,
+    st: 0, ra: ipx.Addr { v6: false, v4: 0, h: 0, l: 0 }, la: ipx.Addr { v6: false, v4: 0, h: 0, l: 0 }, rport: 0, snd_una: 0, snd_nxt: 0, snd_wnd: 0, rcv_nxt: 0, snd_max: 0, tx_seq: 0, tx_len: 0, tx_head: 0,
     fin_pending: false, fin_sent: false, rto_at: 0, rto: 0, retries: 0, mss: 536, tw_until: 0, adv_wnd: 0,
+    snd_ws: 0, rcv_ws: 0, ts_ok: false, ts_recent: 0, sack_ok: false, syn_ws: 0, syn_ts: false, syn_sack: false,
+    srtt: 0, rttvar: 0, rtt_seq: 0, rtt_t0: 0, cwnd: 0, ssthresh: 0, dupacks: 0, in_rec: false, recover: 0, rexmit_nxt: 0,
+    sb_s: [0; 4], sb_e: [0; 4], sb_n: 0, oo_s: [0; 4], oo_e: [0; 4], oo_n: 0, oo_last: 0,
 }; 32]
-static mut RXB: [262144]u8 = [0; 262144]
-static mut TXB: [262144]u8 = [0; 262144]
+static mut RXB: [1048576]u8 = [0; 1048576]
+static mut TXB: [1048576]u8 = [0; 1048576]
 
 pub fn s(i: u64) -> &'static mut Sock {
     // SAFETY: ネットワークサーバは単一スレッド。i < NSOCK は呼出し側が確かめる
@@ -130,6 +179,17 @@ pub fn rx_push(i: u64, b: u8) {
     unsafe { RXB[((i % 32) * RXCAP + at) as usize] = b }
     k.len += 1
 }
+
+/// 受信リングの末尾から off バイト後ろに 1 バイト置く（順序の乱れたデータ。長さは変えない。off + 1 <= rx_space は呼出し側が確かめる）
+pub fn rx_put(i: u64, off: u64, b: u8) {
+    let k = s(i)
+    let at = (k.head + k.len + off) % RXCAP
+    // SAFETY: 同上
+    unsafe { RXB[((i % 32) * RXCAP + at) as usize] = b }
+}
+
+/// 末尾の後ろに置いてあった n バイトを受信済みにする
+pub fn rx_commit(i: u64, n: u64) { s(i).len += n }
 
 /// 受信リングの先頭から off バイト目
 pub fn rx_peek(i: u64, off: u64) -> u8 {

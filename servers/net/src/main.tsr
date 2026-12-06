@@ -14,6 +14,7 @@ use kura_net.ifc
 use kura_net.sock
 use kura_net.sock.s
 use kura_net.tcp
+use kura_net.ipx
 
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! {
@@ -289,8 +290,24 @@ fn frame_input(idx: u64, n: u64, now: u64) -> bool {
         while k < n { RXF[k as usize] = *((base + k) as *const u8); k += 1 }
         ifc.RX_FRAMES += 1
     }
+    process(n as usize, now)
+}
+
+/// 自分宛てに折り返したフレームを受信として処理する（処理の中で新たに折り返したものも続けて）
+fn drain_loopback(now: u64) {
+    let mut budget = 256
+    while budget > 0 {
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+        let n = ifc.loop_pop(unsafe { &mut RXF })
+        if n == 0 { return }
+        process(n, now);
+        budget -= 1
+    }
+}
+
+/// RXF の先頭 n バイトのフレームを処理する
+fn process(n: usize, now: u64) -> bool {
     let f = rxf()
-    let n = n as usize
     let typ = pkt.get16(f, 12)
     if typ == 0x0806 { ifc.handle_arp(f, n); return true }
     if typ != 0x0800 || n < L4 { return true }
@@ -310,7 +327,7 @@ fn frame_input(idx: u64, n: u64, now: u64) -> bool {
     let me = ifc.ip()
     if dst != me && dst != ifc.BCAST && !(me == 0 && proto == 17) { return true }
     if proto == 1 && me != 0 { icmp_input(f, l4, l4n, src) }
-    if proto == 6 && me != 0 { tcp.input(f, l4, l4n, src, dst, now) }
+    if proto == 6 && me != 0 { tcp.input(f, l4, l4n, ipx.v4(src), ipx.v4(dst), now) }
     if proto == 17 { udp_input(f, l4, l4n, src, dst, now) }
     true
 }
@@ -456,7 +473,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
             } else if !ifc.up() || port == 0 || port > 65535 {
                 [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
             } else {
-                match tcp.connect(badge, ip, port, now) {
+                match tcp.connect(badge, ipx.v4(ip), port, now) {
                     Some(c) => [kura_abi.OK, c, 0, 0]
                     None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
                 }
@@ -469,7 +486,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
                 let mut b: u64 = 1
                 while b < s(l).nback { s(l).backlog[(b - 1) as usize] = s(l).backlog[b as usize]; b += 1 }
                 s(l).nback -= 1
-                [kura_abi.OK, x, s(x).rip, s(x).rport]
+                [kura_abi.OK, x, s(x).ra.v4, s(x).rport | (if s(x).ra.v6 { kura_abi.NET_ACCEPT_V6 } else { 0 })]
             }
         }
         kura_abi.NET_SEND => {
@@ -622,6 +639,28 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         }
         // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         kura_abi.NET_PING_RESULT => [kura_abi.OK, unsafe { PING_RTT }, 0, 0]
+        kura_abi.NET_TEST => {
+            // 試験用：TCP のセグメントを MR0 個に 1 個の割合でわざと落とす（0 で止める）。NET_BADGE_TEST が要る
+            if badge & kura_abi.NET_BADGE_TEST == 0 {
+                audit_denied(kura_abi.NET_TEST, r.mr(0))
+                [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+            } else {
+                // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+                unsafe { tcp.LOSS = r.mr(0) }
+                [kura_abi.OK, 0, 0, 0]
+            }
+        }
+        kura_abi.NET_TCP_STATS => {
+            len = 4
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+            unsafe {
+                match r.mr(0) {
+                    0 => [kura_abi.OK, tcp.RETRANSMITS, tcp.FAST_RETX, tcp.HOLE_RETX]
+                    2 => { tcp.dump(); [kura_abi.OK, 0, 0, 0] }
+                    _ => [kura_abi.OK, tcp.OOO_SEGS, tcp.SACK_IN, tcp.DROPPED]
+                }
+            }
+        }
         _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
     }
     if label == kura_abi.NET_RECV || label == kura_abi.NET_RECVFROM {
@@ -641,11 +680,13 @@ extern "C" fn _start(info: u64) -> ! {
         let now = sys.time_ns()
         if r.err() == kura_abi.OK {
             let (out, len) = handle(&r, now)
+            drain_loopback(now)
             sys.reply(server.S_REPLY, 0, len, out);
         }
         // タイマ：TCP の再送、DHCP、ARP の待ち
         let now2 = sys.time_ns()
         let t1 = tcp.timers(now2)
+        drain_loopback(now2)
         let t2 = dhcp_timer(now2)
         ifc.expire(now2)
         let mut next = now2 + 100_000_000

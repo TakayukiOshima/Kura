@@ -306,6 +306,12 @@ pub const NET_RECVFROM: u64 = 0x10B
 /// ICMP エコー（ping）：MR0 宛先 → OK（送った）。NET_PING_RESULT → MR1 応答までの時間（μs、0 ならまだ）
 pub const NET_PING: u64 = 0x10C
 pub const NET_PING_RESULT: u64 = 0x10D
+/// 試験用：MR0 個に 1 個の割合で TCP のセグメントをわざと落とす（0 で止める）。NET_BADGE_TEST が要る
+pub const NET_TEST: u64 = 0x10E
+/// TCP の統計：MR0 = 0 → MR1 再送タイマの満了・MR2 高速再送・MR3 抜けの送り直し。MR0 = 1 → MR1 順序の乱れたセグメント・MR2 受け取った SACK の範囲・MR3 わざと落とした数
+pub const NET_TCP_STATS: u64 = 0x10F
+/// Accept の MR3（相手のポート）に立つビット：相手は IPv6（アドレスは NET_PEER6 で得る）
+pub const NET_ACCEPT_V6: u64 = 1 << 16
 // ソケットの要求の形：
 //   Listen   MR0 ポート → MR1 ソケット（ループバックと TCP の両方の接続を受ける）
 //   Connect  MR0 ポート、MR1 宛先 IPv4 → MR1 ソケット（ループバックで待受がなければ FailedLookup。TCP は poll で確立を待つ）
@@ -433,6 +439,8 @@ pub const FS_BADGE_WRITE: u64 = 1 << 13
 pub const NET_BADGE_UDP: u64 = 1 << 16
 /// 外（ループバック以外）への接続を許す
 pub const NET_BADGE_CONNECT: u64 = 1 << 17
+/// ネットワークの試験用の操作（NET_TEST）を許す（ktest だけ）
+pub const NET_BADGE_TEST: u64 = 1 << 18
 
 @test
 fn tag_roundtrip() {
