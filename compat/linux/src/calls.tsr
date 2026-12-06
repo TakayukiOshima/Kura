@@ -932,6 +932,9 @@ pub fn exit_group(code: u64) {
     io.puts(" unsupported syscall(s) logged to audit)\n")
 }
 
+/// アプリに見せる uid・gid（root ではない）
+pub const APP_UID: u64 = 1000
+
 pub fn app_name() -> &'static []u8 {
     let a = &server.info().linux_app
     let mut n = 0
@@ -1138,7 +1141,9 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         39 => PID as i64
         186 => st.thr(t).tid as i64
         110 => 1
-        102 | 104 | 107 | 108 => 0
+        // getuid・getgid・geteuid・getegid：アプリは root ではない（Kura に特権のユーザはなく、権限は capability だけ）。
+        // root と答えると nginx などは setuid で権限を下ろそうとし、/etc/passwd を探して失敗する
+        102 | 104 | 107 | 108 => APP_UID as i64
         40 => {
             // sendfile(out, in, offset*, count)
             let o = i0
@@ -1148,6 +1153,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 let mut left = a[3]
                 let mut total: i64 = 0
                 let mut tmp: [928]u8 = [0; 928]
+                // 送信バッファが一杯で 1 バイトも送れなかった（0 を返すと nginx などはファイルが短くなったとみなす）
+                let mut full = false
                 while left > 0 {
                     let want = if left > sys.BYTES_MAX { sys.BYTES_MAX } else { left }
                     let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [fd(a[1]).id, pos, 0, want])
@@ -1157,15 +1164,18 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                     while q < got { tmp[q as usize] = sys.get_byte(q); q += 1 }
                     sys.put_bytes(&tmp[0..got as usize])
                     let s = sys.call(CAP_NET, kura_abi.NET_SEND, sys.words_for(got), [fd(a[0]).id, got, 0, 0])
-                    if s.mr(0) != kura_abi.OK { break }
+                    let e = s.mr(0)
+                    // 接続が閉じた・壊れた（write と同じく EPIPE）。それ以外の失敗は送信バッファが一杯
+                    if e == kura_abi.E_ILLEGAL_OPERATION || e == kura_abi.E_FAILED_LOOKUP { if total == 0 { total = -EPIPE }; break }
+                    if e != kura_abi.OK { full = true; break }
                     let sent = s.mr(1)
                     total += sent as i64
                     pos += sent
                     left -= sent
-                    if sent < got { break }
+                    if sent < got { full = sent == 0; break }
                 }
                 if a[2] != 0 && mem.ok(a[2], 8, true) { mem.w64(a[2], pos) } else { fd(a[1]).pos = pos }
-                total
+                if total == 0 && full { -EAGAIN } else { total }
             }
         }
         41 => {
@@ -1188,7 +1198,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             }
         }
         50 => {
-            if !st.valid(i0) || fd(a[0]).kind != F_SOCK { -EINVAL } else {
+            // 待受中のソケットへの listen は backlog を変えるだけ（nginx は設定の後でもう一度呼ぶ）
+            if st.valid(i0) && fd(a[0]).kind == F_LISTEN { 0 } else if !st.valid(i0) || fd(a[0]).kind != F_SOCK { -EINVAL } else {
                 let r = net1(kura_abi.NET_LISTEN, fd(a[0]).port)
                 let e = r.mr(0)
                 if e == kura_abi.OK { fd(a[0]).kind = F_LISTEN; fd(a[0]).id = r.mr(1); 0 } else if e == kura_abi.E_PERMISSION_DENIED { -EACCES } else if e == kura_abi.E_DELETE_FIRST { -EADDRINUSE } else { -EINVAL }

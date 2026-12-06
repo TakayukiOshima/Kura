@@ -13,8 +13,8 @@ use kura_abi.BootInfo
 const ROOT_CN: u64 = kura_abi.SLOT_CNODE
 const ROOT_VS: u64 = kura_abi.SLOT_VSPACE
 /// デバイス関係のケイパビリティに使う root のスロット（サーバ用の範囲の後ろ）
-pub const SLOT_START: u64 = 7300
-pub const SLOT_END: u64 = 8192
+pub const SLOT_START: u64 = 13400
+pub const SLOT_END: u64 = 16384
 /// ECAM（バス 0 と 1）を root の空間にマップする位置
 const ECAM_VA: u64 = 0x0000_5100_0000_0000
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Kura の CI（NR-03）。GitHub Actions（.github/workflows/ci.yml）と手元の両方で同じものを動かす。
 #   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号。ファジング 3 種を含む）と unsafe の監査
-#   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・TPM の封印と巻き戻し・1 コア・2 コア）
+#   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・TPM の封印と巻き戻し・nginx・1 コア・2 コア）
 #   tools/ci.sh fuzz         QEMU でのファジング（カーネル・IPC・サーバと Linux 互換レイヤ）
 #   tools/ci.sh all          全部
 # Tsurugi コンパイラは環境変数 TSR、PATH の tsr、../tsurugi/target/release/tsr の順に探す（tools/kura.py と同じ）。
@@ -17,7 +17,7 @@ fi
 export TSR
 
 PACKAGES="abi boot compat/linux crypto kernel libos root servers/audit servers/blk servers/drv servers/fs servers/keys
-servers/net servers/vblk servers/vnet tests/fuzz tests/ktest"
+servers/net servers/tpm servers/vblk servers/vnet tests/fuzz tests/ktest"
 
 unit() {
     for p in kernel abi crypto; do
@@ -46,6 +46,7 @@ integration() {
     python3 tools/kura.py test-unsigned
     python3 tools/kura.py test-tpm-seal
     python3 tools/kura.py test-rollback
+    python3 tools/kura.py test-nginx
     KURA_SMP=1 python3 tools/kura.py test
     KURA_SMP=2 python3 tools/kura.py test
 }

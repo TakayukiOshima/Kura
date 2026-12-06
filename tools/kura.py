@@ -7,6 +7,7 @@
   python3 tools/kura.py test-numa        # 4 コア・2 NUMA ノードで結合テストと NUMA の配置の検査を行う（T-13）
   python3 tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
   python3 tools/kura.py test-tpm-seal    # 封印した鍵：ESP の鍵なしで読めること、ブートローダを変えると TPM が出さないこと
+  python3 tools/kura.py test-nginx       # 本物の nginx（musl で静的リンク）を Linux 互換レイヤで動かし、ホストから HTTP で確かめる（T-12）
   python3 tools/kura.py test-rollback    # ディスク全体を古い写しに戻すと検知すること、古い版のイメージを拒むこと（TPM）
 
 QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
@@ -113,6 +114,68 @@ def build_linux_test(name="hello"):
     return out
 
 
+# 本物の nginx（T-12、FR-25）。Ubuntu のアーカイブにある上流の tar（nginx.org の配布物と同じもの）を SHA-256 で確かめて使う
+NGINX_VERSION = "1.24.0"
+NGINX_URL = "http://archive.ubuntu.com/ubuntu/pool/main/n/nginx/nginx_%s.orig.tar.gz" % NGINX_VERSION
+NGINX_SHA256 = "77a2541637b92a621e3ee76776c8b7b40cf6d707e69ba53a940283e30ff2f55d"
+
+
+# musl で静的リンク。書く場所は /data だけ、設定は /srv/etc（署名済み initrd）。PCRE と zlib を使う機能は外す
+NGINX_CONFIGURE = ["--with-cc=musl-gcc", "--with-ld-opt=-static",
+                   "--prefix=/data", "--conf-path=/srv/etc/nginx.conf", "--error-log-path=stderr", "--pid-path=/data/nginx.pid",
+                   "--http-log-path=/data/nginx-access.log", "--http-client-body-temp-path=/data/nginx-client_body",
+                   "--http-proxy-temp-path=/data/nginx-proxy", "--http-fastcgi-temp-path=/data/nginx-fastcgi",
+                   "--http-uwsgi-temp-path=/data/nginx-uwsgi", "--http-scgi-temp-path=/data/nginx-scgi",
+                   "--without-http_rewrite_module", "--without-http_gzip_module", "--without-pcre"]
+
+
+def build_nginx():
+    """nginx を musl-gcc で静的リンクしてビルドする（build/nginx-linux-<設定のハッシュ>）。fork を使わない 1 プロセスの設定で動かす"""
+    out = os.path.join(BUILD, "nginx-linux-" + hashlib.sha256(repr(NGINX_CONFIGURE).encode()).hexdigest()[:12])
+    if os.path.exists(out):
+        return out
+    src = os.path.join(BUILD, "nginx-src")
+    tar = os.path.join(src, "nginx-%s.tar.gz" % NGINX_VERSION)
+    os.makedirs(src, exist_ok=True)
+    if not os.path.exists(tar):
+        import urllib.request
+        print("kura: downloading " + NGINX_URL)
+        data = urllib.request.urlopen(NGINX_URL, timeout=120).read()
+        if hashlib.sha256(data).hexdigest() != NGINX_SHA256:
+            sys.exit("kura: nginx source checksum mismatch")
+        open(tar, "wb").write(data)
+    elif hashlib.sha256(open(tar, "rb").read()).hexdigest() != NGINX_SHA256:
+        sys.exit("kura: nginx source checksum mismatch (%s)" % tar)
+    tree = os.path.join(src, "nginx-" + NGINX_VERSION)
+    shutil.rmtree(tree, ignore_errors=True)
+    sh(["tar", "-xzf", tar, "-C", src])
+    # musl には crypt.h がない（crypt は unistd.h にある）。auth_basic のために nginx が include するだけ
+    shim = os.path.join(src, "shim")
+    os.makedirs(shim, exist_ok=True)
+    open(os.path.join(shim, "crypt.h"), "w").write("#include <unistd.h>\n")
+    bdir = os.path.join(src, "objs")
+    # 設定とビルドの出力は長いのでファイルに残す（失敗したら build/nginx-src/build.log を見る）
+    log = open(os.path.join(src, "build.log"), "w")
+    def run(cmd):
+        if subprocess.run(cmd, cwd=tree, stdout=log, stderr=subprocess.STDOUT).returncode != 0:
+            sys.exit("kura: nginx build failed (see %s)" % log.name)
+    run(["sh", "./configure", "--builddir=" + bdir, "--with-cc-opt=-O2 -I" + shim] + NGINX_CONFIGURE)
+    run(["make", "-j%d" % (os.cpu_count() or 2)])
+    sh(["strip", "-o", out, os.path.join(bdir, "nginx")])
+    return out
+
+
+def nginx_policy(text):
+    """test-nginx のポリシー：httpd サーバで httpd-linux の代わりに nginx を動かす。
+    ファイルサーバの badge は /srv/www・/srv/etc の読取と /data の読み書き（0x3007）、待受は 80 番だけのまま"""
+    i = text.index('name = "httpd"')
+    j = text.index("[[server]]", i)
+    sect = text[i:j]
+    new = sect.replace('linux_app = "httpd-linux"', 'linux_app = "nginx-linux"').replace('badge = 0x1001 }', 'badge = 0x3007 }')
+    assert new != sect and "0x3007" in new
+    return text[:i] + new + text[j:]
+
+
 def big_file():
     """HTTP の試験に使う大きなファイル（256 KiB、決まった内容）"""
     return bytes((i * 7 + (i >> 9)) % 251 for i in range(256 * 1024))
@@ -149,7 +212,7 @@ def fuzz_policy(text):
     return head.replace('linux_app = "hello-linux"', 'linux_app = "fuzz-linux"') + FUZZ_SERVER
 
 
-def build(tamper=False, fuzz=False):
+def build(tamper=False, fuzz=False, nginx=False):
     k = key()
     kernel = os.path.join(build_pkg("kernel"), "kura_kernel")
     loader = os.path.join(build_pkg("boot"), "kura_boot.efi")
@@ -165,10 +228,16 @@ def build(tamper=False, fuzz=False):
         data = open(os.path.join(KURA, p), "rb").read()
         if fuzz and name == "policy.toml":
             data = fuzz_policy(data.decode()).encode()
+        if nginx and name == "policy.toml":
+            data = nginx_policy(data.decode()).encode()
         files.append((name, data))
     files.append(("hello-linux", open(build_linux_test(), "rb").read()))
     files.append(("httpd-linux", open(build_linux_test("httpd"), "rb").read()))
     files.append(("www/big.bin", big_file()))
+    if nginx:
+        files.append(("nginx-linux", open(build_nginx(), "rb").read()))
+        files.append(("etc/nginx.conf", open(os.path.join(KURA, "rootfs", "etc", "nginx.conf"), "rb").read()))
+        files.append(("etc/bye.txt", b"bye\n"))
     initrd = mkinitrd(files)
     kimg = open(kernel, "rb").read()
     signed = struct.pack("<QQ", 0x3147495341525548 if False else 0x314749534152554B, IMAGE_VERSION) + hashlib.sha256(kimg).digest() + hashlib.sha256(initrd).digest()
@@ -415,6 +484,7 @@ def disk_check():
     return out
 
 
+NGINX_MODE = False
 HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
 
 
@@ -484,7 +554,15 @@ def host_http_test(report):
 
     try:
         index = open(os.path.join(KURA, "rootfs", "www", "index.html"), "rb").read()
-        st, body = get("/index.html")
+        # サーバが待ち受けを始めるまで（nginx は起動の印を出さないので）数回やり直す
+        for i in range(30):
+            try:
+                st, body = get("/index.html")
+                break
+            except (ConnectionError, OSError, http.client.HTTPException):
+                if i == 29:
+                    raise
+                time.sleep(2)
         report("index.html: status %d, %d bytes, %s" % (st, len(body), "same" if body == index else "DIFFERENT"))
         if st != 200 or body != index:
             fails.append("index.html")
@@ -515,6 +593,22 @@ def host_http_test(report):
         report("missing file: status %d" % st)
         if st != 404:
             fails.append("404")
+        if NGINX_MODE:
+            # nginx だけ：1 本の接続で続けて要求する（keep-alive）、範囲の要求（206）
+            c = http.client.HTTPConnection("127.0.0.1", HTTP_PORT, timeout=60)
+            ka = []
+            for _ in range(3):
+                c.request("GET", "/index.html")
+                r = c.getresponse()
+                ka.append(r.status == 200 and r.read() == index)
+            c.request("GET", "/big.bin", headers={"Range": "bytes=1000-1999"})
+            r = c.getresponse()
+            part = r.read()
+            c.close()
+            rng = r.status == 206 and part == big_file()[1000:2000]
+            report("keep-alive: %d/3 ok on one connection, range request: status %d, %d bytes, %s" % (sum(ka), r.status, len(part), "same" if rng else "DIFFERENT"))
+            if not all(ka) or not rng:
+                fails.append("keep-alive/range")
         st, body = get("/quit")
         if st != 200:
             fails.append("quit")
@@ -561,7 +655,7 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
                 break
             out += b
             # ネットワークの試験（I-1 で一度デバイスを壊し、N-7 で直す）が終わってから要求を送る
-            if not started and b"HTTPD: listening" in out and b"KTEST: N-7" in out:
+            if not started and (b"HTTPD: listening" in out or NGINX_MODE) and b"KTEST: N-7" in out:
                 started = True
                 import threading
                 threading.Thread(target=host_http_test, args=(report,), daemon=True).start()
@@ -722,6 +816,17 @@ def main():
         print("\nkura: disk rollback", "detected" if disk_ok else "NOT detected", "/ image version rollback", "refused" if ver_ok else "NOT refused")
         ok = disk_ok and ver_ok
         print("kura: rollback detection", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-nginx":
+        # T-12：本物の nginx が /srv/www のファイルをホストに返し、/data にアクセスログを書き、SIGTERM で正しく終わる
+        global NGINX_MODE
+        NGINX_MODE = True
+        build(nginx=True)
+        new_disk()
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+        ok = ("KTEST: ALL PASSED" in out and "HOST-HTTP: PASS" in out and "KTEST: T-12-NGINX PASS" in out
+              and "compat layer started for nginx-linux" in out)
+        print("\nkura: T-12 (nginx)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)
