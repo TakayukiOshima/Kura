@@ -42,6 +42,8 @@ const CAP_BLK: u64 = server.S_POLICY_CAPS + 12
 const CAP_BLK_CRASH: u64 = server.S_POLICY_CAPS + 13
 /// TPM サーバ（PCR を読む・状態。カウンタは進められない）
 const CAP_TPM: u64 = server.S_POLICY_CAPS + 14
+/// ネットドライバに偽の MSI を出させる（SR-03 の割込みの再マップの試験用、badge 16）
+const CAP_VNET_MSI: u64 = server.S_POLICY_CAPS + 15
 /// root task から見たブロックサーバの番号（policy.toml の順）
 const BLK_ID: u64 = 7
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
@@ -1259,6 +1261,36 @@ fn net_tests() {
     net_ip_tests()
     net_ring_tests()
 
+    // I-2（SR-03）：ドライバに MSI-X の表を書き換えさせ、他のデバイスの再マップの項目・作られていない項目を指す割込みを出させる →
+    // カーネルの割込み再マップ表に合わず拒否され、フォールトが 2 つ記録される（届かなかったことはドライバが数え、tools/kura.py が確かめる）。
+    // 互換形式の割込みも出させるが、QEMU は互換形式を拒否しない（実機では CFI = 0 で拒否）ため数えない
+    let m0 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
+    let mf0 = m0.mr(2)
+    sys.signal(CAP_VNET_MSI);
+    let tm = sys.time_ns()
+    let mut m1 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
+    while m1.mr(2) < mf0 + 2 && sys.time_ns() - tm < 3_000_000_000 {
+        busy_ns(5_000_000)
+        m1 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
+    }
+    // ドライバが MSI-X の表を元に戻すのを待つ（試験は約 0.9 秒）
+    busy_ns(1_000_000_000)
+    let reason = (m1.mr(1) >> 24) & 0xFF
+    io.puts("KTEST: I-2 interrupt remapping ")
+    io.puts(if m0.mr(1) & 2 != 0 { "on" } else { "off" })
+    io.puts(", faults ")
+    io.dec(mf0)
+    io.puts(" -> ")
+    io.dec(m1.mr(2))
+    io.puts(", last reason ")
+    io.hex(reason)
+    io.puts(" from source ")
+    io.hex((m1.mr(1) >> 8) & 0xFFFF)
+    io.puts("\n")
+    // 理由 0x20〜0x27 は割込みの再マップのフォールト（0x25 互換形式の拒否、0x26 送信元の不一致 など）
+    result("I-2", m0.mr(1) & 2 != 0 && m1.mr(2) >= mf0 + 2 && reason >= 0x20 && reason <= 0x27,
+        "SR-03: forged device MSIs (another device's entry, a missing entry) are blocked by interrupt remapping")
+
     // I-1（SR-03）：ドライバに DMA 用メモリの外を DMA させる → IOMMU が拒み、フォールトが記録される（その後 N-7 の再起動で直る）
     let i0 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
     let f0 = i0.mr(2)
@@ -1270,7 +1302,7 @@ fn net_tests() {
         i1 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
     }
     io.puts("KTEST: I-1 IOMMU ")
-    io.puts(if i0.mr(1) == 1 { "on" } else { "off" })
+    io.puts(if i0.mr(1) & 1 == 1 { "on" } else { "off" })
     io.puts(", DMA faults ")
     io.dec(f0)
     io.puts(" -> ")
@@ -1278,7 +1310,7 @@ fn net_tests() {
     io.puts(", last fault address ")
     io.hex(i1.mr(3))
     io.puts("\n")
-    result("I-1", i0.mr(1) == 1 && i1.mr(2) > f0 && i1.mr(3) == 0x1000_0000, "SR-03: the IOMMU blocks a device DMA outside the driver's IOSpace")
+    result("I-1", i0.mr(1) & 1 == 1 && i1.mr(2) > f0 && i1.mr(3) == 0x1000_0000, "SR-03: the IOMMU blocks a device DMA outside the driver's IOSpace")
 
     // N-7（T-05 の NIC 版）：ネットドライバを強制終了 → root task が 1 秒以内に再起動し、TCP の通信が再開する
     let r0 = sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [VNET_ID, 0, 0, 0]).mr(1)

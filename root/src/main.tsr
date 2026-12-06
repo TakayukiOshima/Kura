@@ -779,8 +779,13 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             let id = r.mr(0)
             if id >= 1 && id <= n as u64 { out = [kura_abi.OK, restarts[(id - 1) as usize], 0, 0] }
         } else if label == kura_abi.ROOT_IOMMU_STATUS {
-            let (e, n2, _, addr) = inv.io_faults(kura_abi.SLOT_IO_SPACE)
-            out = [kura_abi.OK, if e == kura_abi.OK { 1 } else { 0 }, n2, addr]
+            let (e, n2, info, addr) = inv.io_faults(kura_abi.SLOT_IO_SPACE)
+            // MR1：bit 0 IOMMU、bit 1 割込みの再マップ（どれかのデバイスの MSI を表に結び付けた）、63:8 最後のフォールトの情報
+            let mut ir: u64 = 0
+            let mut q: usize = 0
+            // SAFETY: root task は単一スレッド
+            while q < 12 { if unsafe { GRANTS[q].msi_addr } != 0 { ir = 2 }; q += 1 }
+            out = [kura_abi.OK, (if e == kura_abi.OK { 1 } else { 0 }) | ir | (info << 8), n2, addr]
         } else if label == kura_abi.ROOT_EXIT {
             out = [kura_abi.OK, 0, 0, 0]
         }

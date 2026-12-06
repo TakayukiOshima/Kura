@@ -202,6 +202,8 @@ caps = [
   { to = "blk",   kind = "notification", badge = 4 },
   # TPM サーバ：PCR を読む・状態を問い合わせる（カウンタは進められない）
   { to = "tpm",   kind = "endpoint", rights = "W", badge = 0 },
+  # ネットドライバに偽の MSI を出させる（SR-03 の割込みの再マップの試験用、badge 16）
+  { to = "vnet",  kind = "notification", badge = 16 },
   # ネットワークサーバとの共有リング（ゼロコピー）：外への接続用の送信権の側に 1 つ、待受の側に 1 つ
   { to = "net",   kind = "ring", badge = 0x60000, slots = 1 },
   { to = "net",   kind = "ring", badge = 443, slots = 1 },
