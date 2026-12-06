@@ -13,6 +13,10 @@ pub const MEM_LOADER: u64 = 2
 pub const MEM_RESERVED: u64 = 3
 pub const MEM_ACPI: u64 = 4
 pub const MEM_MMIO: u64 = 5
+/// ファームウェアのブートサービス・ブートローダのコードが使った領域（ExitBootServices の後は使用可）。
+/// ファームウェアのバッファ（ファイルのキャッシュ・TPM の応答など）に機械の秘密の写しが残りうるため、
+/// カーネルが最初に 0 で埋めてから MEM_USABLE として扱う（SR-10）
+pub const MEM_FIRMWARE: u64 = 6
 
 @repr(C)
 @derive(Clone, Copy)

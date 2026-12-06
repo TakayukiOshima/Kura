@@ -157,7 +157,10 @@ fn overlaps_reserved(b: u64, e: u64) -> Option[u64] {
 
 /// ノード node の空きメモリから size バイト（4 KiB 境界）を切り出す。空き領域の上端から取り、
 /// 各領域の先頭 32 MiB（起動用 Untyped の置き場所）は使わない。見つからなければ None
-pub fn alloc(h: &Handoff, node: u64, size: u64) -> Option[u64] {
+pub fn alloc(h: &Handoff, node: u64, size: u64) -> Option[u64] { alloc_aligned(h, node, size, 4096) }
+
+/// alloc の、先頭を align（2 の累乗）の境界にそろえるもの（鍵用のメモリ領域は 2 MiB 境界、SR-10）
+pub fn alloc_aligned(h: &Handoff, node: u64, size: u64, align: u64) -> Option[u64] {
     let mut i: usize = 0
     while i < h.mem_count as usize {
         let r = h.mem[i]
@@ -166,7 +169,7 @@ pub fn alloc(h: &Handoff, node: u64, size: u64) -> Option[u64] {
         let floor = (if r.base < 0x10_0000 { 0x10_0000 } else { r.base }) + 0x200_0000
         let mut top = (r.base + r.len) & !0xFFF
         while top >= floor + size {
-            let cand = (top - size) & !0xFFF
+            let cand = (top - size) & !(align - 1)
             if nodes() > 1 && node != ANY && (node_of_addr(cand) != node || node_of_addr(cand + size - 1) != node) {
                 // このノードの範囲まで下がる
                 if top <= floor + size { break }

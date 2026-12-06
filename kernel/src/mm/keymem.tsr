@@ -1,0 +1,179 @@
+//! 鍵用のメモリ領域（SR-10）。起動時に通常のメモリから 2 MiB を切り出し、カーネルの物理メモリの写像から外す。
+//! - 領域は root task に「鍵用の Untyped」（SLOT_KEY_UNTYPED）として渡す。そこから作れるのは 4 KiB の Frame と、より小さい鍵用の Untyped だけ
+//!   （カーネルオブジェクトは置けない：カーネルが写像を通して読み書きできないため）。
+//! - 鍵用の Frame（領域の中の Frame）は、複製（Copy・Mint・IPC での受渡し）できない・DMA に使えない・物理アドレスを教えない・
+//!   実行可でマップできない・IPC バッファにできない。移動（Move）だけができ、マップは同時に 1 か所。
+//! - 作るとき（retype）と、最後のケイパビリティが消えたとき（Delete・Revoke・サーバの再起動）に 0 で埋める。
+//!   カーネルは領域を写像から外しているので、0 で埋めるときだけ専用の窓（1 ページ）に一時的にマップし、終わったら外して TLB を全部消す。
+//! これで、カーネルの不具合や投機的実行で写像を読まれても鍵は見えず、解放したメモリに鍵が残らない。
+
+use kura_kernel.mm.phys
+use kura_kernel.arch.cpu
+
+/// 領域の大きさ（2 MiB = 写像の 2 MiB ページ 1 枚）
+pub const BITS: u64 = 21
+pub const SIZE: u64 = 1 << 21
+
+/// 領域の物理アドレス（0 ならなし）
+pub static mut BASE: u64 = 0
+/// 窓：カーネル用の表にだけある 1 ページ（CPU の入口の領域の PT の最後の項目）
+static mut WINDOW_PTE: u64 = 0
+static mut WINDOW_VA: u64 = 0
+/// 0 で埋めたページの数（試験・表示用）
+pub static mut WIPED: u64 = 0
+
+pub fn base() -> u64 {
+    // SAFETY: 起動時に一度だけ書かれ、以後は読むだけ
+    unsafe { BASE }
+}
+
+/// pa が鍵用の領域の中か
+pub fn contains(pa: u64) -> bool {
+    let b = base()
+    b != 0 && pa >= b && pa < b + SIZE
+}
+
+/// 範囲 [pa, pa + len) が領域と重なるか
+pub fn overlaps(pa: u64, len: u64) -> bool {
+    let b = base()
+    b != 0 && pa < b + SIZE && b < pa + len
+}
+
+/// 起動時（AP を起こす前・PCID を有効にする前）：領域を 0 で埋め、写像から外す。pml4 はカーネルの最上位の表、
+/// window_pte・window_va は窓の PTE の物理アドレスとその仮想アドレス
+pub fn init(pa: u64, pml4: u64, window_pte: u64, window_va: u64) -> bool {
+    phys.zero(pa, SIZE)
+    let va = phys.va(pa)
+    let e4 = phys.rd64(pml4 + ((va >> 39) & 511) * 8)
+    if e4 & 1 == 0 { return false }
+    let pdpt = e4 & 0x000F_FFFF_FFFF_F000
+    let e3 = phys.rd64(pdpt + ((va >> 30) & 511) * 8)
+    if e3 & 1 == 0 || e3 & 0x80 != 0 { return false }
+    let pd = e3 & 0x000F_FFFF_FFFF_F000
+    let pde = pd + ((va >> 21) & 511) * 8
+    let e2 = phys.rd64(pde)
+    // 写像は 2 MiB ページ（PS）で、その 1 枚がちょうど領域
+    if e2 & 1 == 0 || e2 & 0x80 == 0 || e2 & 0x000F_FFFF_FFE0_0000 != pa { return false }
+    phys.wr64(pde, 0)
+    cpu.invlpg(va)
+    // SAFETY: 起動処理（単一コア）で一度だけ書く
+    unsafe {
+        BASE = pa
+        WINDOW_PTE = window_pte
+        WINDOW_VA = window_va
+    }
+    true
+}
+
+/// 写像に領域が残っていないことを確かめる（起動時の自己検査）
+pub fn unmapped(pml4: u64) -> bool {
+    let b = base()
+    if b == 0 { return false }
+    let va = phys.va(b)
+    let e4 = phys.rd64(pml4 + ((va >> 39) & 511) * 8)
+    if e4 & 1 == 0 { return true }
+    let e3 = phys.rd64((e4 & 0x000F_FFFF_FFFF_F000) + ((va >> 30) & 511) * 8)
+    if e3 & 1 == 0 { return true }
+    let e2 = phys.rd64((e3 & 0x000F_FFFF_FFFF_F000) + ((va >> 21) & 511) * 8)
+    e2 & 1 == 0
+}
+
+/// 起動時の自己検査：写像から外れていること、窓を通して書いたものが読めること、0 で埋めると消えること（最後のページで行う）
+pub fn self_test(pml4: u64) -> bool {
+    if !unmapped(pml4) || !window_on() { return false }
+    let p = base() + SIZE - 4096
+    let w = map_window(p)
+    // SAFETY: w は窓にマップした 4 KiB のページ
+    unsafe { *((w + 100) as *mut u8) = 0xA5 }
+    unmap_window()
+    if read8(p + 100) != 0xA5 { return false }
+    wipe(p, 4096)
+    // SAFETY: 自己検査は起動処理（単一コア）
+    unsafe { WIPED = 0 }
+    read8(p + 100) == 0
+}
+
+/// TLB を全部消す（全 PCID・グローバルを含む）：CR4.PGE を切り替える
+fn flush_all() {
+    let c4 = cpu.read_cr4()
+    cpu.write_cr4(c4 ^ 0x80)
+    cpu.write_cr4(c4)
+}
+
+/// 窓に鍵用のページ pa をマップし、その仮想アドレスを返す（関数ポインタは使わない：カーネルに間接分岐を作らない）
+fn map_window(pa: u64) -> u64 {
+    // SAFETY: 起動時に書かれた値を読む。ビッグカーネルロックの内側でだけ呼ぶ
+    let (pte, wva) = unsafe { (WINDOW_PTE, WINDOW_VA) }
+    // P | W | NX
+    phys.wr64(pte, (pa & !0xFFF) | 3 | (1u64 << 63))
+    cpu.invlpg(wva)
+    wva
+}
+
+/// 窓を外し、TLB を全部消す（他の PCID に古い項目を残さない）
+fn unmap_window() {
+    // SAFETY: 同上
+    let (pte, wva) = unsafe { (WINDOW_PTE, WINDOW_VA) }
+    phys.wr64(pte, 0)
+    cpu.invlpg(wva)
+    flush_all()
+}
+
+fn window_on() -> bool {
+    // SAFETY: 起動時に書かれる
+    unsafe { WINDOW_PTE != 0 }
+}
+
+/// 鍵用のページ [pa, pa + len) を 0 で埋める（len は 4 KiB の倍数）
+pub fn wipe(pa: u64, len: u64) {
+    let mut p = pa & !0xFFF
+    while p < pa + len {
+        if !window_on() { phys.zero(p, 4096) } else {
+            let w = map_window(p)
+            let mut i: u64 = 0
+            while i < 4096 {
+                // SAFETY: w は窓にマップした 4 KiB のページ
+                unsafe { *((w + i) as *mut u64) = 0 }
+                i += 8
+            }
+            unmap_window()
+        }
+        // SAFETY: ビッグカーネルロックの内側
+        unsafe { WIPED += 1 }
+        p += 4096
+    }
+}
+
+/// 鍵用のページ pa の先頭に、物理アドレス src の len バイト（≤ 4096）を写す（起動時に機械の秘密を置く）
+pub fn write_from(pa: u64, src: u64, len: u64) {
+    let n = if len > 4096 { 4096 } else { len }
+    if !window_on() { phys.copy(pa, src, n); return }
+    let w = map_window(pa)
+    let mut i: u64 = 0
+    while i < n {
+        // SAFETY: w は窓にマップした 4 KiB のページ、src は物理メモリの写像の中（呼出し元が検査済み）
+        unsafe { *((w + i) as *mut u8) = phys.rd8(src + i) }
+        i += 1
+    }
+    unmap_window()
+}
+
+/// 鍵用のページ pa の先頭 len バイトを読む（試験用：0 で埋められたかを確かめる）
+pub fn read8(pa: u64) -> u8 {
+    if !window_on() { return phys.rd8(pa) }
+    let w = map_window(pa & !0xFFF)
+    // SAFETY: w は窓にマップした 4 KiB のページ
+    let v = unsafe { *((w + (pa & 0xFFF)) as *const u8) }
+    unmap_window()
+    v
+}
+
+/// 試験用：領域を設定する（ホスト上の単体テスト。窓は使わず写像で書く）
+pub fn test_set(pa: u64) {
+    // SAFETY: 単体テストは単一スレッド
+    unsafe {
+        BASE = pa
+        WINDOW_PTE = 0
+        WIPED = 0
+    }
+}

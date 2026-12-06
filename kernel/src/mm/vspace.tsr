@@ -7,6 +7,7 @@ use kura_kernel.arch.cpu
 use kura_kernel.arch.smp
 use kura_abi
 use kura_kernel.arch.iommu
+use kura_kernel.mm.keymem
 
 pub const PTE_P: u64 = 1
 pub const PTE_W: u64 = 2
@@ -118,6 +119,8 @@ pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm: u64) -> u64 {
     if vaddr < kura_abi.USER_MIN || vaddr > kura_abi.USER_MAX - (size - 1) { return kura_abi.E_RANGE }
     if perm > kura_abi.MAP_RX { return kura_abi.E_INVALID_ARGUMENT }
     if perm == kura_abi.MAP_RX && !f.has(kura_abi.R_EXECUTE) { return kura_abi.E_PERMISSION_DENIED }
+    // 鍵用の Frame は実行可でマップしない（SR-10）
+    if perm == kura_abi.MAP_RX && keymem.contains(f.obj()) { return kura_abi.E_PERMISSION_DENIED }
     if perm == kura_abi.MAP_RW && !f.has(kura_abi.R_WRITE) { return kura_abi.E_PERMISSION_DENIED }
     if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
     if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 { return kura_abi.E_INVALID_CAPABILITY }

@@ -39,6 +39,8 @@ pub struct Server {
     pub dma_kib: u64
     /// 機械の秘密を渡す（鍵管理サーバだけ）
     pub machine_key: bool
+    /// 鍵用のメモリ（SR-10）：KiB。0 でなければスタックも鍵用のメモリに置く
+    pub key_kib: u64
     /// TPM のレジスタ（locality 0）を渡す（TPM サーバだけ）
     pub tpm: bool
     pub caps: [MAX_CAPS]CapSpec
@@ -52,7 +54,7 @@ pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes()
 pub fn empty_server() -> Server {
     Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, core: 0,
-        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(), pci_vendor: 0, pci_device: 0, dma_kib: 0, machine_key: false, tpm: false,
+        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(), pci_vendor: 0, pci_device: 0, dma_kib: 0, machine_key: false, key_kib: 0, tpm: false,
         caps: [empty_cap(); 24], ncaps: 0, seen: 0,
     }
 }
@@ -243,6 +245,7 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
                 else if eq(k, "memory_mib") { s.memory_mib = x; s.seen |= 32 }
                 else if eq(k, "core") { s.core = x }
                 else if eq(k, "dma_kib") { if x > 256 { return Err(p.line) }; s.dma_kib = x }
+                else if eq(k, "key_kib") { if x > 256 { return Err(p.line) }; s.key_kib = x }
                 else { return Err(p.line) }
             }
             Val.Bool(x) => {

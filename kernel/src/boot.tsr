@@ -16,6 +16,7 @@ use kura_kernel.audit
 use kura_kernel.mm.numa
 use kura_kernel.console
 use kura_abi
+use kura_kernel.mm.keymem
 use kura_abi.{BootInfo, UntypedDesc}
 use kura_abi.boot
 use kura_abi.boot.Handoff
@@ -223,16 +224,24 @@ pub fn init(h: &Handoff) {
     }
     bi.root_cnode_bits = ROOT_CNODE_BITS as u8
     bi.tpm = h.tpm
-    // 機械の秘密を root task に渡し、Handoff の写しは消す（カーネルは使わない、SR-09）
+    // 鍵用のメモリ領域（SR-10）：鍵用の Untyped として root に渡す。機械の秘密は、そこから作った鍵用の Frame の先頭に窓を通して写し、
+    // Handoff の写しは消す（カーネルは使わない、SR-09。BootInfo にも書かない）
+    if keymem.base() != 0 {
+        let ks = cx.slot(kura_abi.SLOT_KEY_UNTYPED)
+        cte(ks).cap = untyped.untyped_cap(keymem.base(), keymem.BITS, false)
+        cdt.init_root(ks)
+        bi.key_bits = keymem.BITS
+    }
     if h.has_machine_key == 1 {
-        bi.has_machine_key = 1
         let hk = phys.pa_of(&h.machine_key as *const [32]u8 as u64)
-        let mut q: u64 = 0
-        while q < 32 {
-            bi.machine_key[q as usize] = phys.rd8(hk + q)
-            phys.wr8(hk + q, 0)
-            q += 1
+        if keymem.base() != 0 && untyped.retype(cx.slot(kura_abi.SLOT_KEY_UNTYPED), kura_abi.OBJ_FRAME, 12, &cx.root_cn, kura_abi.SLOT_MACHINE_KEY, 1) == kura_abi.OK {
+            keymem.write_from(cte(cx.slot(kura_abi.SLOT_MACHINE_KEY)).cap.obj(), hk, 32)
+            bi.has_machine_key = 1
+        } else {
+            console.puts("kura: no key memory for the machine key; encrypted storage is unavailable\n")
         }
+        let mut q: u64 = 0
+        while q < 32 { phys.wr8(hk + q, 0); q += 1 }
     }
     // PCI の構成空間（MCFG の最初の項目：+44 ベースアドレス、+54 開始バス、+55 終了バス）
     // IOMMU：有効にできたら、IOSpace の割当て権（制御用の IOSpace）を root に渡す（SR-03）
@@ -254,6 +263,8 @@ pub fn init(h: &Handoff) {
     bi.fixed_caps[5] = kura_abi.SLOT_BOOTINFO
     bi.fixed_caps[7] = SLOT_AUDIT_RING
     bi.fixed_caps[8] = SLOT_ROOT_SC
+    bi.fixed_caps[9] = kura_abi.SLOT_KEY_UNTYPED
+    bi.fixed_caps[10] = kura_abi.SLOT_MACHINE_KEY
     bi.tsc_hz = h.tsc_hz
     bi.random_seed = h.random_seed
     bi.ipc_buffer_vaddr = IPC_BUFFER_VA

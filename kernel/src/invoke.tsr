@@ -15,6 +15,7 @@ use kura_kernel.audit
 use kura_abi
 use kura_kernel.arch.iommu
 use kura_kernel.arch.smp
+use kura_kernel.mm.keymem
 
 /// 操作に必要な権限と、引数ワード数・追加ケイパビリティ数
 fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
@@ -161,6 +162,8 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
                 }
             } else { 0 }
             if a1 & 0xFFF != 0 { return kura_abi.E_ALIGNMENT }
+            // IPC バッファはカーネルが写像を通して読み書きするので、鍵用の Frame にはできない（SR-10）
+            if keymem.contains(cte(extra[2]).cap.obj()) { return kura_abi.E_ILLEGAL_OPERATION }
             if !cnode.install(extra[0], types.cte_pa(&tgt.cspace_root)) { return kura_abi.E_DELETE_FIRST }
             if !cnode.install(extra[1], types.cte_pa(&tgt.vspace_root)) { return kura_abi.E_DELETE_FIRST }
             if !cnode.install(extra[2], types.cte_pa(&tgt.ipc_buffer)) { return kura_abi.E_DELETE_FIRST }
@@ -301,6 +304,8 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         }
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_UNMAP) => vspace.unmap_frame(slot)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_GET_ADDRESS) => {
+            // 鍵用の Frame の物理アドレスは教えない（SR-10）
+            if keymem.contains(c.obj()) { return kura_abi.E_ILLEGAL_OPERATION }
             ipc.set_mr(t, 0, c.obj())
             t.ctx[ipc.RSI] = kura_abi.tag(0, 1, 0)
             kura_abi.OK
@@ -390,6 +395,8 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
             // デバイスの領域（他のデバイスの MMIO）へのマップは許さない
             if vspace.is_device_pa(f.obj()) { return kura_abi.E_INVALID_ARGUMENT }
+            // 鍵用の Frame はデバイスに見せない（SR-10）
+            if keymem.contains(f.obj()) { return kura_abi.E_ILLEGAL_OPERATION }
             if a0 & 0xFFF != 0 { return kura_abi.E_ALIGNMENT }
             if a0 >= kura_abi.IOS_WINDOW { return kura_abi.E_RANGE }
             if a1 > 1 { return kura_abi.E_INVALID_ARGUMENT }

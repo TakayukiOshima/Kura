@@ -13,17 +13,39 @@ fn rdrand() -> u64 {
     unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") }
 }
 
+/// 鍵を置く場所（SR-10）：鍵用のメモリ（KEY_VA + 4096、カーネルの写像の外で、このサーバが消えると 0 で埋まる）。
+/// 鍵用のメモリがなければ（ポリシーに key_kib がない）このサーバの静的な領域
+@derive(Clone, Copy)
+struct KeyStore {
+    keys: [4][32]u8
+    storage: [32]u8
+}
+
+static mut FALLBACK: KeyStore = KeyStore { keys: [[0; 32]; 4], storage: [0; 32] }
+
+fn store() -> &'static mut KeyStore {
+    let inf = server.info()
+    // SAFETY: key_pages > 0 なら KEY_VA + 4096 から key_pages ページ（≥ 4 KiB）を読み書き可でマップしてある。単一スレッド
+    unsafe { if inf.key_pages > 0 { &mut *((server.KEY_VA + 4096) as *mut KeyStore) } else { &mut FALLBACK } }
+}
+
+/// 機械の秘密（KEY_VA の読取専用の鍵用のページの先頭 32 バイト）
+fn machine_key() -> &'static [32]u8 {
+    // SAFETY: has_machine_key = 1 のときだけ呼ぶ。root が KEY_VA に機械の秘密の鍵用の Frame を読取専用でマップしてある
+    unsafe { &*(server.KEY_VA as *const [32]u8) }
+}
+
 @export
 extern "C" fn _start(info: u64) -> ! {
-    // 鍵（4 本）はこのサーバのメモリ内にのみ置く
-    let mut keys: [4][32]u8 = [[0; 32]; 4]
+    let st = store()
+    // 鍵（4 本）
     let mut k = 0
     while k < 4 {
         let mut i = 0
         while i < 4 {
             let v = rdrand()
             let mut j = 0
-            while j < 8 { keys[k][i * 8 + j] = (v >> (8 * j as u64)) as u8; j += 1 }
+            while j < 8 { st.keys[k][i * 8 + j] = (v >> (8 * j as u64)) as u8; j += 1 }
             i += 1
         }
         k += 1
@@ -31,8 +53,15 @@ extern "C" fn _start(info: u64) -> ! {
     // ストレージの鍵：機械の秘密から導く（再起動しても同じ。機械の秘密そのものは外へ出さない）
     let inf = server.info()
     let has_storage = inf.has_machine_key == 1
-    let storage = sha256.hmac(&inf.machine_key, "kura storage key v1".as_bytes())
+    if has_storage { st.storage = sha256.hmac(machine_key(), "kura storage key v1".as_bytes()) }
     io.puts(if has_storage { "keys: started (4 keys generated from RDRAND, storage key derived from the machine key)\n" } else { "keys: started (4 keys generated from RDRAND; no machine key, no storage key)\n" })
+    if inf.key_pages > 0 {
+        io.puts("keys: keys, the machine key and the stack are in key memory (")
+        io.dec(inf.key_pages * 4)
+        io.puts(if inf.key_stack == 1 { " KiB + stack, outside the kernel's physical map)\n" } else { " KiB, outside the kernel's physical map)\n" })
+    } else {
+        io.puts("keys: warning: no key memory; keys are in ordinary memory (SR-10 not met)\n")
+    }
     let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
     loop {
         let badge = r.badge()
@@ -63,7 +92,7 @@ extern "C" fn _start(info: u64) -> ! {
                     let mut d: [512]u8 = [0; 512]
                     let mut i: u64 = 0
                     while i < n { d[i as usize] = sys.get_byte(i); i += 1 }
-                    let mac = sha256.hmac(&keys[badge as usize], &d[0..n as usize])
+                    let mac = sha256.hmac(&store().keys[badge as usize], &d[0..n as usize])
                     sys.put_bytes(&mac)
                     len = sys.words_for(32)
                     [kura_abi.OK, 32, 0, 0]
@@ -75,7 +104,7 @@ extern "C" fn _start(info: u64) -> ! {
                     sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, kura_abi.KEYS_STORAGE_KEY, badge, 0])
                     [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
                 } else if !has_storage { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else {
-                    sys.put_bytes(&storage)
+                    sys.put_bytes(&store().storage)
                     len = sys.words_for(32)
                     [kura_abi.OK, 32, 0, 0]
                 }

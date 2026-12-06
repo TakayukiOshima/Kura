@@ -652,6 +652,58 @@ def host_http_test(report):
     report("PASS" if not fails else "FAIL " + ", ".join(fails))
 
 
+MEMDUMP = None  # BUILD/memdump.bin（test のとき：ktest が K-4 まで進んだら QMP でゲストの物理メモリを全部書き出す）
+
+
+def qmp_pmemsave(sock, path, size):
+    """QMP でゲストの物理メモリ [0, size) をファイルに書き出す"""
+    import json
+    import socket as so
+    c = so.socket(so.AF_UNIX, so.SOCK_STREAM)
+    c.connect(sock)
+    f = c.makefile("rw")
+    f.readline()
+    for cmd in ({"execute": "qmp_capabilities"}, {"execute": "pmemsave", "arguments": {"val": 0, "size": size, "filename": path}}):
+        f.write(json.dumps(cmd) + "\n")
+        f.flush()
+        while True:
+            r = json.loads(f.readline())
+            if "return" in r or "error" in r:
+                break
+    c.close()
+
+
+def key_check(out):
+    """SR-10：鍵用のメモリがあり（カーネルの自己検査・root の割当て・keys サーバ）、ゲストの物理メモリの中で機械の秘密が
+    鍵用の領域（カーネルが表示した 2 MiB）の外に残っていないか（ブートローダ・ファームウェアのバッファ・Handoff のコピーを含む）"""
+    m = re.search(r"kura: key memory: 2 MiB at (0x[0-9a-f]+)", out)
+    lines_ok = (m is not None and "kura: key memory self-test OK" in out and "root: key memory: " in out
+                and "keys: keys, the machine key and the stack are in key memory" in out and "SR-10 not met" not in out)
+    if not lines_ok:
+        print("KEY-CHECK: FAIL key memory is missing (kernel, root or keys server)")
+        return False
+    if MEMDUMP is None or not os.path.exists(MEMDUMP):
+        print("KEY-CHECK: FAIL no memory dump")
+        return False
+    base = int(m.group(1), 16)
+    mem = open(MEMDUMP, "rb").read()
+    key = machine_key()
+    hits = []
+    i = mem.find(key)
+    while i >= 0:
+        hits.append(i)
+        i = mem.find(key, i + 1)
+    outside = [h for h in hits if not (base <= h < base + (1 << 21))]
+    ok = len(hits) > 0 and not outside
+    for h in outside[:4]:
+        print("KEY-CHECK: copy at %#x: before %s after %s" % (h, mem[max(0, h - 48):h].hex(), mem[h + 32:h + 80].hex()))
+    if ok:
+        os.remove(MEMDUMP)
+    print("KEY-CHECK:", "PASS" if ok else "FAIL", "machine key found %d time(s) in guest memory, %d outside key memory (%s)%s"
+          % (len(hits), len(outside), m.group(1), "" if not outside else ": " + ", ".join(hex(h) for h in outside[:8])))
+    return ok
+
+
 def qemu(timeout=120, extra=(), mem="512", smp=None):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
@@ -662,6 +714,12 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + net_args() + list(extra)
     tpm_args, tpm_proc = start_swtpm()
     cmd += tpm_args
+    qmp_sock = os.path.join(BUILD, "qmp.sock")
+    if MEMDUMP is not None:
+        if os.path.exists(qmp_sock):
+            os.remove(qmp_sock)
+        cmd += ["-qmp", "unix:" + qmp_sock + ",server=on,wait=off"]
+    dumped = False
     if os.path.exists("/dev/kvm"):
         cmd[1:1] = ["-enable-kvm"]
     start_echo_servers()
@@ -690,6 +748,12 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
                 break
             out += b
             # ネットワークの試験（I-1 で一度デバイスを壊し、N-7 で直す）が終わってから要求を送る
+            if MEMDUMP is not None and not dumped and b"KTEST: KM-4" in out:
+                dumped = True
+                try:
+                    qmp_pmemsave(qmp_sock, MEMDUMP, int(mem.rstrip("GM")) << (30 if mem.endswith("G") else 20))
+                except Exception as ex:
+                    print("\nkura: memory dump failed: %s" % ex, flush=True)
             if not started and (b"HTTPD: listening" in out or NGINX_MODE) and b"KTEST: N-7" in out:
                 started = True
                 import threading
@@ -947,6 +1011,7 @@ def stage_loader_update(files, efi, version, corrupt=False):
 
 
 def main():
+    global MEMDUMP
     cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
     if cmd == "build":
         build()
@@ -959,6 +1024,7 @@ def main():
     elif cmd == "test":
         build()
         new_disk()
+        MEMDUMP = os.path.join(BUILD, "memdump.bin")
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         dc = disk_check()
         print("\n".join(dc))
@@ -970,7 +1036,8 @@ def main():
         ok = ("KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
-              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux") and msi_check(out))
+              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux") and msi_check(out)
+              and key_check(out))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "check-indirect":

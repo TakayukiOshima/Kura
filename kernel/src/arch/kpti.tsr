@@ -93,6 +93,13 @@ pub fn init(h: &Handoff, idt_va: u64, pa: u64) {
     console.puts(" pages) and the CPU entry area; global pages off\n")
 }
 
+/// 鍵用のメモリ領域の窓（SR-10）：CPU の入口の領域の PT の最後の項目（カーネル用の表だけ。ユーザ用の表にはない）
+pub const KEY_WINDOW_VA: u64 = CEA_BASE + 511 * 4096
+pub fn key_window_pte() -> u64 {
+    // SAFETY: 起動時に書かれる
+    unsafe { K_PT + 511 * 8 }
+}
+
 /// コア core の CPU の入口の領域を、物理ページ pa（3 ページ）でつなぐ
 pub fn map_core(core: u64, pa: u64) {
     let i = (core & 63) * 4

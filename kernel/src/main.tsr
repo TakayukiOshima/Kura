@@ -10,6 +10,7 @@ use kura_kernel.arch.mp
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
 use kura_kernel.mm.numa
+use kura_kernel.mm.keymem
 use kura_kernel.sched.sched as sch
 use kura_kernel.boot
 use kura_kernel.syscall
@@ -21,6 +22,36 @@ extern "C" {
 }
 
 /// カーネルのパニックは停止のみ（LR-06、詳細設計書 10.1）。原因をシリアルに出して止まる
+/// ファームウェアが起動中に使ったメモリ（MEM_FIRMWARE）を 0 で埋めて使用可にし、隣の使用可の領域とつなぐ（SR-10：
+/// ファームウェアのファイルのキャッシュなどに残った機械の秘密の写しを消す）。物理メモリの写像・カーネル自身のスタックは
+/// ローダの領域（MEM_LOADER）にあるので触らない
+fn scrub_firmware_memory(handoff: u64) {
+    // SAFETY: Handoff はブートローダが渡した 1 ページで、起動処理（単一コア）の間はカーネルだけが書く
+    let h = unsafe { &mut *(handoff as *mut Handoff) }
+    let mut total: u64 = 0
+    let mut n: usize = 0
+    let mut i: usize = 0
+    while i < h.mem_count as usize {
+        let mut r = h.mem[i]
+        if r.kind == hb.MEM_FIRMWARE {
+            phys.zero(r.base, r.len)
+            total += r.len
+            r.kind = hb.MEM_USABLE
+        }
+        if n > 0 && h.mem[n - 1].kind == r.kind && h.mem[n - 1].base + h.mem[n - 1].len == r.base {
+            h.mem[n - 1].len += r.len
+        } else {
+            h.mem[n] = r
+            n += 1
+        }
+        i += 1
+    }
+    h.mem_count = n as u64
+    console.puts("kura: zeroed ")
+    console.dec(total / 1024)
+    console.puts(" KiB of firmware boot memory before use\n")
+}
+
 @panic_handler
 fn kernel_panic(msg: &str, loc: &str) -> ! {
     // 全コアを止めてから原因を出す（詳細設計書 10.1）
@@ -51,6 +82,7 @@ extern "C" fn kura_main(handoff: u64) {
         vspace.KERNEL_PML4 = h.pml4_phys
         smp.KERNEL_CR3 = h.pml4_phys
     }
+    scrub_firmware_memory(handoff)
     console.kv("kernel", h.kernel_virt)
     console.kv("physmap", h.phys_offset)
     console.kv("tsc_mhz", h.tsc_hz / 1000000)
@@ -73,6 +105,20 @@ extern "C" fn kura_main(handoff: u64) {
     }
     cpu.write_cr3(kpml4)
     kura_kernel.arch.kpti.init(h, gdt.idt_va(), kpt)
+    // 鍵用のメモリ領域（SR-10）：2 MiB を切り出して 0 で埋め、物理メモリの写像から外す（AP を起こす前・PCID の前）
+    match numa.alloc_aligned(h, numa.ANY, keymem.SIZE, keymem.SIZE) {
+        Some(p) => {
+            if keymem.init(p, kpml4, kura_kernel.arch.kpti.key_window_pte(), kura_kernel.arch.kpti.KEY_WINDOW_VA) {
+                console.puts("kura: key memory: 2 MiB at ")
+                console.hex(p)
+                console.puts(", removed from the kernel's physical map\n")
+                console.puts(if keymem.self_test(kpml4) { "kura: key memory self-test OK\n" } else { "kura: key memory self-test FAILED\n" })
+            } else {
+                console.puts("kura: key memory: the physical map is not made of 2 MiB pages; no key memory\n")
+            }
+        }
+        None => console.puts("kura: key memory: no 2 MiB of free memory; no key memory\n")
+    }
     // Spectre v2 の対策と PCID：CPU の機能を調べて方針を決める（コアの設定で使う）
     kura_kernel.arch.spec.init()
     kura_kernel.arch.pcid.init()

@@ -26,6 +26,8 @@ fn slot_untyped(i: u64) -> u64 { 920 + i }
 fn slot_service(i: u64) -> u64 { 940 + i }
 /// サーバ i の Notification（自分では待ち、policy で許した他のサーバは signal できる）
 fn slot_ntfn(i: u64) -> u64 { 960 + i }
+/// サーバ i の鍵用の Untyped（鍵用の領域から切り出す、SR-10）
+fn slot_key(i: u64) -> u64 { 980 + i }
 /// サーバ i のオブジェクトを置くスロットの範囲（512 個ずつ）
 fn slot_base(i: u64) -> u64 { 1024 + 1024 * i }
 const SCRATCH_VA: u64 = 0x0000_5000_0000_0000
@@ -110,6 +112,11 @@ fn core_of(p: &Server) -> u64 { if p.core < bi().core_count as u64 { p.core } el
 /// サーバのメモリを置いたノード
 static mut MEM_NODE: [12]u64 = [0; 12]
 
+/// サーバ i に鍵用の Untyped（slot_key(i)）を作れたか
+static mut KEY_OK: [12]bool = [false; 12]
+/// 機械の秘密の Frame をマップしたサーバ（番号 + 1、0 ならなし）
+static mut MK_MAPPED: u64 = 0
+
 /// サーバの構築中の状態
 struct Builder {
     id: u64
@@ -128,6 +135,12 @@ impl Builder {
     fn make(&mut self, typ: u64, bits: u64) -> u64 {
         let s = self.take()
         check(inv.retype(self.ut, typ, bits, ROOT_CN, s, 1), "retype for a server")
+        s
+    }
+    /// 鍵用の Frame を 1 つ作る（サーバの鍵用の Untyped から。複製できないので、このスロットのものがそのままマップされる）
+    fn make_key(&mut self) -> u64 {
+        let s = self.take()
+        check(inv.retype(slot_key(self.id), kura_abi.OBJ_FRAME, 12, ROOT_CN, s, 1), "retype key memory for a server")
         s
     }
     /// Frame をサーバの空間にマップする（途中の表がなければ作る）
@@ -386,11 +399,28 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         ph_i += 1
     }
     // ---- スタック・IPC バッファ・起動情報 ----
+    // 鍵用のメモリ（policy の key_kib、SR-10）があれば、スタックもそこに置く（鍵から導いた一時的な値もカーネルの写像の外）
+    // SAFETY: root task は単一スレッド
+    let keyed = p.key_kib > 0 && unsafe { KEY_OK[i as usize] }
     let mut s: u64 = 0
     while s < STACK_PAGES {
-        let f = b.make(kura_abi.OBJ_FRAME, 12)
+        let f = if keyed { b.make_key() } else { b.make(kura_abi.OBJ_FRAME, 12) }
         b.map(f, STACK_TOP - (s + 1) * 4096, kura_abi.MAP_RW)
         s += 1
+    }
+    let key_pages = if keyed { (p.key_kib + 3) / 4 } else { 0 }
+    let mut kp: u64 = 0
+    while kp < key_pages {
+        let f = b.make_key()
+        b.map(f, server.KEY_VA + (kp + 1) * 4096, kura_abi.MAP_RW)
+        kp += 1
+    }
+    // 機械の秘密の鍵用の Frame（カーネルが作ったもの）は、root はマップせず、鍵管理サーバに読取専用で渡す
+    let mk = p.machine_key && bi().has_machine_key == 1
+    if mk {
+        b.map(kura_abi.SLOT_MACHINE_KEY, server.KEY_VA, kura_abi.MAP_R)
+        // SAFETY: root task は単一スレッド
+        unsafe { MK_MAPPED = i + 1 }
     }
     b.map(ipcbuf, sys.IPC_BUFFER_VA, kura_abi.MAP_RW)
     // SAFETY: INFO_PAGE は root だけが使う一時領域
@@ -420,9 +450,9 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.dma_pages = g.ndma
     info.dma_pa = g.dma_pa
     info.shm_pages = 0
-    info.has_machine_key = if p.machine_key { bi().has_machine_key } else { 0 }
-    let mut mk = 0
-    while mk < 32 { info.machine_key[mk] = if p.machine_key { bi().machine_key[mk] } else { 0 }; mk += 1 }
+    info.has_machine_key = if mk { 1 } else { 0 }
+    info.key_pages = key_pages
+    info.key_stack = if keyed { 1 } else { 0 }
     info.tpm = bi().tpm
     info.tpm_regs = if p.tpm && g.mmio { g.bar_va[0] } else { 0 }
     let mut q = 0
@@ -501,6 +531,12 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         // Linux 互換レイヤはアプリのメモリもここから作る（16 MiB）
         check(inv.retype(b.ut, kura_abi.OBJ_UNTYPED, if linux { 24 } else { 22 }, ROOT_CN, u, 1), "test untyped")
         check(inv.move_cap(cn, server.S_UNTYPED, ROOT_CN, u), "move test untyped")
+        // SAFETY: root task は単一スレッド
+        if unsafe { KEY_OK[i as usize] } {
+            let ku = b.take()
+            check(inv.retype(slot_key(i), kura_abi.OBJ_UNTYPED, 14, ROOT_CN, ku, 1), "test key untyped")
+            check(inv.move_cap(cn, server.S_KEY_UNTYPED, ROOT_CN, ku), "move test key untyped")
+        }
         check(inv.copy(cn, server.S_SCHED_CONTROL, ROOT_CN, bi().sched_control_start, kura_abi.R_ALL), "sched control")
         let mut k: u64 = 0
         while bi().sched_control_start + k < bi().sched_control_end {
@@ -572,6 +608,15 @@ fn destroy(i: u64) {
     // デバイスの DMA を止めてからメモリを戻す（IOMMU がないため、SR-03 の代わり）
     // SAFETY: root task は単一スレッド
     dev.bus_master(unsafe { &GRANTS[i as usize] }, false)
+    // 鍵用のメモリは VSpace が残っているうちに外して消す（カーネルが 0 で埋める、SR-10）。機械の秘密の Frame は外すだけで持ち続ける
+    // SAFETY: 同上
+    if unsafe { KEY_OK[i as usize] } { check(inv.revoke(ROOT_CN, slot_key(i)), "revoke server key memory") }
+    // SAFETY: 同上
+    if unsafe { MK_MAPPED } == i + 1 {
+        inv.frame_unmap(kura_abi.SLOT_MACHINE_KEY)
+        // SAFETY: 同上
+        unsafe { MK_MAPPED = 0 }
+    }
     check(inv.revoke(ROOT_CN, slot_untyped(i)), "revoke server untyped")
     let mut s = slot_base(i)
     while s < slot_base(i) + 1024 {
@@ -711,6 +756,25 @@ extern "C" fn _start(bootinfo: u64) -> ! {
                 io.puts("root: PCI device for ")
                 io.put_bytes(sp.name)
                 io.puts(" not found\n")
+            }
+        }
+        // 鍵用のメモリ（SR-10）：鍵のページとスタック（key_kib）、結合テスト用の 16 KiB（test_privileges）を鍵用の領域から切り出す
+        let kbytes = (if sp.key_kib > 0 { ((sp.key_kib + 3) / 4 + STACK_PAGES) * 4096 } else { 0 }) + (if sp.test_privileges { 32768 } else { 0 })
+        if kbytes > 0 {
+            let mut kb: u64 = 12
+            while (1u64 << kb) < kbytes { kb += 1 }
+            if b.key_bits != 0 && inv.retype(kura_abi.SLOT_KEY_UNTYPED, kura_abi.OBJ_UNTYPED, kb, ROOT_CN, slot_key(i), 1) == kura_abi.OK {
+                // SAFETY: root task は単一スレッド
+                unsafe { KEY_OK[i as usize] = true }
+                io.puts("root: key memory: ")
+                io.dec((1u64 << kb) / 1024)
+                io.puts(" KiB for ")
+                io.put_bytes(sp.name)
+                io.puts(if sp.key_kib > 0 { " (keys and stack, outside the kernel's physical map)\n" } else { " (tests)\n" })
+            } else {
+                io.puts("root: warning: no key memory for ")
+                io.put_bytes(sp.name)
+                io.puts(" (SR-10 not met)\n")
             }
         }
         // サーバのメモリは、サーバを動かすコアの NUMA ノードから取る（FR-10）

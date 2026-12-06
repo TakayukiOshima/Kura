@@ -19,6 +19,7 @@ use kura_abi.boot
 use kura_abi.tpm
 use kura_abi.tpm.Buf
 use kura_crypto.sha256
+use std.intrinsics
 
 const BS_LOCATE_PROTOCOL: u64 = 320
 const TCG2_GET_EVENT_LOG: u64 = 8
@@ -68,6 +69,16 @@ fn extend(pcr: &mut [32]u8, d: &[32]u8) {
     let mut i = 0
     while i < 32 { m[i] = pcr[i]; m[32 + i] = d[i]; i += 1 }
     *pcr = sha256.hash(&m)
+}
+
+/// 秘密を入れた入れ物を 0 で埋める（SR-10：機械の秘密の写しをブートローダのメモリに残さない）
+pub fn wipe(b: &mut []u8) {
+    let mut i = 0
+    while i < b.len() {
+        // SAFETY: b の中への 1 バイトの書込み（volatile：消える書込みとして省かれないように）
+        unsafe { intrinsics.volatile_store(&mut b[i] as *mut u8, 0) }
+        i += 1
+    }
 }
 
 impl Tpm {
@@ -191,6 +202,7 @@ impl Tpm {
                     if n != out.len() { 0xFFFF_FFFF } else {
                         let mut i = 0
                         while i < n { out[i] = self.r[at + i]; i += 1 }
+                        wipe(&mut self.r)
                         0
                     }
                 }
@@ -205,7 +217,9 @@ impl Tpm {
     pub fn nv_write_owner(&mut self, owner: &[]u8, index: u64, data: &[]u8) -> u64 {
         let mut c = Buf.new()
         tpm.nv_write_owner(&mut c, owner, index, data, 0)
-        self.run(&c)
+        let rc = self.run(&c)
+        wipe(&mut c.b)
+        rc
     }
 
     pub fn nv_write_lock_owner(&mut self, owner: &[]u8, index: u64) -> u64 {
@@ -436,6 +450,7 @@ pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) 
                         let mut f = boot.TPM_KEY_SEALED
                         if ensure_owner_auth(t, &auth) { f |= boot.TPM_OWNER_AUTH } else { serial.puts("KURA-BOOT: TPM: WARNING: the owner authorization is not Kura's\n") }
                         *out = kb
+                        wipe(&mut kb)
                         return (f, s)
                     }
                 }
@@ -464,6 +479,7 @@ pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) 
     let auth = owner_auth(&kb)
     if !ensure_owner_auth(t, &auth) {
         serial.puts("KURA-BOOT: TPM: the owner authorization is already set and does not come from this machine key; clear the TPM to provision\n")
+        wipe(&mut kb)
         return (if from_file { 0 } else { boot.TPM_KEY_REFUSED }, 2)
     }
     // 書かれていない置き場（前の封印の途中で止まったもの）は消す
@@ -473,10 +489,12 @@ pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) 
         serial.puts("KURA-BOOT: TPM: sealing the machine key failed (rc ")
         serial.hex(rc)
         serial.puts(")\n")
+        wipe(&mut kb)
         return (if from_file { 0 } else { boot.TPM_KEY_REFUSED }, 2)
     }
     serial.puts(if from_file { "KURA-BOOT: TPM: machine key from \\kura\\machine.key sealed to PCR 0, 2, 4, 7, 8 in slot A (write-locked)\n" } else { "KURA-BOOT: TPM: new machine key from the TPM's RNG sealed to PCR 0, 2, 4, 7, 8 in slot A (write-locked)\n" })
     *out = kb
+    wipe(&mut kb)
     (boot.TPM_KEY_SEALED | boot.TPM_KEY_PROVISIONED | boot.TPM_OWNER_AUTH, 0)
 }
 

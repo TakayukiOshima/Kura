@@ -507,6 +507,7 @@ extern "C" fn _start(info: u64) -> ! {
         result("T-12-NGINX", hs[2] == 1 && hs[3] == 0 && log.0 >= 8, "nginx served the host's requests, logged them to /data and exited cleanly on SIGTERM")
     }
 
+    key_memory_tests()
     tpm_tests()
 
     // T-13（NUMA）：2 ノード以上のとき、自分のメモリ（root task が配った Untyped）が自分のコアのノードにある
@@ -534,6 +535,46 @@ extern "C" fn _start(info: u64) -> ! {
     io.dec(fails)
     io.puts(")\n")
     sys.halt(1)
+}
+
+const KEY_TEST_VA: u64 = 0x0000_6A00_0000_0000
+
+/// SR-10：鍵用のメモリ（root が渡した鍵用の Untyped、S_KEY_UNTYPED）
+fn key_memory_tests() {
+    let ku = server.S_KEY_UNTYPED
+    // KM-1：鍵用のメモリにはカーネルオブジェクトを置けない（カーネルの写像の外なので）
+    let e1 = inv.retype(ku, kura_abi.OBJ_ENDPOINT, 0, CN, slot(), 1)
+    result("KM-1", e1 == kura_abi.E_INVALID_ARGUMENT, "SR-10: kernel objects cannot be made from key memory (only 4 KiB frames and smaller key untypeds)")
+    // KM-2：鍵用の Frame は複製できない・物理アドレスを教えない・実行可でマップできない・IPC バッファにできない
+    let f = new_from(ku, kura_abi.OBJ_FRAME, 12)
+    let e2 = inv.copy(CN, slot(), CN, f, kura_abi.R_ALL)
+    let a = inv.frame_address(f)
+    let e3 = map(f, KEY_TEST_VA, kura_abi.MAP_RX)
+    let t = new_obj(kura_abi.OBJ_TCB, 0)
+    let e4 = inv.tcb_configure(t, 0, sys.ipc_buffer_va(7), CN, VS, f)
+    result("KM-2", e2 == kura_abi.E_ILLEGAL_OPERATION && a == 0 && e3 == kura_abi.E_PERMISSION_DENIED && e4 == kura_abi.E_ILLEGAL_OPERATION,
+        "SR-10: a key frame cannot be copied, give its physical address, be mapped executable or be an IPC buffer")
+    // KM-3：移動はでき、読み書きできるようにマップできる。作ったときは 0
+    let f2 = slot()
+    let em = inv.move_cap(CN, f2, CN, f)
+    let e5 = map(f2, KEY_TEST_VA, kura_abi.MAP_RW)
+    let z = rd(KEY_TEST_VA) == 0 && rd(KEY_TEST_VA + 4088) == 0
+    wr(KEY_TEST_VA, 0x5EC2_E7)
+    let ok3 = em == kura_abi.OK && e5 == kura_abi.OK && z && rd(KEY_TEST_VA) == 0x5EC2_E7
+    inv.frame_unmap(f2)
+    result("KM-3", ok3, "SR-10: a key frame can be moved and mapped read/write, and starts zeroed")
+    // KM-4：鍵用の小さい Untyped を Revoke して作り直すと、前の内容は残っていない
+    let sub = new_from(ku, kura_abi.OBJ_UNTYPED, 12)
+    let g = new_from(sub, kura_abi.OBJ_FRAME, 12)
+    map(g, KEY_TEST_VA, kura_abi.MAP_RW)
+    wr(KEY_TEST_VA + 8, 0xDEAD_BEEF)
+    inv.frame_unmap(g)
+    let er = inv.revoke(CN, sub)
+    let g2 = new_from(sub, kura_abi.OBJ_FRAME, 12)
+    map(g2, KEY_TEST_VA, kura_abi.MAP_RW)
+    let ok4 = er == kura_abi.OK && rd(KEY_TEST_VA + 8) == 0
+    inv.frame_unmap(g2)
+    result("KM-4", ok4, "SR-10: key memory is wiped when freed and reused")
 }
 
 /// SR-07・SR-08：計測ブート・鍵の封印・巻き戻しの検知（TPM があるとき）

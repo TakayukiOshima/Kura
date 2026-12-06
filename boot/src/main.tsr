@@ -287,7 +287,9 @@ fn verify(k: &[]u8, i: &[]u8, sig: &[]u8) -> u64 {
 
 fn efi_to_kind(t: u32) -> u64 {
     match t {
-        1 | 3 | 4 | 7 => boot.MEM_USABLE
+        // 1 = LoaderCode, 3・4 = BootServicesCode/Data：カーネルが 0 で埋めてから使う（SR-10）
+        1 | 3 | 4 => boot.MEM_FIRMWARE
+        7 => boot.MEM_USABLE
         2 => boot.MEM_LOADER
         9 | 10 => boot.MEM_ACPI
         11 | 12 => boot.MEM_MMIO

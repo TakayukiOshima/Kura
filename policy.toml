@@ -112,6 +112,8 @@ name = "keys"
 core = 3
 image = "keys.elf"
 machine_key = true
+# 鍵用のメモリ（SR-10）：鍵を置く 16 KiB と、スタック（64 KiB）をカーネルの写像の外の鍵用の領域に置く
+key_kib = 16
 priority = 140
 budget_us = 2000
 period_us = 10000

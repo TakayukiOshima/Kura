@@ -8,6 +8,7 @@ use kura_kernel.object.cdt
 use kura_kernel.object.cspace
 use kura_kernel.sched.sched
 use kura_abi
+use kura_kernel.mm.keymem
 
 // context の添字（entry.S と同じ）
 pub const RAX: usize = 0
@@ -160,7 +161,9 @@ pub fn transfer(sp: u64, rp: u64, badge: u64) {
             (Ok(src), Ok(cn)) => {
                 match cspace.index(&cte(cn).cap, ridx) {
                     Ok(dst) => {
-                        if cte(dst).cap.is_null() && cte(src).cap.typ() != kura_abi.OBJ_UNTYPED {
+                        // Untyped と鍵用の Frame（SR-10）は送れない
+                        let secret = cte(src).cap.typ() == kura_abi.OBJ_FRAME && keymem.contains(cte(src).cap.obj())
+                        if cte(dst).cap.is_null() && cte(src).cap.typ() != kura_abi.OBJ_UNTYPED && !secret {
                             let c = cte(src).cap.derive(kura_abi.R_ALL, None)
                             cte(dst).cap = c
                             if cdt.insert_child(src, dst) { sent_caps = 1 } else { cte(dst).cap = Cap.null() }
