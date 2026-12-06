@@ -65,9 +65,9 @@ pub struct ServerInfo {
     pub dma_pa: [64]u64
     /// 他のサーバの DMA 用メモリの共有（policy の kind = "shared"）：SHM_VA から shm_pages ページ
     pub shm_pages: u64
-    /// 機械の秘密（policy の machine_key = true のサーバ、つまり鍵管理サーバだけ。それ以外は 0）
+    /// 機械の秘密があるか（policy の machine_key = true のサーバ、つまり鍵管理サーバだけ）。秘密そのものは KEY_VA の
+    /// 鍵用のページ（読取専用）の先頭 32 バイトにあり、起動情報には書かない（SR-10）
     pub has_machine_key: u64
-    pub machine_key: [32]u8
     /// TPM の状態（kura_abi.boot.TPM_* の旗）。policy の tpm = true のサーバには、TPM のレジスタ（locality 0）が DEV_VA にある
     pub tpm: u64
     pub tpm_regs: u64
@@ -78,6 +78,9 @@ pub struct ServerInfo {
     pub ring_va: [8]u64
     pub ring_count: [8]u64
     pub ring_first: [8]u64
+    /// 鍵用のメモリ（policy の key_kib、SR-10）：KEY_VA + 4096 から key_pages ページ（読み書き可）。key_stack = 1 ならスタックも鍵用のメモリ
+    pub key_pages: u64
+    pub key_stack: u64
 }
 /// PCI デバイスの BAR をマップする位置（BAR i は DEV_VA + i × 1 MiB）
 pub const DEV_VA: u64 = 0x0000_7FFC_0000_0000
@@ -86,6 +89,11 @@ pub const DMA_VA: u64 = 0x0000_7FFB_0000_0000
 pub const SHM_VA: u64 = 0x0000_7FFA_0000_0000
 /// 共有リング（kura_abi.RING_BYTES ずつ並ぶ）
 pub const RING_VA: u64 = 0x0000_7FF9_0000_0000
+/// 鍵用のメモリ（SR-10）：先頭のページは機械の秘密（has_machine_key のときだけ、読取専用）、その後ろに key_pages ページ。
+/// 前後のページはマップしない（あふれた読み書きはフォールトになる）
+pub const KEY_VA: u64 = 0x0000_7FF8_0000_0000
+/// test_privileges のサーバだけ：鍵用の Untyped（16 KiB、結合テストで鍵用の Frame の規則を確かめる）
+pub const S_KEY_UNTYPED: u64 = 12
 pub const S_IRQ: u64 = 10
 pub const S_NTFN: u64 = 11
 

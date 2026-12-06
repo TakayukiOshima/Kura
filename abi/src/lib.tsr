@@ -201,7 +201,7 @@ pub const USER_MIN: u64 = 0x0000_0000_0010_0000
 pub const USER_MAX: u64 = 0x0000_7FFF_FFFF_FFFF
 
 // ---------------- BootInfo（8.1） ----------------
-pub const BOOTINFO_VERSION: u32 = 1
+pub const BOOTINFO_VERSION: u32 = 2
 pub const MAX_UNTYPED: usize = 192
 
 /// root task が最初から持つ固定スロット（8.1 fixed_caps）
@@ -212,6 +212,11 @@ pub const SLOT_IRQ_CONTROL: u64 = 3
 pub const SLOT_IPC_BUFFER: u64 = 4
 pub const SLOT_BOOTINFO: u64 = 5
 pub const SLOT_IO_SPACE: u64 = 6
+/// 鍵用のメモリ領域（SR-10）の Untyped（2 MiB。なければ空）。ここから作れるのは 4 KiB の Frame と鍵用の Untyped だけで、
+/// その Frame は複製・IPC での受渡し・DMA・物理アドレスの問い合わせ・実行可のマップ・IPC バッファへの使用ができず、作るときと消えるときに 0 で埋まる
+pub const SLOT_KEY_UNTYPED: u64 = 9
+/// 機械の秘密（32 バイト）を先頭に置いた鍵用の Frame（BootInfo.has_machine_key = 1 のときだけ）。root task はマップせず、鍵管理サーバに渡す
+pub const SLOT_MACHINE_KEY: u64 = 10
 /// 最初の空きスロット以降に、SchedControl・Untyped・initrd の Frame が並ぶ
 pub const FIRST_FREE_SLOT: u64 = 16
 
@@ -260,11 +265,12 @@ pub struct BootInfo {
     /// PCI の構成空間（ECAM、ACPI の MCFG）の物理アドレスと、最後のバス番号（なければ 0）
     pub pci_ecam: u64
     pub pci_bus_end: u64
-    /// 機械の秘密（Handoff から写す。root task は policy の machine_key = true のサーバにだけ渡す）
+    /// 機械の秘密があるか。秘密そのものはカーネルが鍵用の Frame（SLOT_MACHINE_KEY）に置き、BootInfo には書かない（SR-10）
     pub has_machine_key: u64
-    pub machine_key: [32]u8
     /// TPM の状態（kura_abi.boot.TPM_* の旗。ブートローダが決める）
     pub tpm: u64
+    /// 鍵用のメモリ領域の大きさ（2 の何乗バイトか。0 ならなし、SR-10）
+    pub key_bits: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------

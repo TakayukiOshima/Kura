@@ -3,6 +3,7 @@
 
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
+use kura_kernel.mm.keymem
 use kura_kernel.object.types
 use kura_kernel.object.types.{Cap, cte, tcb}
 use kura_kernel.object.cdt
@@ -93,6 +94,8 @@ fn finalize(slot: u64) {
             clear_embedded(types.cte_pa(&t.fault_handler))
         }
         kura_abi.OBJ_ENDPOINT => ipc.cancel_all(obj, now())
+        // 鍵用の Frame：最後の（唯一の）ケイパビリティが消えたら 0 で埋める（解放したメモリに鍵を残さない、SR-10）
+        kura_abi.OBJ_FRAME => if keymem.contains(obj) { keymem.wipe(obj, 1u64 << cte(slot).cap.size_bits()) }
         kura_abi.OBJ_IO_SPACE => {
             // 割り当てたデバイスのコンテキストを消す（以後そのデバイスの DMA は拒否される）
             let w = cte(slot).cap.w1
@@ -217,6 +220,8 @@ pub fn copy(src: u64, dst: u64, rights: u64, badge: Option[u64]) -> u64 {
     if t == kura_abi.OBJ_UNTYPED || t == kura_abi.OBJ_REPLY || t == kura_abi.OBJ_IRQ_CONTROL {
         return kura_abi.E_ILLEGAL_OPERATION
     }
+    // 鍵用の Frame は複製できない（マップは同時に 1 か所、持ち主は 1 つ、SR-10）
+    if t == kura_abi.OBJ_FRAME && keymem.contains(s.obj()) { return kura_abi.E_ILLEGAL_OPERATION }
     let mut c = s.derive(rights, badge)
     // CNode の Mint は badge の代わりにガード（63:58 長さ、57:0 値）を設定する
     if t == kura_abi.OBJ_CNODE {

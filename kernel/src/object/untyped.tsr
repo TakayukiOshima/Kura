@@ -4,6 +4,7 @@
 
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
+use kura_kernel.mm.keymem
 use kura_kernel.object.types
 use kura_kernel.object.types.{Cap, cte, tcb}
 use kura_kernel.object.cdt
@@ -33,7 +34,10 @@ pub fn plan(parent_size_bits: u64, wm: u64, obj_bits: u64, count: u64) -> Result
 
 /// 新しいオブジェクトの初期化と、そのケイパビリティ
 fn init_object(t: u64, pa: u64, size_bits: u64, obj_bits: u64, device: bool, next_id: u64) -> Cap {
-    if !device { phys.zero(pa, 1u64 << obj_bits) }
+    // 鍵用の領域はカーネルの写像にないので窓を通して消す。鍵用の Untyped の子の Untyped は、Frame を作るときに消すので触らない（SR-10）
+    if keymem.contains(pa) {
+        if t == kura_abi.OBJ_FRAME { keymem.wipe(pa, 1u64 << obj_bits) }
+    } else if !device { phys.zero(pa, 1u64 << obj_bits) }
     match t {
         kura_abi.OBJ_UNTYPED => untyped_cap(pa, size_bits, device)
         kura_abi.OBJ_CNODE => Cap.new(t, kura_abi.R_ALL, size_bits, pa, 0)
@@ -78,6 +82,8 @@ pub fn retype(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_in
     if t == kura_abi.OBJ_FRAME && size_bits != 12 && size_bits != 21 { return kura_abi.E_INVALID_ARGUMENT }
     // デバイス領域からは Frame と（より小さい）デバイス Untyped しか作れない（通常メモリとして使わせない、基本設計書 5.1）
     if device && t != kura_abi.OBJ_FRAME && t != kura_abi.OBJ_UNTYPED { return kura_abi.E_INVALID_ARGUMENT }
+    // 鍵用の Untyped からは 4 KiB の Frame と鍵用の Untyped だけ（カーネルオブジェクトはカーネルが読み書きできない場所に置けない、SR-10）
+    if keymem.contains(u.obj()) && !((t == kura_abi.OBJ_FRAME && size_bits == 12) || t == kura_abi.OBJ_UNTYPED) { return kura_abi.E_INVALID_ARGUMENT }
     if count == 0 || count > 4096 { return kura_abi.E_RANGE }
     if dst_cnode.typ() != kura_abi.OBJ_CNODE { return kura_abi.E_INVALID_CAPABILITY }
     let slots: u64 = 1u64 << dst_cnode.size_bits()
