@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Kura の CI（NR-03）。GitHub Actions（.github/workflows/ci.yml）と手元の両方で同じものを動かす。
-#   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号。ファジング 3 種を含む）と unsafe の監査
+#   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号。ファジング 3 種を含む）、カーネルに間接分岐がないことの検査と unsafe の監査
 #   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・TPM の封印と巻き戻し・ブートローダの更新・nginx・1 コア・2 コア）
 #   tools/ci.sh fuzz         QEMU でのファジング（カーネル・IPC・サーバと Linux 互換レイヤ）
 #   tools/ci.sh all          全部
@@ -24,6 +24,8 @@ unit() {
         echo "== tsr test: $p"
         (cd "$KURA/$p" && "$TSR" test)
     done
+    echo "== kernel: no indirect branches (retpoline, Spectre v2)"
+    python3 tools/kura.py check-indirect
     echo "== tsr audit: every unsafe site has a SAFETY comment"
     local bad=0
     for p in $PACKAGES; do

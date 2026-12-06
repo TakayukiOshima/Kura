@@ -80,6 +80,9 @@ pub fn init_core(i: u64) {
         let kstack_top = kstack_top(i)
         let tramp = base + 4096
         let ist_top = base + 0x3000
+        // 入口のページの +16・+24：CR3 の切替えで足す値（PCID を使い始めるまで 0、pcid.tsr）
+        *((base + 16) as *mut u64) = 0
+        *((base + 24) as *mut u64) = 0
         let p = percpu(i)
         p.self_ptr = base
         p.kstack_top = kstack_top
@@ -125,6 +128,7 @@ pub fn init_core(i: u64) {
         cpu.wrmsr(0xC000_0084, 0x4_7700)
     }
     enable_protections()
+    kura_kernel.arch.spec.init_core()
 }
 
 /// CR0.WP、CR4 の SMEP・SMAP・UMIP・OSFXSR（SR-04）。CPU が持たない機能は飛ばして報告する

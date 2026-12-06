@@ -46,6 +46,7 @@ fn init_object(t: u64, pa: u64, size_bits: u64, obj_bits: u64, device: bool, nex
         kura_abi.OBJ_VSPACE => {
             vspace.init_vspace(pa)
             let asid = vspace.asid_alloc(pa)
+            kura_kernel.arch.pcid.new_vspace(asid)
             Cap.new(t, kura_abi.R_ALL, 0, pa, asid)
         }
         kura_abi.OBJ_FRAME => Cap.new(t, kura_abi.R_ALL, size_bits, pa, 0)

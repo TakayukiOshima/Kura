@@ -15,7 +15,7 @@ QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
 
 署名鍵（開発用）は keys/dev_ed25519.pem に作る（リポジトリには入れない）。公開鍵はブートローダに埋め込む。
 """
-import hashlib, os, struct, subprocess, sys, shutil, time
+import hashlib, os, re, struct, subprocess, sys, shutil, time
 
 KURA = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(KURA)
@@ -211,6 +211,23 @@ def fuzz_policy(text):
     j = text.rfind("\n# ", 0, i)
     head = text[:j if j > 0 and "[[server]]" not in text[j:i] else i]
     return head.replace('linux_app = "hello-linux"', 'linux_app = "fuzz-linux"') + FUZZ_SERVER
+
+
+def indirect_branches(elf):
+    """カーネルの間接分岐（call *・jmp *）を数える（Spectre v2、SR-06：retpoline でビルドし、間接分岐を置かない）"""
+    tool = shutil.which("objdump") or shutil.which("llvm-objdump")
+    if tool is None:
+        sys.exit("kura: objdump not found (needed to check the kernel for indirect branches)")
+    out = subprocess.run([tool, "-d", "--no-show-raw-insn", elf], capture_output=True, text=True, check=True).stdout
+    return [l.strip() for l in out.splitlines() if re.search(r"\b(call|jmp)q?\s+\*", l)]
+
+
+def check_indirect(elf):
+    found = indirect_branches(elf)
+    if found:
+        print("\n".join(found[:20]))
+        return "INDIRECT-CHECK: FAIL %d indirect branch(es) in the kernel" % len(found)
+    return "INDIRECT-CHECK: PASS no indirect call or jmp in the kernel (retpoline build, Spectre v2)"
 
 
 def build(tamper=False, fuzz=False, nginx=False):
@@ -931,11 +948,19 @@ def main():
         if use_tpm():
             dc += pcr9_check(out)
             print(dc[-1])
+        ic = check_indirect(os.path.join(BUILD, "esp", "kura", "kernel.elf"))
+        print(ic)
         ok = ("KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
+              and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
               and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
+    elif cmd == "check-indirect":
+        elf = os.path.join(build_pkg("kernel"), "kura_kernel")
+        r = check_indirect(elf)
+        print(r)
+        sys.exit(0 if "PASS" in r else 1)
     elif cmd == "test-numa":
         build()
         new_disk()

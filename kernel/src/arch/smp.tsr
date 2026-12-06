@@ -92,11 +92,11 @@ pub fn service() {
         // SAFETY: DUMMY はこのコアだけが使う。KERNEL_CR3 は有効な最上位ページテーブル
         unsafe {
             gdt.percpu(me).current_tcb = &DUMMY[(me & 63) as usize] as *const [32]u64 as u64
-            cpu.write_cr3(KERNEL_CR3)
+            kura_kernel.arch.pcid.load_kernel(me, KERNEL_CR3)
             CUR_VS[(me & 63) as usize] = 0
         }
     } else if bits & REQ_FLUSH != 0 {
-        cpu.write_cr3(cpu.read_cr3())
+        kura_kernel.arch.pcid.remote_flush(me)
     }
     // SAFETY: 同上（処理したビットだけを下ろす）
     unsafe { intrinsics.atomic_fetch_and[u64, 3](req(me), !bits) }

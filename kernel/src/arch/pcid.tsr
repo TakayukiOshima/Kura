@@ -1,0 +1,216 @@
+//! PCID（TLB の項目をアドレス空間ごとに分け、KPTI の CR3 の切替えで TLB を消さずに済ませる、SR-06）。
+//!
+//! コアごとに 6 つの PCID（1〜6）を VSpace に貸す（Linux と同じ方式）。カーネル用の表は PCID n、ユーザ用の表は n | 0x800。
+//! カーネルだけの表（KERNEL_CR3、アイドル中）は PCID 0。入口・出口の CR3 の切替え（entry.S）は、ビット 12（表）と
+//! ビット 11（PCID）を同時に切り替え、ビット 63（TLB を消さない）を立てる。
+//!
+//! TLB の古い項目を残さないために：
+//! - VSpace ごとに世代（全体で単調に増える数）を持つ。作ったときと、マップを外す・表を外すたびに新しい世代にする。
+//! - コアは貸した PCID ごとに（VSpace、世代）を覚え、載せるときに世代が違えば TLB を消して載せる（カーネル用の PCID は
+//!   CR3 の書込みで、ユーザ用の PCID はユーザへ戻るときにビット 63 を立てずに書いて消す）。
+//! - 外したコア自身はその場で invlpg（または全体の消去）を行い、その VSpace を載せている他のコアには従来どおり要求を送る。
+//!   載せていないコアは、次に載せるときに世代の違いで消す。VSpace を作り直して同じ物理アドレスや ASID を使っても、
+//!   世代が新しくなるので古い項目は使われない。
+//! カーネルの半分のマップは起動後に変えない（変えるとき、すべての PCID の項目を消す必要がある）。
+
+use kura_kernel.arch.cpu
+use kura_kernel.arch.gdt
+use kura_kernel.arch.kpti
+use kura_kernel.console
+
+pub const NSLOTS: u64 = 6
+pub const NOFLUSH: u64 = 1 << 63
+pub const USER_PCID: u64 = 0x800
+/// 入口のページ（両方の表にある）の中の欄：+16 入口でカーネル用の表へ切り替えるときに CR3 に足す値、
+/// +24 出口でユーザ用の表へ切り替えるときに足す値（0 ならユーザ用の PCID の TLB を消す）。entry.S と一致させる
+const E_KNOFLUSH: u64 = 16
+const E_UNOFLUSH: u64 = 24
+
+static mut AVAILABLE: bool = false
+/// コアごとに PCID を使っているか（CR4.PCIDE を立てたか）
+static mut CORE_ON: [64]bool = [false; 64]
+static mut GEN: u64 = 0
+/// ASID ごとの世代
+static mut VS_GEN: [4096]u64 = [0; 4096]
+static mut SLOT_VS: [64][6]u64 = [[0; 6]; 64]
+static mut SLOT_GEN: [64][6]u64 = [[0; 6]; 64]
+static mut SLOT_ASID: [64][6]u64 = [[0; 6]; 64]
+static mut NEXT: [64]u64 = [0; 64]
+/// いま載せている PCID（1〜6、0 はカーネルだけの表）
+static mut CUR: [64]u64 = [0; 64]
+/// ユーザ用の PCID の TLB を消す必要がある PCID（ビット i が PCID i + 1）
+static mut USER_STALE: [64]u64 = [0; 64]
+/// 統計：TLB を消さずに載せた回数と、消して載せた回数
+pub static mut HITS: [64]u64 = [0; 64]
+pub static mut MISSES: [64]u64 = [0; 64]
+
+fn c6(core: u64) -> usize { (core & 63) as usize }
+
+/// CPU が PCID を持つか調べる（BSP で一度）
+pub fn init() {
+    let (_, _, c1, _) = cpu.cpuid(1, 0)
+    // SAFETY: 起動処理
+    unsafe { AVAILABLE = (c1 >> 17) & 1 == 1 }
+    if (c1 >> 17) & 1 == 1 {
+        console.puts("kura: PCID on: 6 address spaces per core keep their TLB entries across switches (kernel and user tables tagged separately)\n")
+    } else {
+        console.puts("kura: PCID not available: every CR3 switch flushes the TLB\n")
+    }
+}
+
+pub fn available() -> bool {
+    // SAFETY: 起動時に一度だけ書かれる
+    unsafe { AVAILABLE }
+}
+
+pub fn on(core: u64) -> bool {
+    // SAFETY: コアごとの欄を自分だけが書く
+    unsafe { CORE_ON[c6(core)] }
+}
+
+/// このコアで PCID を使い始める。CR3 はカーネルだけの表（PCID 0）で、カーネルの半分のマップが確定した後に呼ぶ
+pub fn enable_core(core: u64, kernel_cr3: u64) {
+    if !available() { return }
+    cpu.write_cr4(cpu.read_cr4() | (1 << 17))
+    // PCID 0 に残っている項目（起動時の恒等写像など）を消す
+    cpu.write_cr3(kernel_cr3)
+    let e = kpti.cea(core)
+    // SAFETY: 入口のページはこのコアのもので、カーネルの表に書込み可でマップされている
+    unsafe {
+        *((e + E_KNOFLUSH) as *mut u64) = NOFLUSH
+        *((e + E_UNOFLUSH) as *mut u64) = NOFLUSH
+        CORE_ON[c6(core)] = true
+        CUR[c6(core)] = 0
+    }
+}
+
+fn next_gen() -> u64 {
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        GEN += 1
+        GEN
+    }
+}
+
+/// VSpace を作った（ASID を割り当てた）：新しい世代にする
+pub fn new_vspace(asid: u64) {
+    // SAFETY: 同上
+    if asid > 0 && asid < 4096 { unsafe { VS_GEN[asid as usize] = next_gen() } }
+}
+
+/// カーネルだけの表（PCID 0）を載せる
+pub fn load_kernel(core: u64, kernel_cr3: u64) {
+    if !on(core) {
+        cpu.write_cr3(kernel_cr3)
+        return
+    }
+    cpu.write_cr3(kernel_cr3 | NOFLUSH)
+    // SAFETY: コアごとの欄を自分だけが書く
+    unsafe { CUR[c6(core)] = 0 }
+}
+
+/// VSpace pml4（ASID asid）のカーネル用の表を載せる。貸している PCID の世代が新しければ TLB を消さずに載せる
+pub fn load(core: u64, pml4: u64, asid: u64) {
+    cpu.write_cr3(choose(core, pml4, asid))
+}
+
+/// load が CR3 に書く値を決め、PCID の貸し借りを記録する（単体テストはこれを直接確かめる）
+pub fn choose(core: u64, pml4: u64, asid: u64) -> u64 {
+    if !on(core) || asid == 0 || asid >= 4096 { return pml4 }
+    let c = c6(core)
+    let mut v: u64 = 0
+    // SAFETY: コアごとの欄を自分だけが書く（ビッグカーネルロックの内側）。VS_GEN はロックの内側で書かれる
+    unsafe {
+        let g = VS_GEN[asid as usize]
+        let mut i: usize = 0
+        while i < 6 && SLOT_VS[c][i] != pml4 { i += 1 }
+        if i < 6 && SLOT_GEN[c][i] == g && SLOT_ASID[c][i] == asid {
+            v = pml4 | (i as u64 + 1) | NOFLUSH
+            HITS[c] += 1
+        } else {
+            if i == 6 {
+                i = NEXT[c] as usize
+                NEXT[c] = (NEXT[c] + 1) % NSLOTS
+            }
+            SLOT_VS[c][i] = pml4
+            SLOT_GEN[c][i] = g
+            SLOT_ASID[c][i] = asid
+            USER_STALE[c] |= 1u64 << i
+            // ビット 63 を立てずに書く：この PCID（カーネル用）の項目を消す
+            v = pml4 | (i as u64 + 1)
+            MISSES[c] += 1
+        }
+        CUR[c] = i as u64 + 1
+    }
+    v
+}
+
+/// VSpace（ASID asid）のマップを変えた：世代を新しくし、このコアが載せていれば va（whole なら全体）の TLB を消す
+pub fn flush_local(core: u64, asid: u64, loaded: bool, va: u64, whole: bool) {
+    if asid > 0 && asid < 4096 {
+        // SAFETY: ビッグカーネルロックの内側
+        unsafe { VS_GEN[asid as usize] = next_gen() }
+    }
+    if !loaded { return }
+    // SAFETY: 起動時に書かれる（ホストの単体テストでは CR3 に触れない）
+    if unsafe { kura_kernel.mm.vspace.ON_HW } {
+        if whole { cpu.write_cr3(cpu.read_cr3()) } else { cpu.invlpg(va) }
+    }
+    if on(core) { refresh_current(core) }
+}
+
+/// このコアで載せている PCID のカーネル用の項目を消した後に呼ぶ：世代を最新にし、ユーザ用の PCID も戻るときに消す
+pub fn refresh_current(core: u64) {
+    let c = c6(core)
+    // SAFETY: コアごとの欄を自分だけが書く。VS_GEN は要求を出したコアがロックの内側で書き終えている
+    unsafe {
+        let s = CUR[c]
+        if s == 0 { return }
+        let i = (s - 1) as usize
+        let a = SLOT_ASID[c][i]
+        if a < 4096 { SLOT_GEN[c][i] = VS_GEN[a as usize] }
+        USER_STALE[c] |= 1u64 << i
+    }
+}
+
+/// 他のコアからの TLB の消去の要求（smp.service）
+pub fn remote_flush(core: u64) {
+    // ビット 63 は読み出しでは 0：いまの PCID の項目を消す
+    cpu.write_cr3(cpu.read_cr3())
+    if on(core) { refresh_current(core) }
+}
+
+/// ユーザへ戻る直前：ユーザ用の PCID の TLB を消す必要があれば、出口で消すよう入口のページに書く
+pub fn before_return(core: u64) {
+    if !on(core) { return }
+    let v = user_noflush(core)
+    let e = kpti.cea(core)
+    // SAFETY: 入口のページはこのコアのもので、カーネルの表に書込み可でマップされている
+    unsafe { *((e + E_UNOFLUSH) as *mut u64) = v }
+}
+
+/// 出口でユーザ用の表へ切り替えるときに CR3 に足す値（NOFLUSH、またはユーザ用の PCID の TLB を消すなら 0）
+pub fn user_noflush(core: u64) -> u64 {
+    let c = c6(core)
+    // SAFETY: コアごとの欄を自分だけが書く
+    unsafe {
+        let s = CUR[c]
+        if s != 0 && USER_STALE[c] & (1u64 << (s - 1)) != 0 {
+            USER_STALE[c] &= !(1u64 << (s - 1))
+            return 0
+        }
+    }
+    NOFLUSH
+}
+
+/// 単体テスト用：CR3 と CR4 に触れずに、このコアで PCID を使っていることにする
+pub fn test_enable(core: u64) {
+    // SAFETY: テストは1件ずつ別プロセスで動く
+    unsafe { CORE_ON[c6(core)] = true }
+}
+
+/// 試験用：コア core のいま載せている PCID（0 はカーネルだけの表）
+pub fn current(core: u64) -> u64 {
+    // SAFETY: 読むだけ
+    unsafe { CUR[c6(core)] }
+}
