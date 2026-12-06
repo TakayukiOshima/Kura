@@ -860,7 +860,8 @@ fn net_tcp_loss_tests() {
     result("N-8", lset == kura_abi.OK && est && sent == total && got == total && same && dr1 > dr0 && fr1 > fr0 && oo1 > oo0,
         "64 KiB echoed intact over a link losing 1 in 8 segments (fast retransmit, NewReno, out-of-order queue)")
     // N-9：自分宛ての TCP（NIC を通さずに IP 層で折り返す）。両端とも Kura の TCP なので SACK・ウィンドウスケール・タイムスタンプを使う。
-    // 6 個に 1 個を落としながら 256 KiB を一方向に流し、SACK の範囲を受け取って抜けだけを送り直すこと
+    // 落としながら 256 KiB を一方向に流し、SACK の範囲を受け取って抜けだけを送り直すこと。わざとの損失は送るときと受けるときの両方で
+    // 12 個に 1 個なので、自分宛てでは 1 つのセグメントが約 16% 落ちる（6 個に 1 個では約 30% で、再送タイマの間隔が伸びて期限を越えることがあった）
     // SAFETY: T-06 で書いた値を読む
     let l = unsafe { L443 }
     let (_, sk0, _) = tcp_stats(1)
@@ -869,11 +870,11 @@ fn net_tcp_loss_tests() {
     let est9 = c9.mr(0) == kura_abi.OK && wait_poll(cs, kura_abi.NET_POLL_OUT | kura_abi.NET_POLL_ERR, 10000) & kura_abi.NET_POLL_OUT != 0
     let acc = if est9 { accept_wait(l, 10000) } else { None }
     // 損失は接続を確立して受け付けた後から（ハンドシェイクの再送は 1・2・4 秒と間が空き、受付の待ち時間を越えうる）
-    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [6, 0, 0, 0]);
+    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [12, 0, 0, 0]);
     let total9: u64 = 262144
     let t9 = sys.time_ns()
     let (s9, g9, same9) = match acc {
-        Some(ss) => oneway_xfer(cs, ss, total9, 30_000)
+        Some(ss) => oneway_xfer(cs, ss, total9, 60_000)
         None => (0, 0, false)
     }
     let dt9 = (sys.time_ns() - t9) / 1_000_000
@@ -1141,7 +1142,7 @@ fn net_ip_tests() {
     io.dec(rtt6)
     io.puts(" us\n")
     result("N-11", have6 && gh == 0xFEC0_0000_0000_0000 && gl != 0 && rtt6 != 0, "IPv6 SLAAC address from a router advertisement; ICMPv6 echo answered (neighbour discovery)")
-    // N-12：IPv6 の TCP（自分のグローバルアドレスへ。SACK 付きで 6 個に 1 個を落としながら 64 KiB）
+    // N-12：IPv6 の TCP（自分のグローバルアドレスへ。SACK 付きで、送受信それぞれ 12 個に 1 個を落としながら 64 KiB）
     // SAFETY: T-06 で書いた値を読む
     let l = unsafe { L443 }
     let (e12, cs) = if have6 {
@@ -1150,9 +1151,9 @@ fn net_ip_tests() {
     } else { (kura_abi.E_FAILED_LOOKUP, 0) }
     let est12 = e12 == kura_abi.OK && wait_poll(cs, kura_abi.NET_POLL_OUT | kura_abi.NET_POLL_ERR, 10000) & kura_abi.NET_POLL_OUT != 0
     let acc = if est12 { accept_wait(l, 10000) } else { None }
-    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [6, 0, 0, 0]);
+    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [12, 0, 0, 0]);
     let (s12, g12, same12) = match acc {
-        Some(ss) => oneway_xfer(cs, ss, 65536, 30_000)
+        Some(ss) => oneway_xfer(cs, ss, 65536, 60_000)
         None => (0, 0, false)
     }
     sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [0, 0, 0, 0]);
