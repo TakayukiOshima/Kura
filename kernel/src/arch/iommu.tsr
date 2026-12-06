@@ -3,6 +3,13 @@
 //! この時点ではどのデバイスにもコンテキストがないので、すべてのデバイスの DMA は拒否される（既定で全拒否）。
 //! IOSpace をデバイス（バス・デバイス・機能番号）に割り当てると、そのデバイスのコンテキストが IOSpace の第 2 段の
 //! ページテーブルを指す。IOSpace のアドレス空間（IOVA）は先頭 2 MiB（4 KiB のページ 512 枚）。
+//!
+//! 割込みの再マップ（装置が対応していれば）：デバイスの MSI は割込み再マップ表（IRT、256 項目）の番号だけを持つ「再マップ形式」で
+//! 出させ、表の項目（ベクタ・届け先のコア・送信元のデバイスの番号）はカーネルだけが書く。互換形式（アドレスにベクタと届け先を
+//! 直接書く形）の割込みは拒否する（CFI を立てない）。項目には送信元の検査（SVT = 1、バス・デバイス・機能の 16 ビットが一致）を
+//! 付けるので、ドライバが MSI-X の表を書き換えても・デバイスに 0xFEEx_xxxx への DMA をさせても、自分に割り当てた項目以外の
+//! 割込みは起こせない。IRT の項目のキャッシュの無効化は無効化キュー（QI）でしかできないため、再マップを使うときは
+//! コンテキスト・IOTLB の無効化もキューで行う
 
 use kura_kernel.mm.phys
 use kura_kernel.arch.acpi
@@ -24,6 +31,17 @@ const R_FSTS: u64 = 0x34
 const GCMD_TE: u64 = 1 << 31
 const GCMD_SRTP: u64 = 1 << 30
 const GCMD_WBF: u64 = 1 << 27
+const GCMD_QIE: u64 = 1 << 26
+const GCMD_IRE: u64 = 1 << 25
+const GCMD_SIRTP: u64 = 1 << 24
+const GCMD_CFI: u64 = 1 << 23
+/// 立てたままにするビット（他は 1 回きりのコマンド）
+const GCMD_KEEP: u64 = GCMD_TE | GCMD_QIE | GCMD_IRE | GCMD_CFI
+const R_IQT: u64 = 0x88
+const R_IQA: u64 = 0x90
+const R_IRTA: u64 = 0xB8
+/// 割込み再マップ表の項目の数
+pub const IRT_N: u64 = 256
 
 static mut ON: bool = false
 /// ホスト上の単体テスト：レジスタに触らず、表の操作だけを確かめる
@@ -42,6 +60,17 @@ static mut ROOT_TBL: [512]u64 = [0; 512]
 @align(4096)
 static mut CTX0: [512]u64 = [0; 512]
 
+/// 割込み再マップ表（16 バイト × 256）と無効化キュー（16 バイト × 256）、待ちの記述子が書く状態
+@align(4096)
+static mut IRT: [512]u64 = [0; 512]
+@align(4096)
+static mut IQ: [512]u64 = [0; 512]
+@align(64)
+static mut IQ_STATUS: [16]u32 = [0; 16]
+static mut IQ_TAIL: u64 = 0
+static mut QI_ON: bool = false
+static mut IR_ON: bool = false
+
 /// 割り当て済みの IOSpace（物理アドレス、0 なら空き）と世代（Frame のマップ情報が古くないかを確かめる）
 static mut SPACE_PA: [16]u64 = [0; 16]
 static mut SPACE_GEN: [16]u64 = [0; 16]
@@ -50,6 +79,12 @@ static mut SPACE_GEN: [16]u64 = [0; 16]
 pub static mut FAULTS: u64 = 0
 pub static mut LAST_FAULT_ADDR: u64 = 0
 pub static mut LAST_FAULT_INFO: u64 = 0
+
+/// 割込みの再マップが有効か
+pub fn ir_on() -> bool {
+    // SAFETY: 起動時に一度だけ書かれ、以後はビッグカーネルロックの内側で読む
+    unsafe { IR_ON }
+}
 
 pub fn on() -> bool {
     // SAFETY: 起動時に一度だけ書かれ、以後はビッグカーネルロックの内側で読む（この module の static mut はすべて同じ）
@@ -80,10 +115,40 @@ fn wait_sts(bit: u64, set: bool) -> bool {
 
 /// コマンドを出す（GCMD は一度に 1 つ。有効になっている他のビットは保つ）
 fn command(bit: u64) -> bool {
-    let keep = r32(R_GSTS) & (GCMD_TE)
+    let keep = r32(R_GSTS) & GCMD_KEEP
     w32(R_GCMD, keep | bit)
-    if bit == GCMD_SRTP || bit == GCMD_WBF { return wait_sts(bit, bit == GCMD_SRTP) }
+    if bit == GCMD_SRTP || bit == GCMD_SIRTP || bit == GCMD_WBF { return wait_sts(bit, bit != GCMD_WBF) }
     wait_sts(bit, true)
+}
+
+/// 無効化キューに記述子（lo・hi）を 1 つ積み、待ちの記述子で装置が処理し終えるのを待つ
+fn qi_submit(lo: u64, hi: u64) -> bool {
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）。IQ_STATUS は装置が DMA で書く
+    unsafe {
+        let t = IQ_TAIL
+        IQ[(t * 2) as usize] = lo
+        IQ[(t * 2 + 1) as usize] = hi
+        // 待ちの記述子：終わったら状態の語に 1 を書く（SW、bit 5。状態の値は 63:32）
+        let t2 = (t + 1) % 256
+        std.intrinsics.volatile_store(&mut IQ_STATUS[0] as *mut u32, 0)
+        IQ[(t2 * 2) as usize] = 0x5 | (1 << 5) | (1u64 << 32)
+        IQ[(t2 * 2 + 1) as usize] = kpa(&IQ_STATUS as *const [16]u32 as u64)
+        IQ_TAIL = (t2 + 1) % 256
+        w64(R_IQT, IQ_TAIL << 4)
+        let mut i = 0
+        while i < 10_000_000 {
+            if std.intrinsics.volatile_load(&IQ_STATUS[0] as *const u32) == 1 { return true }
+            i += 1
+        }
+        false
+    }
+}
+
+/// 割込み再マップ表の項目のキャッシュをすべて無効にする
+fn iec_flush() {
+    // SAFETY: 起動時に一度だけ書かれる
+    if unsafe { SIMULATED || !QI_ON } { return }
+    qi_submit(0x4, 0);
 }
 
 /// コンテキストのキャッシュと IOTLB をすべて無効にする
@@ -94,8 +159,14 @@ fn invalidate_all() {
     unsafe {
         // 書込みバッファの掃き出しが要る装置（CAP.RWBF）
         if CAPV & (1 << 4) != 0 {
-            w32(R_GCMD, (r32(R_GSTS) & GCMD_TE) | GCMD_WBF)
+            w32(R_GCMD, (r32(R_GSTS) & GCMD_KEEP) | GCMD_WBF)
             wait_sts(GCMD_WBF, false);
+        }
+        // キューを使っている間はレジスタでの無効化はできない：コンテキスト（全体）と IOTLB（全体、読み書きの排出付き）をキューで
+        if QI_ON {
+            qi_submit(0x1 | (1 << 4), 0);
+            qi_submit(0x2 | (1 << 4) | (1 << 6) | (1 << 7), 0);
+            return
         }
     }
     w64(R_CCMD, (1u64 << 63) | (1u64 << 61))
@@ -145,17 +216,90 @@ pub fn init(h: &Handoff) -> bool {
     if !command(GCMD_TE) { return false }
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     unsafe { ON = true }
+    let ir = init_ir()
     console.puts("kura: IOMMU (VT-d) at ")
     console.hex(base)
     console.puts(": DMA remapping on, ")
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     console.dec(unsafe { LEVELS })
     console.puts("-level tables, all devices blocked until assigned")
+    if ir { console.puts("; interrupt remapping on (256 entries, source-id checked, compatibility-format interrupts blocked)") } else { console.puts("; no interrupt remapping (device MSIs are not confined)") }
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     if unsafe { ECAPV } & 1 == 0 { console.puts(" (non-coherent walks: table updates need cache flushes)") }
     console.puts("\n")
     true
 }
+
+/// 無効化キューと割込みの再マップを有効にする（ECAP の QI（bit 1）と IR（bit 3）が要る）
+fn init_ir() -> bool {
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
+        if ECAPV & 0xA != 0xA { return false }
+        // キュー：4 KiB（QS = 0 で 256 項目）
+        IQ_TAIL = 0
+        w64(R_IQT, 0)
+        w64(R_IQA, kpa(&IQ as *const [512]u64 as u64))
+        if !command(GCMD_QIE) { return false }
+        QI_ON = true
+        // 再マップ表：256 項目（S = 7 で 2^(S+1)）、xAPIC の形（EIME = 0）
+        w64(R_IRTA, kpa(&IRT as *const [512]u64 as u64) | 7)
+        if !command(GCMD_SIRTP) { return false }
+        iec_flush()
+        invalidate_all()
+        // 再マップを有効にする。CFI は立てないので、互換形式の割込みはすべて拒否される
+        if !command(GCMD_IRE) { return false }
+        if r32(R_GSTS) & GCMD_CFI != 0 { return false }
+        IR_ON = true
+    }
+    true
+}
+
+/// 割込み再マップ表の項目を作る：送信元 sid（バス 0 なら devfn）のデバイスだけが、ベクタ vector を
+/// APIC ID apic のコアに届けられる。同じ送信元・ベクタの項目があればそれを使い直す。戻り値は項目の番号
+pub fn irte_bind(sid: u64, vector: u64, apic: u64) -> Option[u64] {
+    if !ir_on() || vector < 0x30 || vector > 0xEF || sid > 0xFFFF || apic > 0xFF { return None }
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        let mut idx: u64 = IRT_N
+        let mut k: u64 = 0
+        while k < IRT_N {
+            let lo = IRT[(k * 2) as usize]
+            let hi = IRT[(k * 2 + 1) as usize]
+            if lo & 1 != 0 && hi & 0xFFFF == sid && (lo >> 16) & 0xFF == vector { idx = k; break }
+            if lo & 1 == 0 && idx == IRT_N { idx = k }
+            k += 1
+        }
+        if idx == IRT_N { return None }
+        // 下位：P（bit 0）、届け先は物理モード（DM = 0）・固定（DLM = 0）・エッジ、ベクタ 23:16、届け先の APIC ID 47:40
+        // 上位：送信元 15:0、SQ = 0（16 ビットすべてを比べる）、SVT = 1（送信元の番号で確かめる）
+        IRT[(idx * 2) as usize] = 0
+        iec_flush()
+        IRT[(idx * 2 + 1) as usize] = sid | (1u64 << 18)
+        IRT[(idx * 2) as usize] = 1 | (vector << 16) | (apic << 40)
+        iec_flush()
+        Some(idx)
+    }
+}
+
+/// 送信元 sid の項目をすべて消す（IOSpace の割当てを外したとき）
+pub fn irte_clear(sid: u64) {
+    if !ir_on() { return }
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        let mut k: u64 = 0
+        while k < IRT_N {
+            if IRT[(k * 2) as usize] & 1 != 0 && IRT[(k * 2 + 1) as usize] & 0xFFFF == sid {
+                IRT[(k * 2) as usize] = 0
+                IRT[(k * 2 + 1) as usize] = 0
+            }
+            k += 1
+        }
+    }
+    iec_flush()
+}
+
+/// 項目 idx を指す再マップ形式の MSI のアドレス：0xFEE が 31:20、handle[14:0] が 19:5、形式の印（bit 4）、SHV = 0、handle[15] が bit 2
+pub fn msi_addr(idx: u64) -> u64 { 0xFEE0_0000 | ((idx & 0x7FFF) << 5) | (1 << 4) | (((idx >> 15) & 1) << 2) }
 
 /// IOSpace（物理アドレス sp、16 KiB：4 枚の表）をバス 0 のデバイス devfn に割り当てる。戻り値は番号（失敗なら None）
 pub fn assign(sp: u64, devfn: u64) -> Option[u64] {
@@ -184,7 +328,8 @@ pub fn assign(sp: u64, devfn: u64) -> Option[u64] {
 /// 割当てを外す（IOSpace の破棄）。デバイスの DMA は再び拒否される
 pub fn unassign(idx: u64, devfn: u64) {
     if !on() || idx as usize >= MAX_SPACES { return }
-    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    irte_clear(devfn)
+    // SAFETY: ビッグカーネルロックの内側
     unsafe {
         CTX0[(devfn * 2) as usize] = 0
         CTX0[(devfn * 2 + 1) as usize] = 0

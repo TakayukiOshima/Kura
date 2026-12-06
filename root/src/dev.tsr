@@ -204,10 +204,15 @@ pub struct Grant {
     pub ndma: u64
     pub dma_slot: [64]u64
     pub dma_pa: [64]u64
+    /// 割込みの再マップ（SR-03）：root が持ち続ける IRQHandler と、デバイスに書かせる MSI のアドレス・データ（0 なら再マップなし）
+    pub ios: u64
+    pub irq_slot: u64
+    pub msi_addr: u64
+    pub msi_data: u64
 }
 
 pub fn empty_grant() -> Grant {
-    Grant { found: false, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 64], page_va: [0; 64], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], iommu: false, mmio: false, ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64] }
+    Grant { found: false, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 64], page_va: [0; 64], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], iommu: false, mmio: false, ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64], ios: 0, irq_slot: 0, msi_addr: 0, msi_data: 0 }
 }
 
 /// TPM の locality 0 のレジスタ（4 KiB）を切り出して g に記録する（SR-07）。locality 1〜4 は渡さない
@@ -359,6 +364,24 @@ pub fn confine(g: &mut Grant) -> bool {
         k += 1
     }
     g.iommu = true
+    g.ios = ios
+    true
+}
+
+/// デバイスの MSI を割込み再マップ表に結び付ける（SR-03）。ベクタの IRQHandler は root が持ち続け、サーバには複製を渡す。
+/// 項目は「このデバイス（送信元の番号）から・このベクタを・core のコアへ」だけを許す。再マップがなければ false
+pub fn bind_msi(g: &mut Grant, core: u64) -> bool {
+    if !g.found || g.mmio || g.ios == 0 { return false }
+    let h = take()
+    if inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, g.vector, ROOT_CN, h) != kura_abi.OK { return false }
+    let r = sys.call_caps(g.ios, kura_abi.L_IO_BIND_MSI, 1, [core, 0, 0, 0], &[h])
+    if r.err() != kura_abi.OK {
+        inv.delete(ROOT_CN, h)
+        return false
+    }
+    g.irq_slot = h
+    g.msi_addr = r.mr(0)
+    g.msi_data = r.mr(1)
     true
 }
 

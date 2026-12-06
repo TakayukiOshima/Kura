@@ -517,7 +517,7 @@ HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
 def net_args():
     """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する"""
     return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % HTTP_PORT,
-            "-device", "intel-iommu,intremap=off",
+            "-device", "intel-iommu,intremap=on,eim=off",
             "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on",
             "-drive", "file=%s,if=none,format=raw,id=d0" % DISK,
             "-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on"]

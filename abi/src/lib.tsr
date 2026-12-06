@@ -140,6 +140,9 @@ pub const L_IO_UNMAP_DMA: u64 = 0x61
 pub const L_IO_ASSIGN: u64 = 0x62
 /// DMA のフォールト（制御用の IOSpace）→ MR0 数、MR1 最後の情報（下位 16 ビット 送信元、23:16 理由、bit 24 読込み）、MR2 最後のアドレス
 pub const L_IO_FAULTS: u64 = 0x63
+/// デバイスの MSI を割込み再マップ表に結び付ける（割当て済みの IOSpace、SR-03）：caps0 IRQHandler、MR0 届け先のコアの番号
+/// → MR0 デバイスの MSI-X の表に書くアドレス（再マップ形式）、MR1 データ（0）。再マップがなければ IllegalOperation
+pub const L_IO_BIND_MSI: u64 = 0x64
 /// IOSpace のケイパビリティの word1：割当て済みの印、制御用の印（下位 8 ビットは devfn、15:8 は番号）
 pub const IOS_BOUND: u64 = 1 << 32
 pub const IOS_CONTROL: u64 = 1 << 33

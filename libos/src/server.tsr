@@ -54,6 +54,9 @@ pub struct ServerInfo {
     /// PCI デバイス（policy の pci）：見つかったか、MSI-X に使うベクタ、BAR をマップした仮想アドレスと大きさ、構成空間の先頭 256 バイトの写し
     pub dev_found: u64
     pub dev_vector: u64
+    /// デバイスの MSI-X の表に書くアドレスとデータ（割込みの再マップ、root task がカーネルに作らせた項目を指す）。0 なら再マップなし
+    pub dev_msi_addr: u64
+    pub dev_msi_data: u64
     pub dev_bar_va: [6]u64
     pub dev_bar_size: [6]u64
     pub dev_cfg: [256]u8
