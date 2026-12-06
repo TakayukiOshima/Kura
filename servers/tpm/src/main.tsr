@@ -136,8 +136,31 @@ fn advance() -> u64 {
     rc
 }
 
+/// 所有者とロックアウトの認可が設定済みか（TPMA_PERMANENT）
+fn owner_locked() -> bool {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    tpm.get_property(&mut c, tpm.PT_PERMANENT)
+    let (rc, n) = run(&c, &mut r)
+    if rc != 0 { return false }
+    match tpm.property_value(&r[0..n], tpm.PT_PERMANENT) {
+        Some(v) => v & (tpm.PERM_OWNER_AUTH_SET | tpm.PERM_LOCKOUT_AUTH_SET) == tpm.PERM_OWNER_AUTH_SET | tpm.PERM_LOCKOUT_AUTH_SET
+        None => false
+    }
+}
+
+/// 封印した鍵の置き場（A・B のうちあるもの。なければ A）
+fn key_slot() -> u64 {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    tpm.nv_read_public(&mut c, tpm.NV_MACHINE_KEY)
+    let (rc, _) = run(&c, &mut r)
+    if rc == 0 { tpm.NV_MACHINE_KEY } else { tpm.NV_MACHINE_KEY_B }
+}
+
 /// 封印した鍵が閉じているか：PolicyPCR を満たしたセッションで読もうとして、TPM がポリシーの不一致で拒むこと
 fn sealed_closed() -> bool {
+    let slot = key_slot()
     let mut c = Buf.new()
     let mut r: [1024]u8 = [0; 1024]
     let nonce: [16]u8 = [0x4B; 16]
@@ -149,7 +172,7 @@ fn sealed_closed() -> bool {
     let (rc2, _) = run(&c, &mut r)
     let mut closed = false
     if rc2 == 0 {
-        tpm.nv_read(&mut c, tpm.NV_MACHINE_KEY, s, 32, 0)
+        tpm.nv_read(&mut c, slot, s, 32, 0)
         let (rc3, _) = run(&c, &mut r)
         closed = tpm.rc_base(rc3) == tpm.RC_POLICY_FAIL
     }
@@ -172,6 +195,7 @@ extern "C" fn _start(info: u64) -> ! {
     unsafe { REGS = inf.tpm_regs }
     let ok = inf.tpm_regs != 0 && locality()
     let mut closed = false
+    let mut locked = false
     if ok {
         let id = r32(reg(DID_VID))
         io.puts("tpm: TPM 2.0 (TIS, vendor ")
@@ -183,7 +207,9 @@ extern "C" fn _start(info: u64) -> ! {
         io.puts(", disk counter ")
         if fresh { io.puts("unused") } else { io.dec(cv) }
         closed = sealed_closed()
-        io.puts(if closed { ", sealed secrets closed (PCR 8 capped)\n" } else { ", WARNING: sealed secrets are readable\n" })
+        io.puts(if closed { ", sealed secrets closed (PCR 8 capped)" } else { ", WARNING: sealed secrets are readable" })
+        locked = owner_locked()
+        io.puts(if locked { ", owner and lockout authorization set\n" } else { ", WARNING: owner authorization is empty\n" })
     } else {
         io.puts("tpm: no TPM; measured boot, sealing and rollback detection are off\n")
     }
@@ -218,7 +244,7 @@ extern "C" fn _start(info: u64) -> ! {
                 kura_abi.TPM_STATUS => {
                     // SAFETY: 単一スレッド
                     let (s, f) = unsafe { (SENT, FAILS) }
-                    [kura_abi.OK, flags | if closed { kura_abi.TPM_SEALED_CLOSED } else { 0 }, s, f]
+                    [kura_abi.OK, flags | (if closed { kura_abi.TPM_SEALED_CLOSED } else { 0 }) | (if locked { kura_abi.TPM_OWNER_LOCKED } else { 0 }), s, f]
                 }
                 _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
             }

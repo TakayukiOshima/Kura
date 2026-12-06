@@ -8,6 +8,7 @@
   python3 tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
   python3 tools/kura.py test-tpm-seal    # 封印した鍵：ESP の鍵なしで読めること、ブートローダを変えると TPM が出さないこと
   python3 tools/kura.py test-nginx       # 本物の nginx（musl で静的リンク）を Linux 互換レイヤで動かし、ホストから HTTP で確かめる（T-12）
+  python3 tools/kura.py test-loader-update  # ブートローダの更新：古いブートローダが鍵を封印し直して入れ替え、新しいブートローダが読めること
   python3 tools/kura.py test-rollback    # ディスク全体を古い写しに戻すと検知すること、古い版のイメージを拒むこと（TPM）
 
 QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
@@ -698,6 +699,66 @@ def patch_loader():
     open(p, "wb").write(bytes(b))
 
 
+def authenticode(pe):
+    """PE の Authenticode のハッシュ（SHA-256）：ファームウェアが PCR 4 に記録する、起動したアプリの計測値"""
+    pe_off = struct.unpack_from("<I", pe, 0x3C)[0]
+    nsec = struct.unpack_from("<H", pe, pe_off + 6)[0]
+    optsz = struct.unpack_from("<H", pe, pe_off + 20)[0]
+    opt = pe_off + 24
+    assert struct.unpack_from("<H", pe, opt)[0] == 0x20B, "PE32+ expected"
+    csum = opt + 64
+    cert_dir = opt + 112 + 4 * 8
+    hdrs = struct.unpack_from("<I", pe, opt + 60)[0]
+    cert_size = struct.unpack_from("<I", pe, cert_dir + 4)[0]
+    h = hashlib.sha256()
+    h.update(pe[:csum])
+    h.update(pe[csum + 4:cert_dir])
+    h.update(pe[cert_dir + 8:hdrs])
+    secs = []
+    for i in range(nsec):
+        o = opt + optsz + 40 * i
+        size, ptr = struct.unpack_from("<II", pe, o + 16)
+        if size:
+            secs.append((ptr, size))
+    done = hdrs
+    for ptr, size in sorted(secs):
+        h.update(pe[ptr:ptr + size])
+        done += size
+    if len(pe) > done + cert_size:
+        h.update(pe[done:len(pe) - cert_size])
+    return h.digest()
+
+
+LOADER_UPDATE_MAGIC = struct.unpack("<Q", b"KURALDR1")[0]
+VERSION_TSR = os.path.join(KURA, "boot", "src", "version.tsr")
+
+
+def build_loader(version):
+    """版 version のブートローダを作って中身を返す（boot/src/version.tsr を一時的に書き換え、元に戻して作り直す）"""
+    orig = open(VERSION_TSR).read()
+    import re
+    try:
+        open(VERSION_TSR, "w").write(re.sub(r"LOADER_VERSION: u64 = \d+", "LOADER_VERSION: u64 = %d" % version, orig))
+        data = open(os.path.join(build_pkg("boot"), "kura_boot.efi"), "rb").read()
+    finally:
+        open(VERSION_TSR, "w").write(orig)
+        build_pkg("boot")
+    return data
+
+
+def stage_loader_update(efi, version, corrupt=False):
+    """ESP の \\kura\\update\\ に新しいブートローダと、開発用の鍵で署名した申込み（loader.sig）を置く"""
+    d = os.path.join(BUILD, "esp", "kura", "update")
+    os.makedirs(d, exist_ok=True)
+    body = struct.pack("<QQ", LOADER_UPDATE_MAGIC, version) + hashlib.sha256(efi).digest() + authenticode(efi)
+    sig = key().sign(body)
+    if corrupt:
+        sig = bytes([sig[0] ^ 1]) + sig[1:]
+    open(os.path.join(d, "BOOTX64.EFI"), "wb").write(efi)
+    open(os.path.join(d, "loader.sig"), "wb").write(body + sig)
+    return authenticode(efi)
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
     if cmd == "build":
@@ -783,6 +844,47 @@ def main():
               and "TPM refused to unseal the machine key" in out3 and "storage is unavailable" in out3
               and "KTEST: F-0 PASS" not in out3)
         print("\nkura: TPM key sealing", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-loader-update":
+        # SR-07（運用）：ブートローダを更新しても /data を読めること。古いブートローダが署名済みの申込みを確かめ、
+        # イベントログから新しいブートローダの PCR 4 を予測して鍵を封印し直し、入れ替える。新しいブートローダが初めて
+        # 鍵を取り出したら前の封印を消すので、古いブートローダに戻されても鍵は出ない
+        if not use_tpm():
+            sys.exit("kura: test-loader-update needs swtpm")
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        esp_loader = os.path.join(BUILD, "esp", "EFI", "BOOT", "BOOTX64.EFI")
+        upd = os.path.join(BUILD, "esp", "kura", "update")
+        rc1, out1 = qemu(timeout=t)
+        v1 = open(esp_loader, "rb").read()
+        v2 = build_loader(2)
+        a2 = stage_loader_update(v2, 2)
+        print("\nkura: staged boot loader version 2 (Authenticode %s.., version 1 is %s..)" % (a2.hex()[:16], authenticode(v1).hex()[:16]))
+        rc2, out2 = qemu(timeout=t)
+        installed = open(esp_loader, "rb").read() == v2 and not os.path.exists(os.path.join(upd, "loader.sig"))
+        print("kura: ESP boot loader is version 2 after the update boot:", installed)
+        os.unlink(os.path.join(BUILD, "esp", "kura", "machine.key"))
+        stage_loader_update(v1, 1)
+        print("kura: removed \\kura\\machine.key; staged a signed downgrade to version 1")
+        rc3, out3 = qemu(timeout=t)
+        open(esp_loader, "wb").write(v1)
+        stage_loader_update(v2, 3, corrupt=True)
+        print("kura: put boot loader version 1 back; staged an update with a broken signature")
+        rc4, out4 = qemu(timeout=t)
+        ok1 = "sealed to PCR 0, 2, 4, 7, 8 in slot A" in out1 and "owner authorization set" in out1 and "KTEST: ALL PASSED" in out1
+        ok2 = ("machine key resealed in slot B for the new boot loader" in out2 and "boot loader version 2 installed" in out2
+               and "KTEST: ALL PASSED" in out2 and installed)
+        ok3 = ("boot loader (written in Tsurugi), version 2" in out3 and "machine key unsealed from slot B" in out3
+               and "removed the machine key sealed for the previous boot loader (slot A)" in out3
+               and "update refused: not newer than the running boot loader" in out3
+               and "KTEST: F-0 PASS" in out3 and "KTEST: ALL PASSED" in out3)
+        ok4 = ("version 1" in out4 and "update refused: bad signature" in out4 and "TPM refused to unseal the machine key" in out4
+               and "KTEST: F-0 PASS" not in out4)
+        print("\nkura: provision %s / reseal+install %s / new loader unseals, old seal removed, downgrade refused %s / old loader refused, bad signature refused %s"
+              % tuple("ok" if x else "NG" for x in (ok1, ok2, ok3, ok4)))
+        ok = ok1 and ok2 and ok3 and ok4
+        print("kura: boot loader update", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-rollback":
         # SR-08：(1) ディスク全体を前の起動の後の写しに戻すと、ブロックサーバが TPM のカウンタとの違いで検知する。

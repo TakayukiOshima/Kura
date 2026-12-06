@@ -1,0 +1,2 @@
+//! ブートローダ自身の版。ブートローダの更新（\kura\update\loader.sig）は、これより新しい版だけを受け入れる（古いブートローダへの差戻しの防止）
+pub const LOADER_VERSION: u64 = 1

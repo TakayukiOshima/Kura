@@ -5,12 +5,14 @@
 //!   4. W^X のページテーブルを作り、ブートサービスを終えてカーネルへ移る
 //!   5. TPM があれば（boot/src/tpm.tsr）：イメージを PCR 9 に記録し、版の巻き戻しを TPM の記録で拒否し、
 //!      TPM に封印した機械の秘密を取り出し、最後に PCR 8 へ「終わり」を記録する（SR-07・SR-08）
+//!   6. ブートローダの更新（\kura\update\）：署名を確かめ、新しいブートローダのために機械の秘密を TPM に封印し直してから入れ替える
 
 use kura_boot.efi
 use kura_boot.efi.{Efi, rd, wr, call2, call3, call5}
 use kura_boot.serial
 use kura_boot.pubkey
 use kura_boot.tpm
+use kura_boot.version
 use kura_abi.boot
 use kura_abi.boot.{Handoff, MemRegion, le64}
 use kura_abi.elf
@@ -124,6 +126,93 @@ fn read_file(e: &Efi, root: u64, name: &str) -> Option[(u64, u64)] {
     Some((addr, size))
 }
 
+/// ファイルを消す（なければ何もしない）
+fn delete_file(root: u64, name: &str) -> bool {
+    let mut p: [64]u16 = [0; 64]
+    path16(name, &mut p)
+    let mut h: u64 = 0
+    if call5(rd(root + efi.FILE_OPEN), root, &mut h as *mut u64 as u64, &p as *const [64]u16 as u64, efi.FILE_MODE_READ | efi.FILE_MODE_WRITE, 0) != 0 { return false }
+    // Delete はハンドルも閉じる
+    efi.call1(rd(h + efi.FILE_DELETE), h) == 0
+}
+
+/// ファイルを書く（あれば消してから作り直す）
+fn write_file(root: u64, name: &str, addr: u64, len: u64) -> bool {
+    delete_file(root, name);
+    let mut p: [64]u16 = [0; 64]
+    path16(name, &mut p)
+    let mut h: u64 = 0
+    let mode = efi.FILE_MODE_READ | efi.FILE_MODE_WRITE | efi.FILE_MODE_CREATE
+    if call5(rd(root + efi.FILE_OPEN), root, &mut h as *mut u64 as u64, &p as *const [64]u16 as u64, mode, 0) != 0 { return false }
+    let mut n = len
+    let ok = call3(rd(h + efi.FILE_WRITE), h, &mut n as *mut u64 as u64, addr) == 0 && n == len
+    let fl = efi.call1(rd(h + efi.FILE_FLUSH), h) == 0
+    efi.call1(rd(h + efi.FILE_CLOSE), h)
+    ok && fl
+}
+
+const UPDATE_SIG: &str = "\\kura\\update\\loader.sig"
+const UPDATE_EFI: &str = "\\kura\\update\\BOOTX64.EFI"
+const LOADER_PATH: &str = "\\EFI\\BOOT\\BOOTX64.EFI"
+
+fn update_refused(root: u64, why: &str) -> u64 {
+    serial.puts("KURA-BOOT: boot loader update refused: ")
+    serial.puts(why)
+    serial.puts("\n")
+    delete_file(root, UPDATE_SIG);
+    delete_file(root, UPDATE_EFI);
+    0
+}
+
+/// ブートローダの更新（6）：\kura\update\loader.sig（開発用の鍵の署名）と \kura\update\BOOTX64.EFI があれば、
+/// 署名・版・ファイルのハッシュを確かめ、新しいブートローダの PCR 4 を予測して機械の秘密を封印し直し、ブートローダを入れ替える。
+/// 封印し直すには機械の秘密と所有者の認可が要る（このブートローダが TPM から鍵を取り出せたときだけ）。Handoff.tpm に加える旗を返す
+fn loader_update(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot: usize) -> u64 {
+    let (sa, sl) = match read_file(e, root, UPDATE_SIG) { Some(x) => x, None => return 0 }
+    let m = bytes(sa, sl)
+    if sl as usize != boot.LOADER_UPDATE_LEN || le64(m, 0) != boot.LOADER_UPDATE_MAGIC { return update_refused(root, "loader.sig is malformed") }
+    let mut sig: [64]u8 = [0; 64]
+    let mut i = 0
+    while i < 64 { sig[i] = m[boot.LOADER_UPDATE_SIGNED_LEN + i]; i += 1 }
+    if !ed25519.verify(&pubkey.PUBKEY, &m[0..boot.LOADER_UPDATE_SIGNED_LEN], &sig) { return update_refused(root, "bad signature") }
+    let nv = le64(m, 8)
+    if nv <= version.LOADER_VERSION { return update_refused(root, "not newer than the running boot loader (downgrade)") }
+    let (fa, fl) = match read_file(e, root, UPDATE_EFI) { Some(x) => x, None => return update_refused(root, "\\kura\\update\\BOOTX64.EFI not found") }
+    let fh = sha256.hash(bytes(fa, fl))
+    i = 0
+    while i < 32 { if fh[i] != m[16 + i] { return update_refused(root, "BOOTX64.EFI does not match the signed hash") }; i += 1 }
+    let mut app: [32]u8 = [0; 32]
+    i = 0
+    while i < 32 { app[i] = m[48 + i]; i += 1 }
+    serial.puts("KURA-BOOT: boot loader update to version ")
+    serial.dec(nv)
+    serial.puts(": signature OK\n")
+    // TPM があれば、入れ替える前に封印し直す（できなければ入れ替えない：新しいブートローダでは /data が読めなくなるため）
+    let mut flags: u64 = 0
+    match t {
+        Some(tp) => {
+            if slot > 1 { return update_refused(root, "the machine key is not available from the TPM (cannot reseal)") }
+            let auth = tpm.owner_auth(key)
+            match tpm.reseal_for_loader(tp, &auth, key, slot, &app) {
+                Some(_) => flags |= boot.TPM_KEY_RESEALED
+                None => return update_refused(root, "resealing the machine key for the new boot loader failed")
+            }
+        }
+        None => {}
+    }
+    if !write_file(root, LOADER_PATH, fa, fl) {
+        // 封印し直した置き場は残る（次の起動で、動いたブートローダが使わない方を消す）
+        serial.puts("KURA-BOOT: boot loader update: writing \\EFI\\BOOT\\BOOTX64.EFI failed\n")
+        return flags
+    }
+    delete_file(root, UPDATE_SIG);
+    delete_file(root, UPDATE_EFI);
+    serial.puts("KURA-BOOT: boot loader version ")
+    serial.dec(nv)
+    serial.puts(" installed; it is used from the next boot\n")
+    flags
+}
+
 /// ページテーブル用のページを順に配る
 struct Pool {
     next: u64
@@ -197,7 +286,9 @@ fn efi_to_kind(t: u32) -> u64 {
 extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     let e = Efi.new(image, st)
     e.disable_watchdog()
-    serial.puts("KURA-BOOT: Kura boot loader (written in Tsurugi)\n")
+    serial.puts("KURA-BOOT: Kura boot loader (written in Tsurugi), version ")
+    serial.dec(version.LOADER_VERSION)
+    serial.puts("\n")
 
     // ---- 1. ファイルの読込み ----
     let mut g: [16]u8 = [0; 16]
@@ -218,9 +309,9 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
 
     // ---- 2. 署名の検証 ----
     let kimg = bytes(kaddr, klen)
-    let version = verify(kimg, bytes(iaddr, ilen), bytes(saddr, slen))
+    let iversion = verify(kimg, bytes(iaddr, ilen), bytes(saddr, slen))
     serial.puts("KURA-BOOT: signature OK (Ed25519), image version ")
-    serial.dec(version)
+    serial.dec(iversion)
     serial.puts("\n")
 
     // ---- 2b. TPM：計測ブート・版の巻き戻しの検知・鍵の封印（SR-07・SR-08） ----
@@ -236,24 +327,36 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
             } else {
                 serial.puts("KURA-BOOT: TPM: measuring into PCR 9 failed\n")
             }
-            match t.seal_policy() {
-                Some(pol) => {
-                    let (ok, stored) = tpm.check_version(&mut t, version, &pol)
-                    if !ok {
-                        serial.puts("KURA-BOOT: TPM has seen image version ")
-                        serial.dec(stored)
-                        serial.puts("\n")
-                        refuse("image version is older than the version recorded in the TPM (rollback)")
-                    }
-                    tpm_flags |= boot.TPM_VERSION_CHECKED
-                    tpm_flags |= tpm.machine_key(&mut t, mkey, &pol, &mut tkey)
-                    if tpm.disk_counter(&mut t) { tpm_flags |= boot.TPM_DISK_COUNTER }
-                }
-                None => serial.puts("KURA-BOOT: TPM: cannot read the PCRs\n")
+            let (ok, stored, exists) = tpm.check_version(&mut t, iversion)
+            if !ok {
+                serial.puts("KURA-BOOT: TPM has seen image version ")
+                serial.dec(stored)
+                serial.puts("\n")
+                refuse("image version is older than the version recorded in the TPM (rollback)")
+            }
+            tpm_flags |= boot.TPM_VERSION_CHECKED
+            let (kf, slot) = tpm.machine_key(&mut t, mkey, &mut tkey)
+            tpm_flags |= kf
+            if slot <= 1 {
+                // 鍵を取り出せた：所有者の認可で、版の記録を進め、カウンタを用意し、ブートローダの更新か前の封印の片付けをする
+                let auth = tpm.owner_auth(&tkey)
+                tpm.record_version(&mut t, &auth, iversion, stored, exists);
+                if tpm.disk_counter(&mut t, &auth) { tpm_flags |= boot.TPM_DISK_COUNTER }
+                let uf = loader_update(&e, root, Some(&mut t), &tkey, slot)
+                tpm_flags |= uf
+                if uf & boot.TPM_KEY_RESEALED == 0 && tpm.remove_other_seal(&mut t, &auth, slot) { tpm_flags |= boot.TPM_OLD_SEAL_REMOVED }
+            } else {
+                // 鍵がない：更新の申込みがあっても封印し直せないので受け付けない
+                let z: [32]u8 = [0; 32]
+                loader_update(&e, root, Some(&mut t), &z, 2);
             }
             if tpm.cap(&mut t) { tpm_flags |= boot.TPM_CAPPED } else { refuse("cannot extend PCR 8 to close the TPM secrets") }
         }
-        None => serial.puts("KURA-BOOT: no TPM (TCG2 protocol not found); no measured boot, key from \\kura\\machine.key\n")
+        None => {
+            serial.puts("KURA-BOOT: no TPM (TCG2 protocol not found); no measured boot, key from \\kura\\machine.key\n")
+            let z: [32]u8 = [0; 32]
+            loader_update(&e, root, None, &z, 2);
+        }
     }
 
     // ---- 3. カーネルの配置と再配置（KASLR） ----
@@ -382,7 +485,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     h.pml4_phys = pml4
     h.random_seed = random()
     h.verified = 3
-    h.image_version = version
+    h.image_version = iversion
     h.tpm = tpm_flags
     if tpm_flags & boot.TPM_PRESENT != 0 {
         // TPM があれば、鍵は TPM に封印したものだけを使う（ESP のファイルの写しは消す）

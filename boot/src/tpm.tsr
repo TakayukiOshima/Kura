@@ -1,14 +1,19 @@
 //! ブートローダの TPM（SR-07・SR-08）。UEFI の TCG2 プロトコルで TPM 2.0 を使う：
 //!   - 計測ブート：カーネル・initrd・署名ファイルを PCR 9 に記録する（ファームウェアがイベントログにも残す）
-//!   - 版の巻き戻しの検知：起動した版の最大値を TPM の NV に置き、それより古い版を拒否する
-//!   - 鍵の封印：機械の秘密を TPM の NV に置き、PCR 0・2・4・7・8 が封印したときと同じ値のときだけ読める（PolicyPCR）。
-//!     書いた後は書込みを永久に禁止する。PCR 8 はこのブートローダが最後に「終わり」を記録するので、
-//!     カーネル以降（と、別のブートローダ）は鍵も版の記録も読み書きできない
+//!   - 所有者の認可：所有者・ロックアウトの階層の認可を、機械の秘密から導いた値にする（初回に設定する）。
+//!     Kura の NV を作る・消す・書くのは、機械の秘密を取り出せたブートローダだけになる（別のブートローダや OS は、
+//!     封印した鍵を消して作り直したり、版の記録を戻したりできない）
+//!   - 版の巻き戻しの検知：起動した版の最大値を TPM の NV に置き、それより古い版を拒否する（誰でも読め、書くのは所有者の認可で）
+//!   - 鍵の封印：機械の秘密を TPM の NV（置き場 A か B）に置き、PCR 0・2・4・7・8 が封印したときと同じ値のときだけ読める
+//!     （PolicyPCR）。書くのは所有者の認可で、書いた後は書込みを永久に禁止する。PCR 8 はこのブートローダが最後に
+//!     「終わり」を記録するので、カーネル以降は鍵を読めない
+//!   - ブートローダの更新：新しいブートローダの PCR 4 を、ファームウェアのイベントログを再生して（自分の計測値だけを
+//!     新しいブートローダの Authenticode のハッシュに差し替えて）予測し、もう一方の置き場にその値で封印し直す
 //!   - /data の単調カウンタ（NV のカウンタ）を用意する（進めるのは TPM サーバ）
 //! TPM がなければ何もせず、従来どおり ESP の \kura\machine.key を使う。
 
 use kura_boot.efi
-use kura_boot.efi.{Efi, rd, call3, call5}
+use kura_boot.efi.{Efi, rd, rd32, call3, call5}
 use kura_boot.serial
 use kura_abi.boot
 use kura_abi.tpm
@@ -16,12 +21,19 @@ use kura_abi.tpm.Buf
 use kura_crypto.sha256
 
 const BS_LOCATE_PROTOCOL: u64 = 320
+const TCG2_GET_EVENT_LOG: u64 = 8
 const TCG2_HASH_LOG_EXTEND: u64 = 16
 const TCG2_SUBMIT: u64 = 24
 /// EV_IPL（ブートローダが読み込んだもの）
 const EV_IPL: u64 = 0xD
 /// EV_SEPARATOR
 const EV_SEPARATOR: u64 = 0x4
+/// EV_EFI_BOOT_SERVICES_APPLICATION（ファームウェアが起動したアプリ。値は PE の Authenticode のハッシュ）
+const EV_EFI_BOOT_SERVICES_APPLICATION: u64 = 0x8000_0003
+/// EFI_TCG2_EVENT_LOG_FORMAT_TCG_2（crypto agile の形式）
+const LOG_FORMAT_TCG2: u64 = 2
+/// PCR 4 のイベントの数の上限
+const MAX_PCR4_EVENTS: usize = 64
 
 pub struct Tpm {
     pub p: u64
@@ -41,6 +53,21 @@ pub fn open(e: &Efi, nonce: u64) -> Option[Tpm] {
     let mut v: [32]u8 = [0; 32]
     if !t.pcr(0, &mut v) { return None }
     Some(t)
+}
+
+/// 所有者・ロックアウトの階層の認可の値：機械の秘密から導く（機械の秘密を持つものだけが Kura の NV を作り・消し・書ける）
+pub fn owner_auth(key: &[32]u8) -> [32]u8 { sha256.hmac(key, "kura: TPM owner authorization".as_bytes()) }
+
+fn b8(addr: u64) -> u8 {
+    // SAFETY: ファームウェアのイベントログ（恒等写像）の中だけを読む。呼出し側が範囲を確かめる
+    unsafe { *(addr as *const u8) }
+}
+
+fn extend(pcr: &mut [32]u8, d: &[32]u8) {
+    let mut m: [64]u8 = [0; 64]
+    let mut i = 0
+    while i < 32 { m[i] = pcr[i]; m[32 + i] = d[i]; i += 1 }
+    *pcr = sha256.hash(&m)
 }
 
 impl Tpm {
@@ -83,12 +110,16 @@ impl Tpm {
     }
 
     /// 封印のポリシー（PCR 0・2・4・7・8 の今の値での PolicyPCR）の policyDigest
-    pub fn seal_policy(&mut self) -> Option[[32]u8] {
+    pub fn seal_policy(&mut self) -> Option[[32]u8] { self.seal_policy_with(None) }
+
+    /// pcr4 を与えれば PCR 4 だけその値（新しいブートローダの予測値）にした policyDigest
+    pub fn seal_policy_with(&mut self, pcr4: Option[[32]u8]) -> Option[[32]u8] {
         let mut vals: [160]u8 = [0; 160]
         let mut k = 0
         while k < 5 {
             let mut v: [32]u8 = [0; 32]
             if !self.pcr(tpm.SEAL_PCRS[k], &mut v) { return None }
+            if tpm.SEAL_PCRS[k] == 4 { match pcr4 { Some(p) => v = p, None => {} } }
             let mut j = 0
             while j < 32 { vals[k * 32 + j] = v[j]; j += 1 }
             k += 1
@@ -134,9 +165,15 @@ impl Tpm {
         tpm.nv_public_attrs(self.resp())
     }
 
-    pub fn nv_define(&mut self, index: u64, attrs: u64, policy: &[]u8, size: u64) -> u64 {
+    pub fn nv_define(&mut self, owner: &[]u8, index: u64, attrs: u64, policy: &[]u8, size: u64) -> u64 {
         let mut c = Buf.new()
-        tpm.nv_define(&mut c, index, attrs, policy, size)
+        tpm.nv_define(&mut c, owner, index, attrs, policy, size)
+        self.run(&c)
+    }
+
+    pub fn nv_undefine(&mut self, owner: &[]u8, index: u64) -> u64 {
+        let mut c = Buf.new()
+        tpm.nv_undefine(&mut c, owner, index)
         self.run(&c)
     }
 
@@ -165,24 +202,29 @@ impl Tpm {
         res
     }
 
-    pub fn nv_write(&mut self, index: u64, policy: bool, data: &[]u8) -> u64 {
-        let s = if policy { self.policy_session() } else { 0 }
-        if policy && s == 0 { return tpm.RC_POLICY_FAIL }
+    pub fn nv_write_owner(&mut self, owner: &[]u8, index: u64, data: &[]u8) -> u64 {
         let mut c = Buf.new()
-        tpm.nv_write(&mut c, index, s, data, 0)
-        let rc = self.run(&c)
-        if s != 0 { self.flush(s) }
-        rc
+        tpm.nv_write_owner(&mut c, owner, index, data, 0)
+        self.run(&c)
     }
 
-    pub fn nv_write_lock(&mut self, index: u64) -> u64 {
-        let s = self.policy_session()
-        if s == 0 { return tpm.RC_POLICY_FAIL }
+    pub fn nv_write_lock_owner(&mut self, owner: &[]u8, index: u64) -> u64 {
         let mut c = Buf.new()
-        tpm.nv_write_lock(&mut c, index, s)
-        let rc = self.run(&c)
-        self.flush(s)
-        rc
+        tpm.nv_write_lock_owner(&mut c, owner, index)
+        self.run(&c)
+    }
+
+    pub fn change_auth(&mut self, hierarchy: u64, cur: &[]u8, new: &[]u8) -> u64 {
+        let mut c = Buf.new()
+        tpm.hierarchy_change_auth(&mut c, hierarchy, cur, new)
+        self.run(&c)
+    }
+
+    pub fn permanent(&mut self) -> Option[u64] {
+        let mut c = Buf.new()
+        tpm.get_property(&mut c, tpm.PT_PERMANENT)
+        if self.run(&c) != 0 { return None }
+        tpm.property_value(self.resp(), tpm.PT_PERMANENT)
     }
 
     pub fn random(&mut self, out: &mut [32]u8) -> bool {
@@ -198,6 +240,85 @@ impl Tpm {
             }
             None => false
         }
+    }
+
+    /// ファームウェアのイベントログ（TCG2 の形式）から PCR 4 を再生する。
+    /// 戻り値：(ログどおりの値、最後に起動したアプリ（このブートローダ）の計測値を app に差し替えた値、このブートローダの計測値)
+    pub fn replay_pcr4(&mut self, app: &[32]u8) -> Option[([32]u8, [32]u8, [32]u8)] {
+        let mut loc: u64 = 0
+        let mut last: u64 = 0
+        let mut trunc: u64 = 0
+        let r = call5(rd(self.p + TCG2_GET_EVENT_LOG), self.p, LOG_FORMAT_TCG2, &mut loc as *mut u64 as u64, &mut last as *mut u64 as u64, &mut trunc as *mut u64 as u64)
+        if r != efi.EFI_SUCCESS || loc == 0 || last < loc || trunc & 0xFF != 0 { return None }
+        // 先頭は SHA-1 の形の TCG_PCClientPCREvent（中身は Spec ID Event03：アルゴリズムごとのハッシュの長さ）
+        let hsize = rd32(loc + 28) as u64
+        let spec = loc + 32
+        if hsize < 28 || hsize > 4096 { return None }
+        let nalg = rd32(spec + 24) as u64
+        if nalg == 0 || nalg > 8 { return None }
+        let mut algs: [8]u64 = [0; 8]
+        let mut sizes: [8]u64 = [0; 8]
+        let mut a: u64 = 0
+        while a < nalg {
+            let v = rd32(spec + 28 + a * 4) as u64
+            algs[a as usize] = v & 0xFFFF
+            sizes[a as usize] = v >> 16
+            a += 1
+        }
+        // PCR 4 のイベントの SHA-256 と種類を集める
+        let mut ds: [64][32]u8 = [[0; 32]; 64]
+        let mut ty: [64]u64 = [0; 64]
+        let mut n: usize = 0
+        let mut p = spec + hsize
+        let mut guard = 0
+        while p <= last && guard < 100000 {
+            guard += 1
+            let pcr = rd32(p) as u64
+            let typ = rd32(p + 4) as u64
+            let cnt = rd32(p + 8) as u64
+            if cnt > 8 { return None }
+            let mut q = p + 12
+            let mut d: [32]u8 = [0; 32]
+            let mut have = false
+            let mut k: u64 = 0
+            while k < cnt {
+                let alg = (rd32(q) & 0xFFFF) as u64
+                let mut sz: u64 = 0xFFFF
+                let mut x: u64 = 0
+                while x < nalg { if algs[x as usize] == alg { sz = sizes[x as usize] }; x += 1 }
+                if sz > 64 { return None }
+                if alg == tpm.ALG_SHA256 && sz == 32 {
+                    let mut j: u64 = 0
+                    while j < 32 { d[j as usize] = b8(q + 2 + j); j += 1 }
+                    have = true
+                }
+                q += 2 + sz
+                k += 1
+            }
+            let esz = rd32(q) as u64
+            if esz > 0x10_0000 { return None }
+            if pcr == 4 {
+                if !have || n >= MAX_PCR4_EVENTS { return None }
+                ds[n] = d
+                ty[n] = typ
+                n += 1
+            }
+            p = q + 4 + esz
+        }
+        // 最後のアプリ（このブートローダ）のイベント
+        let mut me: usize = MAX_PCR4_EVENTS
+        let mut i: usize = 0
+        while i < n { if ty[i] == EV_EFI_BOOT_SERVICES_APPLICATION { me = i }; i += 1 }
+        if me == MAX_PCR4_EVENTS { return None }
+        let mut actual: [32]u8 = [0; 32]
+        let mut pred: [32]u8 = [0; 32]
+        i = 0
+        while i < n {
+            extend(&mut actual, &ds[i])
+            if i == me { extend(&mut pred, app) } else { extend(&mut pred, &ds[i]) }
+            i += 1
+        }
+        Some((actual, pred, ds[me]))
     }
 }
 
@@ -224,97 +345,200 @@ pub fn measure_images(t: &mut Tpm, k: (u64, u64), i: (u64, u64), s: (u64, u64)) 
     a && b && c
 }
 
-/// 版の巻き戻しの検知。TPM が覚えている最大の版より古ければ false（起動を拒否する）。新しければ記録を進める
-pub fn check_version(t: &mut Tpm, version: u64, policy: &[32]u8) -> (bool, u64) {
+/// 版の巻き戻しの検知（読むだけ）。TPM が覚えている最大の版より古ければ false（起動を拒否する）。戻り値は (よいか, 記録された版, 記録があるか)
+pub fn check_version(t: &mut Tpm, version: u64) -> (bool, u64, bool) {
     let idx = tpm.NV_IMAGE_VERSION
-    let attrs = tpm.NV_POLICYREAD | tpm.NV_POLICYWRITE | tpm.NV_NO_DA
-    if t.nv_attrs(idx).is_none() {
-        let rc = t.nv_define(idx, attrs, policy, 8)
-        if rc != 0 { serial.puts("KURA-BOOT: TPM: cannot create the image version record (rc "); serial.hex(rc); serial.puts(")\n"); return (true, 0) }
-    }
+    if t.nv_attrs(idx).is_none() { return (true, 0, false) }
     let mut cur: [8]u8 = [0; 8]
-    let rc = t.nv_read(idx, true, &mut cur)
+    let rc = t.nv_read(idx, false, &mut cur)
     // まだ書いていない記録は 0 とみなす
     let stored = if rc == 0 { le8(&cur) } else if tpm.rc_base(rc) == tpm.RC_NV_UNINITIALIZED { 0 } else {
         serial.puts("KURA-BOOT: TPM: cannot read the image version record (rc ")
         serial.hex(rc)
         serial.puts(")\n")
-        return (true, 0)
+        return (true, 0, true)
     }
-    if version < stored { return (false, stored) }
-    if version > stored || rc != 0 {
+    (version >= stored, stored, true)
+}
+
+/// 版の記録を進める（なければ作る）。所有者の認可が要る
+pub fn record_version(t: &mut Tpm, owner: &[32]u8, version: u64, stored: u64, exists: bool) -> bool {
+    let idx = tpm.NV_IMAGE_VERSION
+    if !exists {
+        let e: [0]u8 = []
+        let rc = t.nv_define(owner, idx, tpm.NV_OWNERWRITE | tpm.NV_AUTHREAD | tpm.NV_NO_DA, &e, 8)
+        if rc != 0 { serial.puts("KURA-BOOT: TPM: cannot create the image version record (rc "); serial.hex(rc); serial.puts(")\n"); return false }
+    }
+    if version > stored || !exists {
         let mut nv: [8]u8 = [0; 8]
         let mut i = 0
         while i < 8 { nv[i] = (version >> (8 * i as u64)) as u8; i += 1 }
-        let w = t.nv_write(idx, true, &nv)
-        if w != 0 { serial.puts("KURA-BOOT: TPM: cannot update the image version record (rc "); serial.hex(w); serial.puts(")\n") }
+        let w = t.nv_write_owner(owner, idx, &nv)
+        if w != 0 { serial.puts("KURA-BOOT: TPM: cannot update the image version record (rc "); serial.hex(w); serial.puts(")\n"); return false }
     }
-    (true, stored)
+    true
 }
 
-/// 機械の秘密を TPM から取り出す（なければ file_key か TPM の乱数で作って封印する）。戻り値は Handoff.tpm に加える旗
-pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], policy: &[32]u8, out: &mut [32]u8) -> u64 {
-    let idx = tpm.NV_MACHINE_KEY
-    match t.nv_attrs(idx) {
-        Some(a) => {
-            if a & tpm.NV_WRITTEN == 0 {
-                serial.puts("KURA-BOOT: TPM: the sealed machine key was never written; storage is unavailable\n")
-                return boot.TPM_KEY_REFUSED
-            }
-            let rc = t.nv_read(idx, true, out)
-            if rc != 0 {
-                serial.puts("KURA-BOOT: TPM refused to unseal the machine key (rc ")
-                serial.hex(rc)
-                serial.puts("): firmware or boot loader differs from the sealed state; storage is unavailable\n")
-                return boot.TPM_KEY_REFUSED
-            }
-            if file_key.is_some() {
-                serial.puts("KURA-BOOT: TPM: the machine key is sealed in the TPM; \\kura\\machine.key on the ESP is ignored (remove it)\n")
-            }
-            serial.puts("KURA-BOOT: TPM: machine key unsealed (PCR 0, 2, 4, 7, 8 match)\n")
-            boot.TPM_KEY_SEALED
-        }
-        None => {
-            // 初回：ESP の鍵（なければ TPM の乱数）を封印する
-            let from_file = match file_key {
-                Some((a, l)) => {
-                    if l >= 32 {
-                        let mut i: u64 = 0
-                        // SAFETY: a..a+l はブートローダが読み込んだファイルの領域
-                        while i < 32 { out[i as usize] = unsafe { *((a + i) as *const u8) }; i += 1 }
-                        true
-                    } else { false }
+/// 所有者・ロックアウトの階層の認可を owner にする（まだ設定されていなければ）。所有者の認可が owner と一致すれば true
+fn ensure_owner_auth(t: &mut Tpm, owner: &[32]u8) -> bool {
+    let perm = match t.permanent() { Some(p) => p, None => return false }
+    let e: [0]u8 = []
+    if perm & tpm.PERM_OWNER_AUTH_SET == 0 {
+        if t.change_auth(tpm.RH_OWNER, &e, owner) != 0 { return false }
+        serial.puts("KURA-BOOT: TPM: owner authorization set (derived from the machine key)\n")
+    } else if t.change_auth(tpm.RH_OWNER, owner, owner) != 0 {
+        // 所有者の認可の誤りは辞書攻撃の対策の対象外なので、確かめてよい（ロックアウトの認可は確かめない）
+        return false
+    }
+    if perm & tpm.PERM_LOCKOUT_AUTH_SET == 0 {
+        if t.change_auth(tpm.RH_LOCKOUT, &e, owner) != 0 { return false }
+        serial.puts("KURA-BOOT: TPM: lockout authorization set (TPM2_Clear and dictionary-attack reset need it)\n")
+    }
+    true
+}
+
+/// 機械の秘密の置き場に、ポリシー policy で封印する（作る・書く・書込みの永久の禁止。所有者の認可で）
+fn seal_into(t: &mut Tpm, owner: &[32]u8, slot: usize, policy: &[32]u8, key: &[32]u8) -> u64 {
+    let idx = tpm.NV_KEY_SLOTS[slot]
+    if t.nv_attrs(idx).is_some() {
+        let u = t.nv_undefine(owner, idx)
+        if u != 0 { return u }
+    }
+    let attrs = tpm.NV_OWNERWRITE | tpm.NV_POLICYREAD | tpm.NV_WRITEDEFINE | tpm.NV_NO_DA
+    let mut rc = t.nv_define(owner, idx, attrs, policy, 32)
+    if rc == 0 { rc = t.nv_write_owner(owner, idx, key) }
+    if rc == 0 { rc = t.nv_write_lock_owner(owner, idx) }
+    rc
+}
+
+fn slot_name(s: usize) -> &'static str { if s == 0 { "A" } else { "B" } }
+
+/// 機械の秘密を TPM から取り出す（どちらの置き場もなければ file_key か TPM の乱数で作って封印する）。
+/// 戻り値は (Handoff.tpm に加える旗, 取り出した置き場（0・1、取り出せなければ 2）)
+pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) -> (u64, usize) {
+    let mut kb: [32]u8 = [0; 32]
+    let policy = match t.seal_policy() { Some(p) => p, None => { serial.puts("KURA-BOOT: TPM: cannot read the PCRs\n"); return (0, 2) } }
+    let mut written = false
+    let mut s: usize = 0
+    while s < 2 {
+        match t.nv_attrs(tpm.NV_KEY_SLOTS[s]) {
+            Some(a) => {
+                if a & tpm.NV_WRITTEN != 0 {
+                    written = true
+                    if t.nv_read(tpm.NV_KEY_SLOTS[s], true, &mut kb) == 0 {
+                        if file_key.is_some() {
+                            serial.puts("KURA-BOOT: TPM: the machine key is sealed in the TPM; \\kura\\machine.key on the ESP is ignored (remove it)\n")
+                        }
+                        serial.puts("KURA-BOOT: TPM: machine key unsealed from slot ")
+                        serial.puts(slot_name(s))
+                        serial.puts(" (PCR 0, 2, 4, 7, 8 match)\n")
+                        let auth = owner_auth(&kb)
+                        let mut f = boot.TPM_KEY_SEALED
+                        if ensure_owner_auth(t, &auth) { f |= boot.TPM_OWNER_AUTH } else { serial.puts("KURA-BOOT: TPM: WARNING: the owner authorization is not Kura's\n") }
+                        *out = kb
+                        return (f, s)
+                    }
                 }
-                None => false
             }
-            if !from_file && !t.random(out) { serial.puts("KURA-BOOT: TPM: GetRandom failed\n"); return 0 }
-            let attrs = tpm.NV_POLICYREAD | tpm.NV_POLICYWRITE | tpm.NV_WRITEDEFINE | tpm.NV_NO_DA
-            let mut rc = t.nv_define(idx, attrs, policy, 32)
-            if rc == 0 { rc = t.nv_write(idx, true, out) }
-            if rc == 0 { rc = t.nv_write_lock(idx) }
-            if rc != 0 {
-                serial.puts("KURA-BOOT: TPM: sealing the machine key failed (rc ")
-                serial.hex(rc)
-                serial.puts(")\n")
-                return if from_file { 0 } else { boot.TPM_KEY_REFUSED }
-            }
-            serial.puts(if from_file { "KURA-BOOT: TPM: machine key from \\kura\\machine.key sealed to PCR 0, 2, 4, 7, 8 (write-locked)\n" } else { "KURA-BOOT: TPM: new machine key from the TPM's RNG sealed to PCR 0, 2, 4, 7, 8 (write-locked)\n" })
-            boot.TPM_KEY_SEALED | boot.TPM_KEY_PROVISIONED
+            None => {}
         }
+        s += 1
     }
+    if written {
+        serial.puts("KURA-BOOT: TPM refused to unseal the machine key: firmware or boot loader differs from the sealed state; storage is unavailable\n")
+        return (boot.TPM_KEY_REFUSED, 2)
+    }
+    // 初回：ESP の鍵（なければ TPM の乱数）を封印する
+    let from_file = match file_key {
+        Some((a, l)) => {
+            if l >= 32 {
+                let mut i: u64 = 0
+                // SAFETY: a..a+l はブートローダが読み込んだファイルの領域
+                while i < 32 { kb[i as usize] = unsafe { *((a + i) as *const u8) }; i += 1 }
+                true
+            } else { false }
+        }
+        None => false
+    }
+    if !from_file && !t.random(&mut kb) { serial.puts("KURA-BOOT: TPM: GetRandom failed\n"); return (0, 2) }
+    let auth = owner_auth(&kb)
+    if !ensure_owner_auth(t, &auth) {
+        serial.puts("KURA-BOOT: TPM: the owner authorization is already set and does not come from this machine key; clear the TPM to provision\n")
+        return (if from_file { 0 } else { boot.TPM_KEY_REFUSED }, 2)
+    }
+    // 書かれていない置き場（前の封印の途中で止まったもの）は消す
+    if t.nv_attrs(tpm.NV_KEY_SLOTS[1]).is_some() { t.nv_undefine(&auth, tpm.NV_KEY_SLOTS[1]); }
+    let rc = seal_into(t, &auth, 0, &policy, &kb)
+    if rc != 0 {
+        serial.puts("KURA-BOOT: TPM: sealing the machine key failed (rc ")
+        serial.hex(rc)
+        serial.puts(")\n")
+        return (if from_file { 0 } else { boot.TPM_KEY_REFUSED }, 2)
+    }
+    serial.puts(if from_file { "KURA-BOOT: TPM: machine key from \\kura\\machine.key sealed to PCR 0, 2, 4, 7, 8 in slot A (write-locked)\n" } else { "KURA-BOOT: TPM: new machine key from the TPM's RNG sealed to PCR 0, 2, 4, 7, 8 in slot A (write-locked)\n" })
+    *out = kb
+    (boot.TPM_KEY_SEALED | boot.TPM_KEY_PROVISIONED | boot.TPM_OWNER_AUTH, 0)
 }
 
-/// /data の単調カウンタを用意する（なければ作る。空のパスワード：進めるのは TPM を持つ TPM サーバだけ）
-pub fn disk_counter(t: &mut Tpm) -> bool {
+/// 新しいブートローダ（Authenticode のハッシュ app）のために、もう一方の置き場へ機械の秘密を封印し直す。
+/// PCR 4 はイベントログの再生で予測する（ログどおりの再生が今の PCR 4 と一致することを確かめてから）。できれば新しい置き場
+pub fn reseal_for_loader(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, app: &[32]u8) -> Option[usize] {
+    let (actual, pred, me) = match t.replay_pcr4(app) {
+        Some(x) => x
+        None => { serial.puts("KURA-BOOT: TPM: cannot read the firmware event log (PCR 4)\n"); return None }
+    }
+    let mut now: [32]u8 = [0; 32]
+    if !t.pcr(4, &mut now) { return None }
+    let mut i = 0
+    while i < 32 {
+        if now[i] != actual[i] { serial.puts("KURA-BOOT: TPM: the event log does not reproduce PCR 4; not resealing\n"); return None }
+        i += 1
+    }
+    i = 0
+    let mut same = true
+    while i < 32 { if me[i] != app[i] { same = false }; i += 1 }
+    if same { serial.puts("KURA-BOOT: TPM: the update is the boot loader that is running; nothing to reseal\n"); return None }
+    let policy = match t.seal_policy_with(Some(pred)) { Some(p) => p, None => return None }
+    let ns = 1 - slot
+    let rc = seal_into(t, owner, ns, &policy, key)
+    if rc != 0 { serial.puts("KURA-BOOT: TPM: resealing failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
+    serial.puts("KURA-BOOT: TPM: machine key resealed in slot ")
+    serial.puts(slot_name(ns))
+    serial.puts(" for the new boot loader (predicted PCR 4 ")
+    hex4(&pred)
+    serial.puts(".. from the event log)\n")
+    Some(ns)
+}
+
+/// 取り出した置き場でない方の置き場（前のブートローダのための封印）を消す。消したら true
+pub fn remove_other_seal(t: &mut Tpm, owner: &[32]u8, slot: usize) -> bool {
+    let o = tpm.NV_KEY_SLOTS[1 - slot]
+    if t.nv_attrs(o).is_none() { return false }
+    let rc = t.nv_undefine(owner, o)
+    if rc != 0 { serial.puts("KURA-BOOT: TPM: cannot remove the other seal (rc "); serial.hex(rc); serial.puts(")\n"); return false }
+    serial.puts("KURA-BOOT: TPM: removed the machine key sealed for the previous boot loader (slot ")
+    serial.puts(slot_name(1 - slot))
+    serial.puts("); it can no longer unseal\n")
+    true
+}
+
+fn hex4(b: &[32]u8) {
+    let d = "0123456789abcdef".as_bytes()
+    let mut i = 0
+    while i < 4 { serial.putc(d[(b[i] >> 4) as usize]); serial.putc(d[(b[i] & 15) as usize]); i += 1 }
+}
+
+/// /data の単調カウンタを用意する（なければ作る。所有者の認可で作り、書くのは空のパスワード：進めるのは TPM を持つ TPM サーバだけ）
+pub fn disk_counter(t: &mut Tpm, owner: &[32]u8) -> bool {
     if t.nv_attrs(tpm.NV_DISK_COUNTER).is_some() { return true }
     let attrs = tpm.NV_COUNTER | tpm.NV_AUTHWRITE | tpm.NV_AUTHREAD | tpm.NV_NO_DA
     let e: [0]u8 = []
-    let rc = t.nv_define(tpm.NV_DISK_COUNTER, attrs, &e, 8)
+    let rc = t.nv_define(owner, tpm.NV_DISK_COUNTER, attrs, &e, 8)
     if rc != 0 { serial.puts("KURA-BOOT: TPM: cannot create the disk counter (rc "); serial.hex(rc); serial.puts(")\n") }
     rc == 0
 }
 
-/// ブートローダの終わりを PCR 8 に記録する（以後、封印した鍵と版の記録は読み書きできない）
+/// ブートローダの終わりを PCR 8 に記録する（以後、封印した鍵は読めない）
 pub fn cap(t: &mut Tpm) -> bool {
     let msg = "kura: boot loader done"
     t.measure(tpm.PCR_CAP, EV_SEPARATOR, msg.as_bytes().as_ptr() as u64, msg.len() as u64, msg)
