@@ -136,16 +136,29 @@ fn delete_file(root: u64, name: &str) -> bool {
     efi.call1(rd(h + efi.FILE_DELETE), h) == 0
 }
 
-/// ファイルを書く（あれば消してから作り直す）
+/// ファイルを書く。あれば同じディレクトリの項目のまま中身を書き換え（途中で消えている時間を作らない）、短くなれば切り詰める
 fn write_file(root: u64, name: &str, addr: u64, len: u64) -> bool {
-    delete_file(root, name);
     let mut p: [64]u16 = [0; 64]
     path16(name, &mut p)
     let mut h: u64 = 0
     let mode = efi.FILE_MODE_READ | efi.FILE_MODE_WRITE | efi.FILE_MODE_CREATE
     if call5(rd(root + efi.FILE_OPEN), root, &mut h as *mut u64 as u64, &p as *const [64]u16 as u64, mode, 0) != 0 { return false }
+    call2(rd(h + efi.FILE_SET_POSITION), h, 0)
     let mut n = len
-    let ok = call3(rd(h + efi.FILE_WRITE), h, &mut n as *mut u64 as u64, addr) == 0 && n == len
+    let mut ok = call3(rd(h + efi.FILE_WRITE), h, &mut n as *mut u64 as u64, addr) == 0 && n == len
+    // EFI_FILE_INFO（Size、FileSize、…）の FileSize を len にする
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    efi.guid(gp, 0x09576e92, 0x6d3f, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b])
+    let mut info: [512]u8 = [0; 512]
+    let ip = &mut info as *mut [512]u8 as u64
+    let mut isz: u64 = 512
+    if ok && efi.call4(rd(h + efi.FILE_GET_INFO), h, gp, &mut isz as *mut u64 as u64, ip) == 0 {
+        if rd(ip + 8) > len {
+            wr(ip + 8, len)
+            ok = efi.call4(rd(h + efi.FILE_SET_INFO), h, gp, isz, ip) == 0
+        }
+    } else { ok = false }
     let fl = efi.call1(rd(h + efi.FILE_FLUSH), h) == 0
     efi.call1(rd(h + efi.FILE_CLOSE), h)
     ok && fl
