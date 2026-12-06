@@ -624,7 +624,7 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
     cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", mem, "-smp", smp or os.environ.get("KURA_SMP", "4"), "-nographic", "-no-reboot",
            "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
-           "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
+           "-drive", "format=raw,file=" + (ESP_IMAGE if ESP_IMAGE else "fat:rw:" + os.path.join(BUILD, "esp")),
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + net_args() + list(extra)
     tpm_args, tpm_proc = start_swtpm()
     cmd += tpm_args
@@ -746,16 +746,163 @@ def build_loader(version):
     return data
 
 
-def stage_loader_update(efi, version, corrupt=False):
-    """ESP の \\kura\\update\\ に新しいブートローダと、開発用の鍵で署名した申込み（loader.sig）を置く"""
-    d = os.path.join(BUILD, "esp", "kura", "update")
-    os.makedirs(d, exist_ok=True)
+# ---------------- 本物の FAT16 の ESP（ブートローダが ESP に書く試験用） ----------------
+# QEMU の fat:rw:（ホストのディレクトリを見せる仮想 FAT）はゲストの書込みを確実には反映しないため、test-loader-update では
+# 本物の FAT16 のディスクイメージ（MBR + 1 区画、64 MiB）を作り、起動の合間にホストで読み書きする。ESP の名前はすべて 8.3 形式
+ESP_IMAGE = None
+FAT_SECTORS = 64 * 2048
+FAT_PART_LBA = 2048
+FAT_SPC = 4
+FAT_RESERVED = 4
+FAT_ROOT_ENTRIES = 512
+
+
+def _fat_geometry():
+    part = FAT_SECTORS - FAT_PART_LBA
+    root_secs = FAT_ROOT_ENTRIES * 32 // 512
+    clusters = (part - FAT_RESERVED - root_secs) // FAT_SPC
+    fatsz = ((clusters + 2) * 2 + 511) // 512
+    data = FAT_RESERVED + 2 * fatsz + root_secs
+    return part, fatsz, data, (part - data) // FAT_SPC
+
+
+def _name83(n):
+    base, _, ext = n.upper().partition(".")
+    assert 0 < len(base) <= 8 and len(ext) <= 3, "not an 8.3 name: " + n
+    return base.ljust(8).encode() + ext.ljust(3).encode()
+
+
+def fat_build(files, path):
+    """files：{"EFI/BOOT/BOOTX64.EFI": 中身, ...} から FAT16 のディスクイメージを作る"""
+    part, fatsz, data, nclus = _fat_geometry()
+    img = bytearray(FAT_SECTORS * 512)
+    # MBR：区画 1（FAT16 LBA、0x0E）
+    struct.pack_into("<B3sB3sII", img, 446, 0x80, b"\0\0\0", 0x0E, b"\0\0\0", FAT_PART_LBA, part)
+    img[510:512] = b"\x55\xAA"
+    base = FAT_PART_LBA * 512
+    bpb = struct.pack("<3s8sHBHBHHBHHHII", b"\xEB\x3C\x90", b"KURA    ", 512, FAT_SPC, FAT_RESERVED, 2, FAT_ROOT_ENTRIES, 0, 0xF8, fatsz, 32, 64, FAT_PART_LBA, part)
+    bpb += struct.pack("<BBBI11s8s", 0x80, 0, 0x29, 0x4B555241, b"KURA ESP   ", b"FAT16   ")
+    img[base:base + len(bpb)] = bpb
+    img[base + 510:base + 512] = b"\x55\xAA"
+    fat = [0xFFF8, 0xFFFF]
+    tree = {}
+    for p, d in files.items():
+        parts = p.strip("/").split("/")
+        node = tree
+        for q in parts[:-1]:
+            node = node.setdefault(q.upper(), {})
+        node[parts[-1].upper()] = d
+
+    def alloc(nbytes):
+        n = max(1, (nbytes + FAT_SPC * 512 - 1) // (FAT_SPC * 512))
+        first = len(fat)
+        assert first + n <= nclus + 2, "ESP image is full"
+        fat.extend(list(range(first + 1, first + n)) + [0xFFFF])
+        return first
+
+    def put(c, blob):
+        size = FAT_SPC * 512
+        for i in range(0, len(blob), size):
+            o = base + (data + (c - 2) * FAT_SPC) * 512
+            img[o:o + len(blob[i:i + size])] = blob[i:i + size]
+            c = fat[c]
+
+    def entry(name, attr, clus, size):
+        return name + bytes([attr]) + bytes(14) + struct.pack("<HI", clus, size)
+
+    def write_dir(node, me, parent):
+        ents = []
+        if me:
+            ents.append(entry(b".          ", 0x10, me, 0))
+            ents.append(entry(b"..         ", 0x10, parent, 0))
+        for n, v in sorted(node.items()):
+            if isinstance(v, dict):
+                c = alloc((len(v) + 2) * 32)
+                write_dir(v, c, me)
+                ents.append(entry(_name83(n), 0x10, c, 0))
+            else:
+                c = alloc(len(v)) if v else 0
+                if v:
+                    put(c, v)
+                ents.append(entry(_name83(n), 0x20, c, len(v)))
+        blob = b"".join(ents)
+        if me:
+            put(me, blob)
+        else:
+            assert len(ents) <= FAT_ROOT_ENTRIES
+            off = base + (FAT_RESERVED + 2 * fatsz) * 512
+            img[off:off + len(blob)] = blob
+    write_dir(tree, 0, 0)
+    fb = struct.pack("<%dH" % len(fat), *fat)
+    for k in range(2):
+        off = base + (FAT_RESERVED + k * fatsz) * 512
+        img[off:off + len(fb)] = fb
+    open(path, "wb").write(img)
+
+
+def fat_read(path):
+    """FAT16 のディスクイメージの全ファイル：{"EFI/BOOT/BOOTX64.EFI": 中身}（名前は大文字）"""
+    img = open(path, "rb").read()
+    lba = struct.unpack_from("<I", img, 446 + 8)[0]
+    base = lba * 512
+    spc = img[base + 13]
+    res, nf, nroot = struct.unpack_from("<HBH", img, base + 14)
+    fatsz = struct.unpack_from("<H", img, base + 22)[0]
+    fat_off = base + res * 512
+    root_off = fat_off + nf * fatsz * 512
+    data_off = root_off + nroot * 32
+
+    def chain(c, size=None):
+        out = bytearray()
+        n = 0
+        while 2 <= c < 0xFFF8 and n < 65536:
+            o = data_off + (c - 2) * spc * 512
+            out += img[o:o + spc * 512]
+            c = struct.unpack_from("<H", img, fat_off + 2 * c)[0]
+            n += 1
+        return bytes(out if size is None else out[:size])
+
+    files = {}
+
+    def walk(blob, prefix):
+        for i in range(0, len(blob), 32):
+            e = blob[i:i + 32]
+            if e[0] == 0:
+                break
+            if e[0] == 0xE5 or e[11] == 0x0F or e[11] & 0x08 or e[0:1] == b".":
+                continue
+            name = e[0:8].decode().rstrip()
+            ext = e[8:11].decode().rstrip()
+            full = prefix + name + ("." + ext if ext else "")
+            clus = struct.unpack_from("<H", e, 26)[0]
+            size = struct.unpack_from("<I", e, 28)[0]
+            if e[11] & 0x10:
+                walk(chain(clus), full + "/")
+            else:
+                files[full] = chain(clus, size) if size else b""
+    walk(img[root_off:data_off], "")
+    return files
+
+
+def esp_files():
+    """build/esp の全ファイル（ESP のイメージを作る元）"""
+    root = os.path.join(BUILD, "esp")
+    out = {}
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            p = os.path.join(d, f)
+            out[os.path.relpath(p, root).replace(os.sep, "/").upper()] = open(p, "rb").read()
+    return out
+
+
+def stage_loader_update(files, efi, version, corrupt=False):
+    """ESP（files）の \\kura\\update\\ に新しいブートローダと、開発用の鍵で署名した申込み（loader.sig）を置く"""
     body = struct.pack("<QQ", LOADER_UPDATE_MAGIC, version) + hashlib.sha256(efi).digest() + authenticode(efi)
     sig = key().sign(body)
     if corrupt:
         sig = bytes([sig[0] ^ 1]) + sig[1:]
-    open(os.path.join(d, "BOOTX64.EFI"), "wb").write(efi)
-    open(os.path.join(d, "loader.sig"), "wb").write(body + sig)
+    files["KURA/UPDATE/BOOTX64.EFI"] = efi
+    files["KURA/UPDATE/LOADER.SIG"] = body + sig
     return authenticode(efi)
 
 
@@ -848,36 +995,46 @@ def main():
     elif cmd == "test-loader-update":
         # SR-07（運用）：ブートローダを更新しても /data を読めること。古いブートローダが署名済みの申込みを確かめ、
         # イベントログから新しいブートローダの PCR 4 を予測して鍵を封印し直し、入れ替える。新しいブートローダが初めて
-        # 鍵を取り出したら前の封印を消すので、古いブートローダに戻されても鍵は出ない
+        # 鍵を取り出したら前の封印を消すので、古いブートローダに戻されても鍵は出ない。ESP は本物の FAT16 のイメージ
         if not use_tpm():
             sys.exit("kura: test-loader-update needs swtpm")
+        global ESP_IMAGE
         build()
         new_disk()
         t = int(os.environ.get("KURA_TIMEOUT", "600"))
-        esp_loader = os.path.join(BUILD, "esp", "EFI", "BOOT", "BOOTX64.EFI")
-        upd = os.path.join(BUILD, "esp", "kura", "update")
+        ESP_IMAGE = os.path.join(BUILD, "esp.img")
+        L = "EFI/BOOT/BOOTX64.EFI"
+        files = esp_files()
+        fat_build(files, ESP_IMAGE)
         rc1, out1 = qemu(timeout=t)
-        v1 = open(esp_loader, "rb").read()
+        v1 = files[L]
         v2 = build_loader(2)
-        a2 = stage_loader_update(v2, 2)
+        files = fat_read(ESP_IMAGE)
+        a2 = stage_loader_update(files, v2, 2)
+        fat_build(files, ESP_IMAGE)
         print("\nkura: staged boot loader version 2 (Authenticode %s.., version 1 is %s..)" % (a2.hex()[:16], authenticode(v1).hex()[:16]))
         rc2, out2 = qemu(timeout=t)
-        now = open(esp_loader, "rb").read()
-        installed = now == v2 and not os.path.exists(os.path.join(upd, "loader.sig"))
-        print("kura: ESP boot loader after the update boot: %d bytes (version 2 is %d), same as version 2: %s, update files removed: %s"
-              % (len(now), len(v2), now == v2, not os.path.exists(os.path.join(upd, "loader.sig"))))
-        os.unlink(os.path.join(BUILD, "esp", "kura", "machine.key"))
-        stage_loader_update(v1, 1)
+        files = fat_read(ESP_IMAGE)
+        installed = files.get(L) == v2 and "KURA/UPDATE/LOADER.SIG" not in files and "KURA/UPDATE/BOOTX64.EFI" not in files
+        print("kura: ESP after the update boot: boot loader is version 2: %s, update files removed: %s"
+              % (files.get(L) == v2, "KURA/UPDATE/LOADER.SIG" not in files))
+        files.pop("KURA/MACHINE.KEY", None)
+        stage_loader_update(files, v1, 1)
+        fat_build(files, ESP_IMAGE)
         print("kura: removed \\kura\\machine.key; staged a signed downgrade to version 1")
         rc3, out3 = qemu(timeout=t)
-        open(esp_loader, "wb").write(v1)
-        stage_loader_update(v2, 3, corrupt=True)
+        files = fat_read(ESP_IMAGE)
+        files[L] = v1
+        stage_loader_update(files, v2, 3, corrupt=True)
+        fat_build(files, ESP_IMAGE)
         print("kura: put boot loader version 1 back; staged an update with a broken signature")
         rc4, out4 = qemu(timeout=t)
+        ESP_IMAGE = None
         ok1 = "sealed to PCR 0, 2, 4, 7, 8 in slot A" in out1 and "owner authorization set" in out1 and "KTEST: ALL PASSED" in out1
         ok2 = ("machine key resealed in slot B for the new boot loader" in out2 and "boot loader version 2 installed" in out2
                and "KTEST: ALL PASSED" in out2 and installed)
         ok3 = ("boot loader (written in Tsurugi), version 2" in out3 and "machine key unsealed from slot B" in out3
+               and "measured in PCR 4 as " + a2.hex() in out3
                and "removed the machine key sealed for the previous boot loader (slot A)" in out3
                and "update refused: not newer than the running boot loader" in out3
                and "KTEST: F-0 PASS" in out3 and "KTEST: ALL PASSED" in out3)
