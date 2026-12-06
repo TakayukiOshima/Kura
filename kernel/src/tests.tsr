@@ -13,6 +13,7 @@ use kura_kernel.ipc.ipc
 use kura_kernel.sched.sched
 use kura_abi
 use kura_kernel.arch.iommu
+use kura_kernel.arch.pcid
 
 @align(4096)
 static mut ARENA: [4194304]u8 = [0; 4194304]
@@ -296,4 +297,63 @@ fn fuzz_capability_operations() {
     while i < 64 { assert(cte(s(i)).cap.is_null()); i += 1 }
     assert(untyped.watermark(&cte(s(0)).cap) == 0)
     assert(untyped.retype(s(0), kura_abi.OBJ_UNTYPED, 20 - 1, &cn, 1, 2) == kura_abi.OK)
+}
+
+/// PCID（SR-06）：同じ VSpace へ戻るときは TLB を消さずに載せ、マップを変えた・作り直した VSpace は消して載せる
+@test
+fn pcid_generations() {
+
+    let nf = pcid.NOFLUSH
+    // PCID を使っていないコアや ASID 0 は、表の物理アドレスをそのまま書く（TLB を消す）
+    assert(pcid.choose(0, 0x10000, 1) == 0x10000)
+    pcid.test_enable(0)
+    pcid.new_vspace(1)
+    pcid.new_vspace(2)
+    assert(pcid.choose(0, 0x10000, 0) == 0x10000)
+    // 初めて載せる：PCID 1 を貸し、カーネル用もユーザ用も消す
+    assert(pcid.choose(0, 0x10000, 1) == 0x10001)
+    assert(pcid.user_noflush(0) == 0)
+    assert(pcid.user_noflush(0) == nf)
+    assert(pcid.choose(0, 0x20000, 2) == 0x20002)
+    assert(pcid.user_noflush(0) == 0)
+    // 戻ってくる：消さない
+    assert(pcid.choose(0, 0x10000, 1) == 0x10001 | nf)
+    assert(pcid.user_noflush(0) == nf)
+    // 載せたままマップを外した：カーネル用はその場で invlpg、ユーザ用は戻るときに消す。次に載せるときは消さない
+    pcid.flush_local(0, 1, true, 0x40_0000, false)
+    assert(pcid.user_noflush(0) == 0)
+    assert(pcid.choose(0, 0x10000, 1) == 0x10001 | nf)
+    // 載せていない VSpace 2 のマップを外した：次に載せるときに消す
+    pcid.flush_local(0, 2, false, 0x40_0000, false)
+    assert(pcid.choose(0, 0x20000, 2) == 0x20002)
+    assert(pcid.user_noflush(0) == 0)
+    assert(pcid.choose(0, 0x20000, 2) == 0x20002 | nf)
+    // 同じ ASID・同じ物理アドレスで VSpace を作り直した：世代が新しいので消す
+    pcid.new_vspace(1)
+    assert(pcid.choose(0, 0x10000, 1) == 0x10001)
+    // 同じ物理アドレスに別の ASID で作り直した：消す
+    pcid.new_vspace(3)
+    assert(pcid.choose(0, 0x10000, 3) == 0x10001)
+    // 7 つ目の VSpace：PCID を順に取り上げ、取り上げられた VSpace は次に消して載せる
+    let mut a: u64 = 10
+    while a < 17 {
+        pcid.new_vspace(a)
+        let v = pcid.choose(0, a << 16, a)
+        assert(v & nf == 0)
+        let p = v & 0xFFF
+        assert(p >= 1 && p <= pcid.NSLOTS)
+        assert(v & !0xFFF == a << 16)
+        a += 1
+    }
+    // 直前の 6 つは残っている
+    let mut b: u64 = 11
+    while b < 17 {
+        assert(pcid.choose(0, b << 16, b) & nf == nf)
+        b += 1
+    }
+    // 最初のもの（10）は取り上げられた
+    assert(pcid.choose(0, 10 << 16, 10) & nf == 0)
+    // 別のコアは別に貸す
+    pcid.test_enable(1)
+    assert(pcid.choose(1, 0x20000, 2) == 0x20001)
 }

@@ -134,9 +134,10 @@ fn finalize(slot: u64) {
             smp.sync_vspace(obj, smp.REQ_EVICT)
             if smp.cur_vs() == obj {
                 // SAFETY: KERNEL_CR3 は有効な最上位ページテーブル
-                kura_kernel.arch.cpu.write_cr3(unsafe { smp.KERNEL_CR3 })
+                kura_kernel.arch.pcid.load_kernel(smp.this_core(), unsafe { smp.KERNEL_CR3 })
                 smp.set_cur_vs(0)
             }
+            kura_kernel.arch.spec.forget(obj)
             vspace.asid_free(cte(slot).cap.w1 & 0xFFF)
         }
         kura_abi.OBJ_CNODE => {

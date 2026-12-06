@@ -75,12 +75,13 @@ fn next(table: u64, va: u64, level: u64) -> u64 {
     e & ADDR_MASK
 }
 
-/// va の TLB を無効化する。自分のコアで載っていれば invlpg、他のコアで載っていれば TLB の消去を頼んで完了を待つ（シュートダウン）。
-/// 載っていない VSpace の TLB は CR3 の切替えで消える
-pub fn flush(pml4: u64, va: u64) {
+/// va（whole なら VSpace 全体、表を外したとき）の TLB を無効化する。自分のコアで載っていれば invlpg、他のコアで載っていれば
+/// TLB の消去を頼んで完了を待つ（シュートダウン）。載っていないコアの TLB は、次に載せるときに PCID の世代の違いで消える
+/// （PCID がなければ CR3 の切替えで消える）
+pub fn flush(asid: u64, pml4: u64, va: u64, whole: bool) {
     // SAFETY: 起動時に書かれる
     if !unsafe { ON_HW } { return }
-    if smp.cur_vs() == pml4 { cpu.invlpg(va) }
+    kura_kernel.arch.pcid.flush_local(smp.this_core(), asid, smp.cur_vs() == pml4, va, whole)
     smp.sync_vspace(pml4, smp.REQ_FLUSH)
 }
 
@@ -176,7 +177,7 @@ pub fn unmap_frame(frame_slot: u64) -> u64 {
                 }
             }
         }
-        flush(pml4, vaddr)
+        flush(asid, pml4, vaddr, false)
     }
     cte(frame_slot).cap.w1 = 0
     kura_abi.OK
@@ -233,7 +234,7 @@ pub fn unmap_table(pt_slot: u64) -> u64 {
                 if level == 3 { phys.wr64(ep + 4096, 0) }
             }
         }
-        flush(pml4, vaddr)
+        flush(asid, pml4, vaddr, true)
     }
     let c = &mut cte(pt_slot).cap
     c.w1 = 0

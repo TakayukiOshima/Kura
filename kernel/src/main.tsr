@@ -73,6 +73,9 @@ extern "C" fn kura_main(handoff: u64) {
     }
     cpu.write_cr3(kpml4)
     kura_kernel.arch.kpti.init(h, gdt.idt_va(), kpt)
+    // Spectre v2 の対策と PCID：CPU の機能を調べて方針を決める（コアの設定で使う）
+    kura_kernel.arch.spec.init()
+    kura_kernel.arch.pcid.init()
     gdt.init_core(0)
     // SAFETY: 起動時に BSP だけが実行する。CLEAN_FPU は fxsave に必要な 16 バイト境界の 512 バイトの静的領域
     unsafe {
@@ -105,6 +108,8 @@ extern "C" fn kura_main(handoff: u64) {
     // CR3 を読み直して恒等写像を外した表を有効にする
     // SAFETY: 起動時に書かれた値を読む
     cpu.write_cr3(unsafe { vspace.KERNEL_PML4 })
+    // カーネルの半分のマップが確定した：PCID を使い始める（AP はロックを取った後、同じ時点以降に始める）
+    kura_kernel.arch.pcid.enable_core(0, unsafe { vspace.KERNEL_PML4 })
     console.puts("kura: entering user space\n")
     // SAFETY: root task を実行可能にした。entry.S が次のスレッドを選んで戻る
     unsafe { kura_return_to_user() }
@@ -121,6 +126,8 @@ extern "C" fn kura_ap_main(core: u64) {
     unsafe { asm("fninit", "") }
     mp.mark_online(core)
     smp.lock()
+    // BSP が起動処理（恒等写像を外す）を終えてロックを放した後なので、カーネルの半分のマップは確定している
+    kura_kernel.arch.pcid.enable_core(core, unsafe { vspace.KERNEL_PML4 })
     // SAFETY: このコアの準備ができた。entry.S が次のスレッドを選んで戻る（なければアイドル）
     unsafe { kura_return_to_user() }
 }

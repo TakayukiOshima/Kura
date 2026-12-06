@@ -11,6 +11,8 @@ kind = "kernel"
 linker-script = "kernel.ld"
 asm = ["src/arch/entry.S"]
 entry = "_start"
+# Spectre v2（SR-06）：間接分岐を retpoline にする（ジャンプテーブルも作らない）。thunk は entry.S に置く
+cflags = ["-mretpoline-external-thunk"]
 
 [dependencies]
 kura_abi = { path = "../abi" }

@@ -11,9 +11,14 @@
  * +40 トランポリンのスタックの先頭。
  * KPTI：ユーザは VSpace のユーザ用の表（カーネル用 + 4 KiB）で動く。入口で CR3 のビット 12 を落としてカーネル用へ、
  * 出口で立ててユーザ用へ切り替える。切替えの前後で動くコードはすべて .text.kpti（ユーザの表にもある）に置く。
+ * PCID（pcid.tsr）：ユーザ用の表の PCID はカーネル用の PCID | 0x800。入口ではビット 12 と 11 を落とし、入口のページの +16 の値
+ * （PCID を使うコアではビット 63 = TLB を消さない、使わなければ 0）を足す。出口ではビット 12 と 11 を立て、+24 の値を足す
+ * （ユーザ用の PCID の TLB を消すときは 0）。
  */
     .set G_URSP, 0
     .set G_URAX, 8
+    .set G_KNOFLUSH, 16
+    .set G_UNOFLUSH, 24
     .set G_KSTACK, 4104
     .set G_TCB, 4112
     .set G_SCRATCH, 4120
@@ -45,7 +50,8 @@ kura_syscall_entry:
     movq %rax, %gs:G_URAX
     /* カーネル用の表へ（ユーザ用 = カーネル用 + 4 KiB） */
     movq %cr3, %rax
-    andq $-4097, %rax
+    andq $-6145, %rax
+    orq %gs:G_KNOFLUSH, %rax
     movq %rax, %cr3
     movq %gs:G_URAX, %rax
     movq %gs:G_TCB, %rsp
@@ -352,7 +358,8 @@ isr_common:
     /* カーネル用の表へ。スタックはトランポリン（入口のページ、両方の表にある） */
     movq %rax, %gs:G_URAX
     movq %cr3, %rax
-    andq $-4097, %rax
+    andq $-6145, %rax
+    orq %gs:G_KNOFLUSH, %rax
     movq %rax, %cr3
     movq %gs:G_URAX, %rax
     movq %rax, %gs:G_SCRATCH
@@ -400,17 +407,26 @@ kernel_trap:
     pushq %r10
     pushq %r11
     /* 出口の途中（ユーザ用の表に切り替えた後）に NMI などが来たときは、カーネル用の表へ戻してから処理し、元に戻す */
+    /* GS はユーザのものかもしれない（syscall の直後の swapgs より前の NMI）ので、TLB を消さないビットは CR4.PCIDE から決める */
     movq %cr3, %rax
     pushq %rax
-    andq $-4097, %rax
-    movq %rax, %cr3
+    andq $-6145, %rax
+    movq %cr4, %rcx
+    btq $17, %rcx
+    jnc 1f
+    btsq $63, %rax
+1:  movq %rax, %cr3
     movq 80(%rsp), %rdi
     movq 88(%rsp), %rsi
     leaq 96(%rsp), %rdx
     movq %cr2, %rcx
     call kura_kernel_trap
     popq %rax
-    movq %rax, %cr3
+    movq %cr4, %rcx
+    btq $17, %rcx
+    jnc 1f
+    btsq $63, %rax
+1:  movq %rax, %cr3
     popq %r11
     popq %r10
     popq %r9
@@ -457,7 +473,8 @@ kura_return_to_user:
     /* ユーザへ戻る前に CPU バッファを消去する（MDS 対策、SR-06） */
     verw kura_user_ds(%rip)
     movq %cr3, %rax
-    orq $0x1000, %rax
+    orq $0x1800, %rax
+    orq %gs:G_UNOFLUSH, %rax
     movq %rax, %cr3
     movq %gs:G_URSP, %rsp
     movq %gs:G_URAX, %rax
@@ -489,7 +506,8 @@ kura_return_to_user:
     pushq 0(%rax)
     verw kura_user_ds(%rip)
     movq %cr3, %rax
-    orq $0x1000, %rax
+    orq $0x1800, %rax
+    orq %gs:G_UNOFLUSH, %rax
     movq %rax, %cr3
     popq %rax
     swapgs
@@ -777,6 +795,25 @@ boot_stack:
 boot_stack_top:
 
     .text
+/* 戻りアドレスの予測（RSB）を埋め直す（Spectre v2・SpectreRSB、spec.tsr）。32 回の call で、どれも投機的に戻ると
+ * pause; lfence の輪に捕まる場所を積み、最後にスタックを元に戻す。呼出し元の戻りアドレスは最後の ret で正しく使われる */
+    .globl kura_rsb_fill
+kura_rsb_fill:
+    movl $16, %ecx
+1:  call 2f
+3:  pause
+    lfence
+    jmp 3b
+2:  call 4f
+5:  pause
+    lfence
+    jmp 5b
+4:  decl %ecx
+    jnz 1b
+    addq $256, %rsp
+    lfence
+    ret
+
 /* Tsurugi から割込み入口・syscall 入口のアドレスを得るための補助 */
     .globl kura_isr_addr
 kura_isr_addr:
@@ -865,7 +902,9 @@ tramp64:
     movq (TRAMP + 0xF08), %rsp
     movq (TRAMP + 0xF10), %rdi
     movq (TRAMP + 0xF18), %rax
-    jmpq *%rax
+    /* 間接分岐を使わずにカーネルへ移る（カーネルに間接分岐を置かない、Spectre v2） */
+    pushq %rax
+    ret
     .p2align 3
 tramp_gdt:
     .quad 0

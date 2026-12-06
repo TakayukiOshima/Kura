@@ -137,7 +137,7 @@ tools/ci.sh integration
 tools/ci.sh fuzz
 ```
 
-- `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
+- `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
 - `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・1 コアと 2 コアの `test`。
@@ -250,7 +250,7 @@ SMP の試験（FR-10）：
 | T-12-HTTP | ホストからゲストの HTTP サーバへ（ポート転送） | 合格（`HOST-HTTP: PASS`） |
 | T-12-NGINX | 本物の nginx（`test-nginx`） | 合格（index.html・256 KiB（TCG で 約 300 KiB/s）・同時 4 本・404・keep-alive・206。アクセスログの行の数を ktest が /data で確かめ、SIGTERM で終了コード 0） |
 
-カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification・IOSpace（割当て・マップ・世代による古い Unmap の無視）など 11 件が合格。
+カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification・IOSpace（割当て・マップ・世代による古い Unmap の無視）・PCID の貸し借り（同じ VSpace へ戻るときは TLB を消さない・マップを外した／作り直した VSpace は消す・7 つ目で取り上げる）など 13 件が合格。
 
 ## 要件の実装状況
 
@@ -281,7 +281,7 @@ SMP の試験（FR-10）：
 | SR-03 | △ | Intel VT-d（`kernel/src/arch/iommu.tsr`）。カーネルは起動時に DMA の再マップを有効にし、割り当てのないデバイスの DMA はすべて拒否する。IOSpace（デバイス 1 台分の DMA 空間、IOVA 0〜2 MiB）を root task がデバイスに割り当て、ドライバの DMA 用メモリだけをマップする（I-1 で確認）。ドライバを止める間はバスマスタも切る。AMD-Vi・SMMU、割込みの再マップ、バス 0 以外のデバイス、ページテーブルのキャッシュの掃き出し（非コヒーレントな装置）は未対応 |
 | SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
 | SR-05 | × | CET（言語側のコード生成オプションが必要） |
-| SR-06 | △ | KPTI（`kernel/src/arch/kpti.tsr`、Meltdown 対策）：ユーザのスレッドはカーネルを写さない表で動き、見えるカーネルのページは入口のコード（1 ページ）・CPU の入口の領域（コアごとに 2 ページ）・IDT だけ（起動時の自己検査と K-1 で確認）。グローバルページは使わない。ユーザへ戻る前の verw（MDS 対策）。IBRS・IBPB・retpoline（Spectre v2）と PCID は未実装 |
+| SR-06 | ○ | KPTI（`kernel/src/arch/kpti.tsr`、Meltdown 対策）：ユーザのスレッドはカーネルを写さない表で動き、見えるカーネルのページは入口のコード（1 ページ）・CPU の入口の領域（コアごとに 2 ページ）・IDT だけ（起動時の自己検査と K-1 で確認）。グローバルページは使わない。ユーザへ戻る前の verw（MDS 対策）。Spectre v2（`kernel/src/arch/spec.tsr`）：カーネルは retpoline でビルドし（`-mretpoline-external-thunk`、ジャンプテーブルも作らない）、間接分岐が 1 つもないことを CI で確かめる（AP の起動のジャンプも push と ret にした）。拡張 IBRS があれば常に有効、IBRS だけの CPU ではカーネルに入るたびに立てて戻る前に下ろす。STIBP を立て、別のユーザのアドレス空間へ切り替えるたびに IBPB と RSB の埋め直し（SpectreRSB）。PCID（`kernel/src/arch/pcid.tsr`）：コアごとに 6 つの PCID を VSpace に貸し、カーネル用とユーザ用の表を別の PCID（n と n &#124; 0x800）にして、入口・出口の CR3 の切替えと VSpace の切替えで TLB を消さない。古い項目は VSpace ごとの世代で消す。QEMU の TCG は PCID・IBRS・IBPB を持たないため、手元の結合テストでは「なし」の経路を通り、PCID の判断は単体テストで確かめる（KVM のある GitHub Actions では `-cpu max` がホストの機能を見せる） |
 | SR-07 | ○ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。TPM 2.0（UEFI の TCG2）で、カーネル・initrd・署名ファイルを PCR 9 に計測し、ホストで再計算した値と一致することを確かめる（TPM-2）。機械の秘密は TPM の NV に封印し（PCR 0・2・4・7・8 の PolicyPCR、書込みは所有者の認可で一度だけ）、ブートローダを変えると TPM が出さない（`test-tpm-seal`）。署名済みのブートローダの更新では、動いているブートローダがイベントログから新しい PCR 4 を予測して封印し直し、前の封印を消す（`test-loader-update`）。所有者・ロックアウトの認可は機械の秘密から導いた値。起動した版の最大値を TPM に記録し、古い版を拒む（`test-rollback`） |
 | SR-08 | ○ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。initrd は全体のハッシュ（dm-verity 相当のハッシュ木はない）。/data はブロックごとの HMAC とハッシュの一覧で改ざんを検知し、ディスク全体を古い写しに戻す攻撃は TPM の単調カウンタ（コミットごとに進める）との照合で検知する（`test-rollback`） |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
@@ -314,7 +314,7 @@ SMP の試験（FR-10）：
 | PCI の構成空間 | （記載なし） | root task だけが ECAM を触り、BAR の大きさを測ってその範囲のデバイス Untyped から Frame を切り出す。ドライバには構成空間の写しを渡す | ドライバが BAR を通常メモリに向けて DMA の制限を破ることを防ぐ |
 | デバイス領域の Untyped | PCI の MMIO 窓 | メモリマップの RAM 以外の物理アドレス全体（4 GiB 未満の窓と、64 ビットの窓）。デバイス Untyped はより小さいデバイス Untyped に分けられる | 64 ビットの BAR（OVMF は virtio の BAR を 0xC0_0000_0000 に置く）を扱うため |
 | Linux のシグナルの配送 | （記載なし） | 互換レイヤが、syscall を終えて戻るとき・待っている syscall（futex・sleep・read・poll など）を EINTR で終えるとき・例外のときに、スレッドのレジスタを読んでユーザのスタックに rt_sigframe（ucontext・siginfo）を作り、ハンドラへ向ける。rt_sigreturn で戻す。syscall をせずに計算し続けるスレッドには次の syscall まで届かない。FPU・SSE の状態は保存しない。停止のシグナル（SIGSTOP など）は無視、SIGPIPE は送らない（EPIPE だけ） | 走っている他のスレッドを止めて書き換えると、送信中の syscall を失うおそれがあるため |
-| KPTI | （記載なし。SR-06 は要件のみ） | VSpace は 8 KiB（カーネル用とユーザ用の最上位の表）。入口で CR3 のビット 12 を落とし、出口で立てる。CPU の入口の領域は固定の仮想アドレス（0xFFFF_FE00_0000_0000）で、コアごとに入口のページ（GDT・TSS・トランポリンのスタック・退避用の欄）・カーネル専用の非公開のページ（GS + 4 KiB）・IST のスタック。出口の最後の数語はトランポリンのスタックか入口のページに移してから表を切り替える | Linux と同じ考え方を最小の形で。PCID は使わず、CR3 の切替えで TLB が消える（性能は今後） |
+| KPTI | （記載なし。SR-06 は要件のみ） | VSpace は 8 KiB（カーネル用とユーザ用の最上位の表）。入口で CR3 のビット 12 を落とし、出口で立てる。CPU の入口の領域は固定の仮想アドレス（0xFFFF_FE00_0000_0000）で、コアごとに入口のページ（GDT・TSS・トランポリンのスタック・退避用の欄）・カーネル専用の非公開のページ（GS + 4 KiB）・IST のスタック。出口の最後の数語はトランポリンのスタックか入口のページに移してから表を切り替える。PCID を使うコアでは、入口・出口で CR3 のビット 11（ユーザ用の PCID）も切り替え、ビット 63（TLB を消さない）を立てる（入口のページの +16・+24 の値を足す。ユーザ用の PCID の TLB を消すときは出口で +24 を 0 にする） | Linux と同じ考え方を最小の形で。PCID はコアごとに 6 つを貸す方式（Linux と同じ）で、VSpace ごとの世代を比べて古い項目を消す。INVPCID は使わない（ユーザ用の PCID は出口で CR3 を消す形で書けば足りる） |
 | SMP の同期 | （記載なし） | 他のコアへの TLB の消去・スレッドからの退避の要求は、相手がロック待ちの間にも処理し、要求元はロックを持ったまま完了を待つ | ロックを持ったまま他のコアを待っても行き詰まらない（TLA+ の KuraSmpSync で検査） |
 | CDT の下位ビット | prev の bit0 revocable、next の bit0 first_badged | prev・next の下位 5 ビットずつに CDT 上の深さ（10 ビット） | 深さがあれば子孫の範囲が「直後の、深さが大きい並び」で決まり、revoke と検証（cdt_insert_remove）が単純になる。追加メモリなしは同じ |
 | 子孫のある Delete | （記載なし） | RevokeFirst を返す | 「最後の参照」の判定を局所的にし、ゾンビ状態を作らない |
@@ -329,7 +329,7 @@ SMP の試験（FR-10）：
 
 ## 今後の作業
 
-性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、PCID（KPTI の CR3 切替えでの TLB の消去を避ける）と Spectre v2 の対策、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
+性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
 ファームウェアの更新（PCR 0）での再封印・TPM の測定ログ（イベントログ）を使った遠隔証明、UEFI Secure Boot、大きなファイル、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
 Linux 互換（nginx の master・worker の構成（fork）、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、Isabelle/HOL・Coq による証明、カバレッジに導かれたファジング（ネットワークのパケット・ディスクの形式）、実機での性能測定。
 

@@ -12,6 +12,8 @@ use kura_kernel.arch.cpu
 use kura_kernel.arch.apic
 use kura_kernel.arch.gdt
 use kura_kernel.arch.smp
+use kura_kernel.arch.pcid
+use kura_kernel.arch.spec
 use kura_kernel.invoke
 use kura_kernel.audit
 use kura_kernel.console
@@ -72,6 +74,8 @@ fn fastpath_target(ci: u64, tp: u64, ep: u64, now: u64) -> u64 {
 /// syscall の処理（entry.S から呼ばれる。レジスタは現在の TCB に保存済み）
 @export
 extern "C" fn kura_syscall() {
+    // IBRS をカーネルに入るたびに立てる CPU では、ここで立てる（間接分岐より前、Spectre v2）
+    spec.enter_kernel()
     // ビッグカーネルロック（kura_prepare_return がユーザへ戻る直前に放す）
     smp.lock()
     let ci = this_core()
@@ -252,6 +256,7 @@ fn device_irq(v: u64, now: u64) {
 /// ユーザ空間で起きた割込み・例外
 @export
 extern "C" fn kura_user_trap(vec: u64, err: u64, cr2: u64) {
+    spec.enter_kernel()
     // 同期の要求（TLB の消去・スレッドからの退避）はロックを取る前に処理する（要求元はロックを持ったまま待っている）
     if vec == smp.SYNC_VECTOR {
         smp.service()
@@ -396,7 +401,7 @@ extern "C" fn kura_prepare_return() -> u64 {
                 save_fpu(ci)
                 if smp.cur_vs() != 0 {
                     // SAFETY: KERNEL_CR3 は有効な最上位ページテーブル
-                    cpu.write_cr3(unsafe { smp.KERNEL_CR3 })
+                    pcid.load_kernel(ci, unsafe { smp.KERNEL_CR3 })
                     smp.set_cur_vs(0)
                 }
                 apic.set_deadline(sched.next_deadline(ci, now))
@@ -422,9 +427,12 @@ extern "C" fn kura_prepare_return() -> u64 {
         }
         let pml4 = vs.obj()
         if smp.cur_vs() != pml4 {
-            cpu.write_cr3(pml4)
+            pcid.load(ci, pml4, vs.w1 & 0xFFF)
             smp.set_cur_vs(pml4)
+            // 別のユーザのアドレス空間へ移るとき：分岐予測を捨て、戻りアドレスの予測を埋め直す（Spectre v2）
+            spec.switch_user(ci, pml4)
         }
+        pcid.before_return(ci)
         switch_fpu(ci, tp)
         // スレッドローカル記憶（FS ベース、L_TCB_SET_TLS）
         cpu.wrmsr(0xC000_0100, t.ctx[18])
@@ -434,6 +442,7 @@ extern "C" fn kura_prepare_return() -> u64 {
         c.last_entry = n2
         smp.send_kicks()
         smp.unlock()
+        spec.leave_kernel()
         return phys.va(tp)
     }
 }

@@ -1,0 +1,130 @@
+//! Spectre v2（分岐先の注入、SR-06）の対策。
+//!
+//! - retpoline：カーネルは `-mretpoline-external-thunk` でビルドする。間接分岐を retpoline の thunk 経由にし、
+//!   ジャンプテーブルも作らない。Tsurugi のコードには関数ポインタの呼出しがないので、カーネルの間接分岐は
+//!   AP の起動の 1 か所（恒等写像からカーネルへの jmp、ユーザが動く前）だけになる（`tools/kura.py check-indirect` が CI で確かめる）。
+//! - IBRS：拡張 IBRS（IA32_ARCH_CAPABILITIES.IBRS_ALL）があれば起動時に一度立てて常に有効にする。
+//!   なければ（IBRS だけの CPU）カーネルに入るたびに立て、ユーザへ戻る前に下ろす（RSB が空のときに ret が
+//!   分岐先予測を使う CPU でも、カーネルの中の予測をユーザが操作できないようにする）。
+//! - STIBP：あれば立てる（同じコアのもう一方の論理 CPU から分岐予測を操作されないようにする）。
+//! - IBPB：別のユーザのアドレス空間へ切り替えるたびに分岐予測を捨てる（プロセス間）。
+//! - RSB の埋め直し：別のアドレス空間へ切り替えるたびに、戻りアドレスの予測を無害な場所で埋める（SpectreRSB）。
+
+use kura_kernel.arch.cpu
+use kura_kernel.console
+
+extern "C" {
+    fn kura_rsb_fill()
+}
+
+const MSR_SPEC_CTRL: u64 = 0x48
+const MSR_PRED_CMD: u64 = 0x49
+const MSR_ARCH_CAPABILITIES: u64 = 0x10A
+const SPEC_IBRS: u64 = 1
+const SPEC_STIBP: u64 = 2
+const PRED_IBPB: u64 = 1
+
+/// IBRS の使い方
+pub const MODE_NONE: u64 = 0
+pub const MODE_ENTRY: u64 = 1
+pub const MODE_ENHANCED: u64 = 2
+
+static mut MODE: u64 = 0
+static mut HAS_SPEC_CTRL: bool = false
+static mut HAS_IBPB: bool = false
+static mut HAS_STIBP: bool = false
+/// カーネルの中・ユーザの間の IA32_SPEC_CTRL の値
+static mut KERNEL_VAL: u64 = 0
+static mut USER_VAL: u64 = 0
+/// コアごとに、最後に動かしたユーザのアドレス空間（IBPB と RSB の埋め直しを、別の空間へ移るときだけ行う）
+static mut LAST_USER: [64]u64 = [0; 64]
+pub static mut IBPB_COUNT: [64]u64 = [0; 64]
+
+/// CPU の機能を調べて方針を決める（BSP で一度）
+pub fn init() {
+    let (max, _, _, _) = cpu.cpuid(0, 0)
+    let (_, _, _, d7) = if max >= 7 { cpu.cpuid(7, 0) } else { (0, 0, 0, 0) }
+    let (emax, _, _, _) = cpu.cpuid(0x8000_0000, 0)
+    let (_, b8, _, _) = if emax >= 0x8000_0008 { cpu.cpuid(0x8000_0008, 0) } else { (0, 0, 0, 0) }
+    // Intel：CPUID.7.EDX の 26 = IBRS と IBPB、27 = STIBP、29 = IA32_ARCH_CAPABILITIES。AMD：CPUID.80000008.EBX の 12 = IBPB、14 = IBRS、15 = STIBP
+    let spec_ctrl = (d7 >> 26) & 1 == 1 || (b8 >> 14) & 1 == 1
+    let ibpb = (d7 >> 26) & 1 == 1 || (b8 >> 12) & 1 == 1
+    let stibp = (d7 >> 27) & 1 == 1 || (b8 >> 15) & 1 == 1
+    let enhanced = (d7 >> 29) & 1 == 1 && (cpu.rdmsr(MSR_ARCH_CAPABILITIES) >> 1) & 1 == 1
+    let mode = if spec_ctrl && enhanced { MODE_ENHANCED } else if spec_ctrl { MODE_ENTRY } else { MODE_NONE }
+    let st = if spec_ctrl && stibp { SPEC_STIBP } else { 0 }
+    // SAFETY: 起動処理（BSP だけが動いている）
+    unsafe {
+        MODE = mode
+        HAS_SPEC_CTRL = spec_ctrl
+        HAS_IBPB = ibpb
+        HAS_STIBP = spec_ctrl && stibp
+        KERNEL_VAL = if mode != MODE_NONE { SPEC_IBRS | st } else { st }
+        USER_VAL = if mode == MODE_ENHANCED { SPEC_IBRS | st } else { st }
+    }
+    console.puts("kura: Spectre v2: retpoline (no indirect branches in the kernel), IBRS ")
+    console.puts(match mode {
+        MODE_ENHANCED => "enhanced (always on)"
+        MODE_ENTRY => "on kernel entry"
+        _ => "not available"
+    })
+    console.puts(if ibpb { ", IBPB on address-space switch" } else { ", IBPB not available" })
+    console.puts(if spec_ctrl && stibp { ", STIBP on" } else { ", STIBP not available" })
+    console.puts(", RSB refilled on address-space switch\n")
+}
+
+pub fn mode() -> u64 {
+    // SAFETY: 起動時に一度だけ書かれる
+    unsafe { MODE }
+}
+pub fn has_ibpb() -> bool {
+    // SAFETY: 同上
+    unsafe { HAS_IBPB }
+}
+pub fn has_stibp() -> bool {
+    // SAFETY: 同上
+    unsafe { HAS_STIBP }
+}
+
+/// コアの設定（各コアで一度）：カーネルの中の値を書く
+pub fn init_core() {
+    // SAFETY: 起動時に一度だけ書かれる
+    if unsafe { HAS_SPEC_CTRL } { cpu.wrmsr(MSR_SPEC_CTRL, unsafe { KERNEL_VAL }) }
+}
+
+/// ユーザからカーネルに入った直後（syscall・ユーザ空間での割込みと例外）
+pub fn enter_kernel() {
+    // SAFETY: 同上
+    if unsafe { MODE } == MODE_ENTRY { cpu.wrmsr(MSR_SPEC_CTRL, unsafe { KERNEL_VAL }) }
+}
+
+/// ユーザへ戻る直前
+pub fn leave_kernel() {
+    // SAFETY: 同上
+    if unsafe { MODE } == MODE_ENTRY { cpu.wrmsr(MSR_SPEC_CTRL, unsafe { USER_VAL }) }
+}
+
+/// コア core がユーザのアドレス空間 pml4 へ切り替える。前に動かしたユーザの空間と違えば分岐予測を捨てる
+pub fn switch_user(core: u64, pml4: u64) {
+    let c = (core & 63) as usize
+    // SAFETY: コアごとの欄を自分だけが書く
+    unsafe {
+        if LAST_USER[c] == pml4 { return }
+        LAST_USER[c] = pml4
+        if HAS_IBPB {
+            cpu.wrmsr(MSR_PRED_CMD, PRED_IBPB)
+            IBPB_COUNT[c] += 1
+        }
+        kura_rsb_fill()
+    }
+}
+
+/// VSpace が解放された：同じ物理アドレスに作られる次の VSpace を「別の空間」として扱う
+pub fn forget(pml4: u64) {
+    let mut c: usize = 0
+    while c < 64 {
+        // SAFETY: ビッグカーネルロックの内側（他のコアは自分の欄を switch_user でロックの内側でだけ書く）
+        unsafe { if LAST_USER[c] == pml4 { LAST_USER[c] = 0 } }
+        c += 1
+    }
+}
