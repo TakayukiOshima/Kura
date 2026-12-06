@@ -153,7 +153,7 @@ pub fn done(b: usize) { release(b) }
 
 static mut ID_OUT: u64 = 0x4B00_0000
 
-/// 上位の層（data、len バイト）を断片に分けて送る。IPv4 は 1,480 バイト、IPv6 は 1,448 バイトずつ
+/// 上位の層（data、len バイト）を断片に分けて送る。IPv4 は 1,480 バイト、IPv6 は MTU から IPv6 と断片のヘッダを引いた 8 の倍数（MTU 1,500 なら 1,448）ずつ
 pub fn send_big(src: Addr, dst: Addr, proto: u64, data: &[]u8) {
     let len = data.len() as u64
     // SAFETY: 同上
@@ -161,7 +161,7 @@ pub fn send_big(src: Addr, dst: Addr, proto: u64, data: &[]u8) {
         ID_OUT = (ID_OUT + 1) & 0xFFFF_FFFF
         ID_OUT
     }
-    let chunk: u64 = if dst.v6 { 1448 } else { 1480 }
+    let chunk: u64 = if dst.v6 { (ip6.mtu() - 48) & 0xFFF8 } else { 1480 }
     let o = ifc.out()
     let mut off: u64 = 0
     while off < len {
