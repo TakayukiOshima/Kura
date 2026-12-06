@@ -841,7 +841,10 @@ pub fn timers(now: u64) -> u64 {
                             m.snd_nxt = m.snd_una
                             m.fin_sent = false
                             seg(i, m.snd_nxt, ACK, 0, 1)
-                            s(i).snd_nxt = add(s(i).snd_nxt, 1)
+                            let m2 = s(i)
+                            m2.snd_nxt = add(m2.snd_nxt, 1)
+                            // 探査の 1 バイトも送ったものに数える（その確認応答を受け入れるため）
+                            if lt(m2.snd_max, m2.snd_nxt) { m2.snd_max = m2.snd_nxt }
                         } else {
                             // 再送タイマの満了：ウィンドウを 1 セグメントにしてスロースタートからやり直す（RFC 5681 3.1）。
                             // 受け取られた範囲の記録は捨てて、確認応答されていないところから送り直す
