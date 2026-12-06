@@ -862,8 +862,10 @@ def main():
         a2 = stage_loader_update(v2, 2)
         print("\nkura: staged boot loader version 2 (Authenticode %s.., version 1 is %s..)" % (a2.hex()[:16], authenticode(v1).hex()[:16]))
         rc2, out2 = qemu(timeout=t)
-        installed = open(esp_loader, "rb").read() == v2 and not os.path.exists(os.path.join(upd, "loader.sig"))
-        print("kura: ESP boot loader is version 2 after the update boot:", installed)
+        now = open(esp_loader, "rb").read()
+        installed = now == v2 and not os.path.exists(os.path.join(upd, "loader.sig"))
+        print("kura: ESP boot loader after the update boot: %d bytes (version 2 is %d), same as version 2: %s, update files removed: %s"
+              % (len(now), len(v2), now == v2, not os.path.exists(os.path.join(upd, "loader.sig"))))
         os.unlink(os.path.join(BUILD, "esp", "kura", "machine.key"))
         stage_loader_update(v1, 1)
         print("kura: removed \\kura\\machine.key; staged a signed downgrade to version 1")

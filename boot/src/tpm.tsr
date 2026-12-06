@@ -528,6 +528,23 @@ fn hex4(b: &[32]u8) {
     while i < 4 { serial.putc(d[(b[i] >> 4) as usize]); serial.putc(d[(b[i] & 15) as usize]); i += 1 }
 }
 
+/// このブートローダの計測値（イベントログの PCR 4 の最後のアプリ）を表示する。ログの再生が今の PCR 4 と一致すれば true
+pub fn show_loader_digest(t: &mut Tpm) -> bool {
+    let z: [32]u8 = [0; 32]
+    let (actual, _, me) = match t.replay_pcr4(&z) { Some(x) => x, None => { serial.puts("KURA-BOOT: TPM: cannot read the firmware event log\n"); return false } }
+    let mut now: [32]u8 = [0; 32]
+    if !t.pcr(4, &mut now) { return false }
+    let mut same = true
+    let mut i = 0
+    while i < 32 { if now[i] != actual[i] { same = false }; i += 1 }
+    serial.puts("KURA-BOOT: TPM: this boot loader is measured in PCR 4 as ")
+    let d = "0123456789abcdef".as_bytes()
+    i = 0
+    while i < 32 { serial.putc(d[(me[i] >> 4) as usize]); serial.putc(d[(me[i] & 15) as usize]); i += 1 }
+    serial.puts(if same { " (event log replays PCR 4)\n" } else { " (WARNING: the event log does not replay PCR 4)\n" })
+    same
+}
+
 /// /data の単調カウンタを用意する（なければ作る。所有者の認可で作り、書くのは空のパスワード：進めるのは TPM を持つ TPM サーバだけ）
 pub fn disk_counter(t: &mut Tpm, owner: &[32]u8) -> bool {
     if t.nv_attrs(tpm.NV_DISK_COUNTER).is_some() { return true }

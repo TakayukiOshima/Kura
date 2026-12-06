@@ -340,6 +340,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
             } else {
                 serial.puts("KURA-BOOT: TPM: measuring into PCR 9 failed\n")
             }
+            tpm.show_loader_digest(&mut t);
             let (ok, stored, exists) = tpm.check_version(&mut t, iversion)
             if !ok {
                 serial.puts("KURA-BOOT: TPM has seen image version ")
