@@ -58,3 +58,65 @@ pub fn print_ip(ip: u64) {
     io.putc(46)
     io.dec(ip & 0xFF)
 }
+
+/// 長さの決まらないバイト列（組み立てた断片など）の読み書き
+pub fn g16(b: &[]u8, o: usize) -> u64 { ((b[o] as u64) << 8) | (b[o + 1] as u64) }
+pub fn g32(b: &[]u8, o: usize) -> u64 { (g16(b, o) << 16) | g16(b, o + 2) }
+pub fn p16(b: &mut []u8, o: usize, v: u64) {
+    b[o] = ((v >> 8) & 0xFF) as u8
+    b[o + 1] = (v & 0xFF) as u8
+}
+/// 1 の補数の和にバイト列 b の全体を足す
+pub fn ssum(acc: u64, b: &[]u8) -> u64 {
+    let n = b.len()
+    let mut s = acc
+    let mut i: usize = 0
+    while i + 1 < n { s += g16(b, i); i += 2 }
+    if i < n { s += (b[i] as u64) << 8 }
+    s
+}
+
+/// IPv6 アドレスを表示する（最も長い 0 の並びを :: に縮める）
+pub fn print_ip6(h: u64, l: u64) {
+    let mut g: [8]u64 = [0; 8]
+    let mut k: usize = 0
+    while k < 4 { g[k] = (h >> (48 - 16 * k as u64)) & 0xFFFF; g[4 + k] = (l >> (48 - 16 * k as u64)) & 0xFFFF; k += 1 }
+    // 最も長い 0 の並び（2 つ以上）
+    let mut best: usize = 8
+    let mut blen: usize = 1
+    k = 0
+    while k < 8 {
+        if g[k] == 0 {
+            let mut e = k
+            while e < 8 && g[e] == 0 { e += 1 }
+            if e - k > blen { best = k; blen = e - k }
+            k = e
+        } else { k += 1 }
+    }
+    k = 0
+    while k < 8 {
+        if k == best {
+            io.puts("::")
+            k += blen
+            continue
+        }
+        if k > 0 && k != best + blen { io.putc(58) }
+        hex16(g[k])
+        k += 1
+    }
+}
+
+/// 16 ビットの値を、先頭の 0 を省いた小文字の 16 進で出す
+fn hex16(v: u64) {
+    let mut started = false
+    let mut sh: u64 = 12
+    loop {
+        let d = (v >> sh) & 15
+        if d != 0 || started || sh == 0 {
+            io.putc(if d < 10 { 48 + d as u8 } else { 87 + d as u8 })
+            started = true
+        }
+        if sh == 0 { break }
+        sh -= 4
+    }
+}

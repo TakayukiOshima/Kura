@@ -68,6 +68,7 @@ struct timespec { i64 sec; i64 nsec; };
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domain[65]; };
 struct stat { u64 dev, ino, nlink; u32 mode, uid, gid, pad; u64 rdev; i64 size, blksize, blocks; u64 at[2], mt[2], ct[2]; i64 unused[3]; };
 struct sockaddr_in { u16 family; u16 port; u32 addr; u8 zero[8]; };
+struct sockaddr_in6 { u16 family; u16 port; u32 flow; u8 addr[16]; u32 scope; };
 struct epoll_event { u32 events; u64 data; } __attribute__((packed));
 struct iovec { void *base; u64 len; };
 
@@ -358,6 +359,39 @@ void _start_c(void) {
         result("udp: bind+sendto+poll+recvfrom+connect+write+read", ub == 0 && s1 == 8 && pr == 1 && (pf.revents & 1) && r1 == 8 && contains(ub2, 8, "ping-udp")
                && from.port != 0 && s2 == 4 && r2 == 4 && contains(ub3, 4, "pong") && cn == 0 && w3 == 2 && r3 == 2 && me.port == from.port, 0);
         SC(SYS_close, us); SC(SYS_close, uc);
+    }
+
+    /* ---- IPv6（AF_INET6）：::1 の UDP（sockaddr_in6 で送り元を受け取る）と、MTU を越える 3000 バイトのデータグラム ---- */
+    {
+        struct sockaddr_in6 a6 = {10, (u16)((8080 >> 8) | ((8080 & 0xff) << 8)), 0, {0}, 0};
+        a6.addr[15] = 1;
+        i64 s6 = SC(SYS_socket, 10, 2 /* DGRAM */, 0);
+        if (s6 < 0 && !on_kura) {
+            out("LINUX-TEST: udp6 skipped (no IPv6 on this host)\n");
+        } else {
+            i64 b6 = SC(SYS_bind, s6, &a6, sizeof a6);
+            i64 c6 = SC(SYS_socket, 10, 2, 0);
+            i64 w6 = SC(SYS_sendto, c6, "v6-udp", 6, 0, &a6, sizeof a6);
+            struct pollfd pf6 = {(i32)s6, 1, 0};
+            i64 pr6 = SC(SYS_poll, &pf6, 1, 2000);
+            char b[64]; struct sockaddr_in6 from6; u32 fl6 = sizeof from6;
+            memset_(&from6, 0, sizeof from6);
+            i64 r6 = SC(SYS_recvfrom, s6, b, sizeof b, 0, &from6, &fl6);
+            int lo = from6.addr[15] == 1;
+            for (int k = 0; k < 15; k++) if (from6.addr[k]) lo = 0;
+            static char big[3000], big2[3100];
+            for (int k = 0; k < 3000; k++) big[k] = (char)(k * 7 + 1);
+            i64 w7 = SC(SYS_sendto, s6, big, 3000, 0, &from6, fl6);
+            i64 r7 = SC(SYS_recvfrom, c6, big2, sizeof big2, 0, 0, 0);
+            int same = r7 == 3000;
+            for (int k = 0; same && k < 3000; k++) if (big2[k] != big[k]) same = 0;
+            struct sockaddr_in6 me6; u32 ml6 = sizeof me6;
+            SC(SYS_getsockname, c6, &me6, &ml6);
+            result("udp6: AF_INET6 bind+sendto+recvfrom (sockaddr_in6, ::1) + 3000-byte datagram",
+                   b6 == 0 && w6 == 6 && pr6 == 1 && r6 == 6 && contains(b, 6, "v6-udp") && fl6 == sizeof from6 && from6.family == 10 && lo
+                   && from6.port != 0 && w7 == 3000 && same && me6.family == 10 && ml6 == sizeof me6 && me6.port == from6.port, 0);
+            SC(SYS_close, s6); SC(SYS_close, c6);
+        }
     }
 
     /* ---- シグナル ---- */

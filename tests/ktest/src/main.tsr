@@ -51,6 +51,8 @@ const CLOSED_PORT: u64 = 17009
 
 static mut NEXT: u64 = server.S_FREE
 static mut FAILS: u64 = 0
+/// T-06 で作った 443 番の待受ソケット
+static mut L443: u64 = 0
 static mut PT_VA_DONE: [8]u64 = [0; 8]
 
 fn slot() -> u64 {
@@ -329,7 +331,11 @@ extern "C" fn _start(info: u64) -> ! {
 
     // T-06：badge 443 の権限で 80 番ポートを待受 → PermissionDenied（443 は可）
     let l80 = sys.call(CAP_NET, kura_abi.NET_LISTEN, 1, [80, 0, 0, 0]).mr(0)
-    let l443 = sys.call(CAP_NET, kura_abi.NET_LISTEN, 1, [443, 0, 0, 0]).mr(0)
+    let r443 = sys.call(CAP_NET, kura_abi.NET_LISTEN, 1, [443, 0, 0, 0])
+    let l443 = r443.mr(0)
+    // 待受は残しておき、ネットワークの試験（N-9）で自分宛ての TCP の相手に使う
+    // SAFETY: ktest の主スレッドだけが書く
+    unsafe { L443 = r443.mr(1) }
     result("T-06", l80 == kura_abi.E_PERMISSION_DENIED && l443 == kura_abi.OK, kura_abi.error_name(l80))
 
     // T-07：../../etc を含むパス → PermissionDenied。公開ディレクトリ内は読める
@@ -749,6 +755,284 @@ fn wait_poll(s: u64, want: u64, ms: u64) -> u64 {
     }
 }
 
+/// TCP のソケット s で total バイトを送り、相手が返したもの（エコー）を全部受け取って比べる。戻り値は（送った数、受け取った数、一致したか）
+fn echo_xfer(s: u64, total: u64, ms: u64) -> (u64, u64, bool) {
+    let mut sent: u64 = 0
+    let mut got: u64 = 0
+    let mut same = true
+    let tt = sys.time_ns()
+    while got < total && sys.time_ns() - tt < ms * 1_000_000 {
+        if sent < total {
+            let n = if total - sent > 900 { 900 } else { total - sent }
+            let mut buf: [900]u8 = [0; 900]
+            let mut k: u64 = 0
+            while k < n { buf[k as usize] = ((sent + k) % 251) as u8; k += 1 }
+            sys.put_bytes(&buf[0..n as usize])
+            let w = sys.call(CAP_NET_OUT, kura_abi.NET_SEND, sys.words_for(n), [s, n, 0, 0])
+            if w.mr(0) == kura_abi.OK { sent += w.mr(1) }
+        }
+        let r = sys.call(CAP_NET_OUT, kura_abi.NET_RECV, 2, [s, 900, 0, 0])
+        if r.mr(0) == kura_abi.OK && r.mr(1) > 0 {
+            let mut k: u64 = 0
+            while k < r.mr(1) { if sys.get_byte(k) != ((got + k) % 251) as u8 { same = false }; k += 1 }
+            got += r.mr(1)
+        } else if r.mr(0) != kura_abi.E_TIMEOUT { break } else { sys.yield_now() }
+    }
+    (sent, got, same)
+}
+
+/// 送る側（CAP_NET_OUT のソケット cs）から受ける側（CAP_NET のソケット ss）へ total バイトを流し、受け取ったものを比べる
+fn oneway_xfer(cs: u64, ss: u64, total: u64, ms: u64) -> (u64, u64, bool) {
+    let mut sent: u64 = 0
+    let mut got: u64 = 0
+    let mut same = true
+    let tt = sys.time_ns()
+    while got < total && sys.time_ns() - tt < ms * 1_000_000 {
+        if sent < total {
+            let n = if total - sent > 900 { 900 } else { total - sent }
+            let mut buf: [900]u8 = [0; 900]
+            let mut k: u64 = 0
+            while k < n { buf[k as usize] = ((sent + k) % 253) as u8; k += 1 }
+            sys.put_bytes(&buf[0..n as usize])
+            let w = sys.call(CAP_NET_OUT, kura_abi.NET_SEND, sys.words_for(n), [cs, n, 0, 0])
+            if w.mr(0) == kura_abi.OK { sent += w.mr(1) }
+        }
+        let r = sys.call(CAP_NET, kura_abi.NET_RECV, 2, [ss, 900, 0, 0])
+        if r.mr(0) == kura_abi.OK && r.mr(1) > 0 {
+            let mut k: u64 = 0
+            while k < r.mr(1) { if sys.get_byte(k) != ((got + k) % 253) as u8 { same = false }; k += 1 }
+            got += r.mr(1)
+        } else if r.mr(0) != kura_abi.E_TIMEOUT { break } else { sys.yield_now() }
+    }
+    (sent, got, same)
+}
+
+fn tcp_stats(which: u64) -> (u64, u64, u64) {
+    let r = sys.call(CAP_NET_OUT, kura_abi.NET_TCP_STATS, 1, [which, 0, 0, 0])
+    (r.mr(1), r.mr(2), r.mr(3))
+}
+
+/// 待受ソケット l に来た接続を受け付ける（最大 ms ミリ秒待つ）
+fn accept_wait(l: u64, ms: u64) -> Option[u64] {
+    let t0 = sys.time_ns()
+    while sys.time_ns() - t0 < ms * 1_000_000 {
+        let a = sys.call(CAP_NET, kura_abi.NET_ACCEPT, 1, [l, 0, 0, 0])
+        if a.mr(0) == kura_abi.OK { return Some(a.mr(1)) }
+        sys.yield_now()
+    }
+    None
+}
+
+/// TCP の損失からの回復（FR-23）：セグメントをわざと落としながら大きなデータを流す
+fn net_tcp_loss_tests() {
+    // N-8：ホスト（QEMU の slirp の TCP）との間で、両方向とも 8 個に 1 個を落としながら 64 KiB を往復させる。
+    // 高速再送・再送タイマ・順序の乱れたデータの受信で回復し、内容が一致すること
+    let (rt0, fr0, hr0) = tcp_stats(0)
+    let (oo0, _, dr0) = tcp_stats(1)
+    let lset = sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [8, 0, 0, 0]).mr(0)
+    let c = sys.call(CAP_NET_OUT, kura_abi.NET_CONNECT, 2, [ECHO_TCP, HOST, 0, 0])
+    let s = c.mr(1)
+    let est = c.mr(0) == kura_abi.OK && wait_poll(s, kura_abi.NET_POLL_OUT | kura_abi.NET_POLL_ERR, 10000) & kura_abi.NET_POLL_OUT != 0
+    let total: u64 = 65536
+    let tt = sys.time_ns()
+    let (sent, got, same) = if est { echo_xfer(s, total, 120_000) } else { (0, 0, false) }
+    let dt = (sys.time_ns() - tt) / 1_000_000
+    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [0, 0, 0, 0]);
+    sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [s, 0, 0, 0]);
+    let (rt1, fr1, hr1) = tcp_stats(0)
+    let (oo1, _, dr1) = tcp_stats(1)
+    io.puts("KTEST: N-8 lossy TCP echo with the host: ")
+    io.dec(got)
+    io.puts(" bytes in ")
+    io.dec(dt)
+    io.puts(" ms, dropped ")
+    io.dec(dr1 - dr0)
+    io.puts(" segments, fast retransmits ")
+    io.dec(fr1 - fr0)
+    io.puts(", hole retransmits ")
+    io.dec(hr1 - hr0)
+    io.puts(", RTO retransmits ")
+    io.dec(rt1 - rt0)
+    io.puts(", out-of-order segments kept ")
+    io.dec(oo1 - oo0)
+    io.puts("\n")
+    result("N-8", lset == kura_abi.OK && est && sent == total && got == total && same && dr1 > dr0 && fr1 > fr0 && oo1 > oo0,
+        "64 KiB echoed intact over a link losing 1 in 8 segments (fast retransmit, NewReno, out-of-order queue)")
+    // N-9：自分宛ての TCP（NIC を通さずに IP 層で折り返す）。両端とも Kura の TCP なので SACK・ウィンドウスケール・タイムスタンプを使う。
+    // 6 個に 1 個を落としながら 256 KiB を一方向に流し、SACK の範囲を受け取って抜けだけを送り直すこと
+    // SAFETY: T-06 で書いた値を読む
+    let l = unsafe { L443 }
+    let (_, sk0, _) = tcp_stats(1)
+    let c9 = sys.call(CAP_NET_OUT, kura_abi.NET_CONNECT, 2, [443, 0x0A00_020F, 0, 0])
+    let cs = c9.mr(1)
+    let est9 = c9.mr(0) == kura_abi.OK && wait_poll(cs, kura_abi.NET_POLL_OUT | kura_abi.NET_POLL_ERR, 10000) & kura_abi.NET_POLL_OUT != 0
+    let acc = if est9 { accept_wait(l, 10000) } else { None }
+    // 損失は接続を確立して受け付けた後から（ハンドシェイクの再送は 1・2・4 秒と間が空き、受付の待ち時間を越えうる）
+    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [6, 0, 0, 0]);
+    let total9: u64 = 262144
+    let t9 = sys.time_ns()
+    let (s9, g9, same9) = match acc {
+        Some(ss) => oneway_xfer(cs, ss, total9, 30_000)
+        None => (0, 0, false)
+    }
+    let dt9 = (sys.time_ns() - t9) / 1_000_000
+    if g9 != total9 { tcp_stats(2); }
+    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [0, 0, 0, 0]);
+    sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [cs, 0, 0, 0]);
+    match acc {
+        Some(ss) => { sys.call(CAP_NET, kura_abi.NET_CLOSE, 1, [ss, 0, 0, 0]); }
+        None => {}
+    }
+    let (_, _, hr2) = tcp_stats(0)
+    let (_, sk1, _) = tcp_stats(1)
+    io.puts("KTEST: N-9 lossy TCP to our own address: ")
+    io.dec(g9)
+    io.puts(" bytes in ")
+    io.dec(dt9)
+    io.puts(" ms, SACK blocks received ")
+    io.dec(sk1 - sk0)
+    io.puts(", hole retransmits ")
+    io.dec(hr2 - hr1)
+    io.puts("\n")
+    result("N-9", est9 && acc.is_some() && s9 == total9 && g9 == total9 && same9 && sk1 > sk0 && hr2 > hr1,
+        "256 KiB to our own address over a lossy path, recovered with SACK (both ends Kura TCP)")
+}
+
+/// 大きな UDP のデータグラム（total バイト、内容は seed から作る）を、NET_SEND_MORE で分けて送る。
+/// six なら SendTo6（宛先 h・l）、そうでなければ SendTo（宛先 IPv4 の h）
+fn udp_big_send(us: u64, total: u64, seed: u64, six: bool, h: u64, l: u64, port: u64) -> bool {
+    let mut off: u64 = 0
+    while off < total {
+        let n = if total - off > 900 { 900 } else { total - off }
+        let mut buf: [900]u8 = [0; 900]
+        let mut k: u64 = 0
+        while k < n { buf[k as usize] = ((off + k + seed) % 251) as u8; k += 1 }
+        sys.put_bytes(&buf[0..n as usize])
+        let more = if off + n < total { kura_abi.NET_SEND_MORE } else { 0 }
+        let w = if six {
+            sys.call(CAP_NET_OUT, kura_abi.NET_SENDTO6, sys.words_for(n), [us, n | (port << 16) | more, h, l])
+        } else {
+            sys.call(CAP_NET_OUT, kura_abi.NET_SENDTO, sys.words_for(n), [us, n | more, h, port])
+        }
+        if w.mr(0) != kura_abi.OK || w.mr(1) != n { return false }
+        off += n
+    }
+    true
+}
+
+/// 大きな UDP のデータグラムを NET_RECV_PARTIAL で分けて受け取り、内容を確かめる（最大 ms ミリ秒待つ）。戻り値は（長さ、内容が合うか、送信元ポート）
+fn udp_big_recv(us: u64, seed: u64, ms: u64) -> (u64, bool, u64) {
+    let t0 = sys.time_ns()
+    let mut got: u64 = 0
+    let mut same = true
+    let mut sport: u64 = 0
+    while sys.time_ns() - t0 < ms * 1_000_000 {
+        let r = sys.call(CAP_NET_OUT, kura_abi.NET_RECVFROM6, 2, [us, 900 | kura_abi.NET_RECV_PARTIAL, 0, 0])
+        if r.mr(0) == kura_abi.OK {
+            let n = r.mr(1) & 0xFFFF
+            sport = (r.mr(1) >> 16) & 0xFFFF
+            let mut k: u64 = 0
+            while k < n { if sys.get_byte(k) != ((got + k + seed) % 251) as u8 { same = false }; k += 1 }
+            got += n
+            if r.mr(1) & (1u64 << 32) == 0 { return (got, same, sport) }
+        } else { busy_ns(2_000_000); }
+    }
+    (got, same, sport)
+}
+
+/// IP の断片化と IPv6（FR-23）
+fn net_ip_tests() {
+    // N-10：MTU を越える UDP のデータグラム（6000 バイト）をホストとの間で往復させる。送るときに IP の断片に分け、
+    // 戻ってきた断片を組み立てる（ホストへの経路は QEMU の slirp。slirp も組み立てて、断片に分けて返す）
+    let (ra0, fi0, fo0) = tcp_stats(3)
+    let u = sys.call(CAP_NET_OUT, kura_abi.NET_UDP_BIND, 1, [0, 0, 0, 0])
+    let us = u.mr(1)
+    let sent10 = u.mr(0) == kura_abi.OK && udp_big_send(us, 6000, 3, false, HOST, 0, ECHO_UDP)
+    let (got10, same10, sp10) = if sent10 { udp_big_recv(us, 3, 5000) } else { (0, false, 0) }
+    sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [us, 0, 0, 0]);
+    let (ra1, fi1, fo1) = tcp_stats(3)
+    io.puts("KTEST: N-10 6000-byte UDP datagram echoed by the host: received ")
+    io.dec(got10)
+    io.puts(" bytes, fragments sent ")
+    io.dec(fo1 - fo0)
+    io.puts(", fragments received ")
+    io.dec(fi1 - fi0)
+    io.puts(", datagrams reassembled ")
+    io.dec(ra1 - ra0)
+    io.puts("\n")
+    result("N-10", sent10 && got10 == 6000 && same10 && sp10 == ECHO_UDP && fo1 - fo0 >= 5 && fi1 - fi0 >= 5 && ra1 > ra0,
+        "UDP datagram larger than the MTU: fragmented on send, reassembled on receive (IPv4)")
+    // N-11：IPv6 のアドレスの自動設定（ルータ広告から SLAAC）と ICMPv6 のエコー（slirp の仮想ホスト fec0::2）
+    let t11 = sys.time_ns()
+    let mut st6 = sys.call(CAP_NET_OUT, kura_abi.NET_STATUS6, 0, [0; 4])
+    while st6.mr(1) & kura_abi.NET_V6_GLOBAL == 0 && sys.time_ns() - t11 < 6_000_000_000 {
+        busy_ns(20_000_000)
+        st6 = sys.call(CAP_NET_OUT, kura_abi.NET_STATUS6, 0, [0; 4])
+    }
+    let gh = st6.mr(2)
+    let gl = st6.mr(3)
+    let have6 = st6.mr(1) & kura_abi.NET_V6_GLOBAL != 0
+    let p6 = if have6 { sys.call(CAP_NET_OUT, kura_abi.NET_PING6, 3, [0, 0xFEC0_0000_0000_0000, 2, 0]).mr(0) } else { kura_abi.E_FAILED_LOOKUP }
+    let tp = sys.time_ns()
+    let mut rtt6: u64 = 0
+    while p6 == kura_abi.OK && rtt6 == 0 && sys.time_ns() - tp < 3_000_000_000 {
+        busy_ns(5_000_000)
+        rtt6 = sys.call(CAP_NET_OUT, kura_abi.NET_PING_RESULT, 0, [0; 4]).mr(1)
+    }
+    io.puts("KTEST: N-11 IPv6 address ")
+    io.hex(gh)
+    io.puts(":")
+    io.hex(gl)
+    io.puts(", ping6 fec0::2 reply in ")
+    io.dec(rtt6)
+    io.puts(" us\n")
+    result("N-11", have6 && gh == 0xFEC0_0000_0000_0000 && gl != 0 && rtt6 != 0, "IPv6 SLAAC address from a router advertisement; ICMPv6 echo answered (neighbour discovery)")
+    // N-12：IPv6 の TCP（自分のグローバルアドレスへ。SACK 付きで 6 個に 1 個を落としながら 64 KiB）
+    // SAFETY: T-06 で書いた値を読む
+    let l = unsafe { L443 }
+    let (e12, cs) = if have6 {
+        let c = sys.call(CAP_NET_OUT, kura_abi.NET_CONNECT6, 3, [443, gh, gl, 0])
+        (c.mr(0), c.mr(1))
+    } else { (kura_abi.E_FAILED_LOOKUP, 0) }
+    let est12 = e12 == kura_abi.OK && wait_poll(cs, kura_abi.NET_POLL_OUT | kura_abi.NET_POLL_ERR, 10000) & kura_abi.NET_POLL_OUT != 0
+    let acc = if est12 { accept_wait(l, 10000) } else { None }
+    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [6, 0, 0, 0]);
+    let (s12, g12, same12) = match acc {
+        Some(ss) => oneway_xfer(cs, ss, 65536, 30_000)
+        None => (0, 0, false)
+    }
+    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [0, 0, 0, 0]);
+    let mut peer_ok = false
+    match acc {
+        Some(ss) => {
+            let pr = sys.call(CAP_NET, kura_abi.NET_PEER6, 1, [ss, 0, 0, 0])
+            peer_ok = pr.mr(0) == kura_abi.OK && pr.mr(2) == gh && pr.mr(3) == gl
+            sys.call(CAP_NET, kura_abi.NET_CLOSE, 1, [ss, 0, 0, 0]);
+        }
+        None => {}
+    }
+    if est12 { sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [cs, 0, 0, 0]); }
+    io.puts("KTEST: N-12 TCP over IPv6 to our own address: ")
+    io.dec(g12)
+    io.puts(" bytes (connect ")
+    io.dec(e12)
+    io.puts(if est12 { ", established" } else { ", not established" })
+    io.puts(if acc.is_some() { ", accepted)\n" } else { ", not accepted)\n" })
+    if g12 != 65536 { tcp_stats(2); }
+    result("N-12", est12 && peer_ok && s12 == 65536 && g12 == 65536 && same12, "TCP over IPv6 (lossy, own SLAAC address): 64 KiB intact, peer address reported as IPv6")
+    // N-13：IPv6 の UDP（6000 バイト。IPv6 の断片ヘッダで分けて送り、組み立てて受け取る）
+    let (ra2, _, fo2) = tcp_stats(3)
+    let a = sys.call(CAP_NET_OUT, kura_abi.NET_UDP_BIND, 1, [0, 0, 0, 0])
+    let b = sys.call(CAP_NET_OUT, kura_abi.NET_UDP_BIND, 1, [0, 0, 0, 0])
+    let sent13 = have6 && a.mr(0) == kura_abi.OK && b.mr(0) == kura_abi.OK && udp_big_send(a.mr(1), 6000, 11, true, gh, gl, b.mr(2))
+    let (got13, same13, sp13) = if sent13 { udp_big_recv(b.mr(1), 11, 3000) } else { (0, false, 0) }
+    sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [a.mr(1), 0, 0, 0]);
+    sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [b.mr(1), 0, 0, 0]);
+    let (ra3, _, fo3) = tcp_stats(3)
+    result("N-13", sent13 && got13 == 6000 && same13 && sp13 == a.mr(2) && fo3 - fo2 >= 5 && ra3 > ra2,
+        "6000-byte UDP datagram over IPv6: fragment headers on send, reassembled on receive")
+}
+
 /// ネットワークの試験（FR-22・FR-23）：DHCP、ICMP、外への TCP（データの往復）、拒否された接続、権限のない接続、UDP
 fn net_tests() {
     // N-1：DHCP でアドレスが決まる
@@ -776,27 +1060,8 @@ fn net_tests() {
     let s = c.mr(1)
     let est = c.mr(0) == kura_abi.OK && wait_poll(s, kura_abi.NET_POLL_OUT | kura_abi.NET_POLL_ERR, 5000) & kura_abi.NET_POLL_OUT != 0
     let total: u64 = 8000
-    let mut sent: u64 = 0
-    let mut got: u64 = 0
-    let mut same = true
     let tt = sys.time_ns()
-    while est && got < total && sys.time_ns() - tt < 20_000_000_000 {
-        if sent < total {
-            let n = if total - sent > 900 { 900 } else { total - sent }
-            let mut buf: [900]u8 = [0; 900]
-            let mut k: u64 = 0
-            while k < n { buf[k as usize] = ((sent + k) % 251) as u8; k += 1 }
-            sys.put_bytes(&buf[0..n as usize])
-            let w = sys.call(CAP_NET_OUT, kura_abi.NET_SEND, sys.words_for(n), [s, n, 0, 0])
-            if w.mr(0) == kura_abi.OK { sent += w.mr(1) }
-        }
-        let r = sys.call(CAP_NET_OUT, kura_abi.NET_RECV, 2, [s, 900, 0, 0])
-        if r.mr(0) == kura_abi.OK && r.mr(1) > 0 {
-            let mut k: u64 = 0
-            while k < r.mr(1) { if sys.get_byte(k) != ((got + k) % 251) as u8 { same = false }; k += 1 }
-            got += r.mr(1)
-        } else if r.mr(0) != kura_abi.E_TIMEOUT { break } else { sys.yield_now() }
-    }
+    let (sent, got, same) = if est { echo_xfer(s, total, 20_000) } else { (0, 0, false) }
     io.puts("KTEST: N-3 TCP echo with the host: sent ")
     io.dec(sent)
     io.puts(", received ")
@@ -835,6 +1100,8 @@ fn net_tests() {
     }
     sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [us, 0, 0, 0]);
     result("N-6", ok6, "UDP datagram echoed by the host")
+    net_tcp_loss_tests()
+    net_ip_tests()
 
     // I-1（SR-03）：ドライバに DMA 用メモリの外を DMA させる → IOMMU が拒み、フォールトが記録される（その後 N-7 の再起動で直る）
     let i0 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])

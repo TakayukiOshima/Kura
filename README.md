@@ -166,14 +166,14 @@ Linux 互換レイヤの時刻の計算（nanosleep・poll・select・futex・se
 | `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 検証（カーネルには入れない、SR-09） | 735 |
 | `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力・virtio の PCI デバイスと virtqueue） | 721 |
 | `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動・PCI デバイスの割当て `root/src/dev.tsr`） | 1,210 |
-| `servers/net` | TCP/IP スタック：Ethernet・ARP・IPv4・ICMP・UDP・TCP・DHCP クライアント、ソケットの権限検査、ループバック | 1,597 |
+| `servers/net` | TCP/IP スタック：Ethernet・ARP・IPv4・IPv6（近隣探索・SLAAC）・ICMP・ICMPv6・UDP・TCP（ウィンドウスケール・タイムスタンプ・SACK・NewReno・RFC 6298 の再送タイマ）・IP の断片化と組立て・DHCP クライアント、ソケットの権限検査、ループバック | 3,222 |
 | `servers/vnet` | virtio-net ドライバ（virtio 1.0 の PCI、MSI-X、VIRTIO_F_ACCESS_PLATFORM、DMA 用メモリの共有でゼロコピー） | 145 |
 | `servers/vblk` | virtio-blk ドライバ（読み・書き・Flush、ファイルサーバとは DMA 用メモリの共有でデータを受け渡す） | 108 |
 | `servers/fs` | ファイルサーバ：/srv/www と /srv/etc（署名済み initrd、読取専用）と /data（KuraFS：スーパーブロック・ビットマップ・inode・ディレクトリ、操作ごとにブロックサーバのトランザクション） | 993 |
 | `servers/blk` | ブロックサーバ：ブロックごとの ChaCha20 と HMAC-SHA256、メタデータのハッシュの一覧と HMAC 付きのヘッダ、ジャーナル（コミットの記録・起動時の書き直し） | 662 |
 | `servers/tpm` | TPM サーバ：TIS のドライバ、PCR の読取り、/data の単調カウンタ、封印した鍵が閉じていることの確認 | 228 |
 | `servers/` の他 | audit・keys・drv | 208 |
-| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP を含む） | 2,978 |
+| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む） | 2,968 |
 | `tests/ktest` | 結合テスト | 888 |
 | `tests/linux` | 互換レイヤの試験用の Linux 実行ファイル（C、libc なし。Linux 上と Kura 上で同じ結果になる）：`hello.c`（機能の試験）、`httpd.c`（HTTP サーバ） | — |
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
@@ -192,7 +192,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | T-02 | Read 権のみの Endpoint へ Send | 合格（PermissionDenied、カーネルの監査リング → 監査サーバのハッシュ鎖に記録） |
 | T-03 | 同じ Frame を RW と RX でマップ | 合格（2 回目 IllegalOperation。W+X の値は存在せず InvalidArgument） |
 | T-04 | 子を持つ Untyped の revoke と再 retype | 合格（Delete は RevokeFirst、再 retype した Frame はすべて 0） |
-| T-05 | ドライバの強制終了 | 合格（試験用ドライバ：root task が 約 7 ms で再起動、通信再開まで 約 18 ms。virtio-net ドライバ（N-7）：約 15〜23 ms で再起動し、TCP の通信が 約 0.3 秒で再開。NR-01 の 1 秒以内） |
+| T-05 | ドライバの強制終了 | 合格（試験用ドライバ：root task が 約 7 ms で再起動、通信再開まで 約 18 ms。virtio-net ドライバ（N-7）：約 15〜23 ms で再起動し、TCP の通信が 約 1.1 秒で再開（再送タイマの初期値 1 秒、RFC 6298）。再起動は NR-01 の 1 秒以内） |
 | T-06 | badge 443 で 80 番ポートを待受 | 合格（PermissionDenied、443 は可） |
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
@@ -224,7 +224,7 @@ SMP の試験（FR-10）：
 | F-3 | 名前の変更・一覧・空でないディレクトリの削除・削除 | 合格（空でなければ拒否） |
 | F-4 | badge による権限 | 合格（/srv/www の権限では /data に触れず、/data の権限では /srv/www に触れない。.. でも出られない。PermissionDenied は監査に記録） |
 | F-5 | 64 KiB を書いて fsync | 合格（QEMU の終了後、ホストがディスクから読んで一致を確認） |
-| LINUX-TEST udp・signal・pipe | Linux の実行ファイルから UDP（ループバックで sendto・recvfrom・connect・poll）、シグナル（ハンドラと siginfo・マスクと保留・SIG_IGN・SIGSEGV のハンドラでページを直して再実行・alarm と pause の EINTR）、pipe2・eventfd・socketpair・poll・select・statx・chdir/getcwd | 合格（同じ実行ファイルが Linux でも同じ結果） |
+| LINUX-TEST udp・udp6・signal・pipe | Linux の実行ファイルから UDP（ループバックで sendto・recvfrom・connect・poll。AF_INET6 の ::1 で sockaddr_in6 と 3,000 バイトのデータグラム）、シグナル（ハンドラと siginfo・マスクと保留・SIG_IGN・SIGSEGV のハンドラでページを直して再実行・alarm と pause の EINTR）、pipe2・eventfd・socketpair・poll・select・statx・chdir/getcwd | 合格（同じ実行ファイルが Linux でも同じ結果。IPv6 のないホストでは udp6 を飛ばす） |
 | LINUX-TEST disk | Linux の実行ファイルから mkdir・open（O_CREAT・O_TRUNC・O_APPEND）・write・pwrite64・fsync・read・fstat・ftruncate・rename・getdents64・unlink・rmdir | 合格（/srv/www への書込みは EROFS） |
 | J-1 | ブロックサーバをジャーナルのコミットの記録を書いた直後に異常終了させる | 合格（root task が再起動し、ブロックサーバが確定済みのトランザクションを書き直す。書いた内容はホストの検査で確認） |
 | B-1 | 通常の動作での改ざんの検知 | 合格（0 件。すべての読込みが tag で検証される） |
@@ -247,6 +247,12 @@ SMP の試験（FR-10）：
 | N-6 | UDP（一時ポートから送り、ホストのエコーを受ける） | 合格 |
 | I-1 | ドライバにわざと DMA 用メモリの外（IOVA 0x1000_0000）を読む送信を渡させる（SR-03） | 合格（IOMMU が拒んでフォールトを記録。アドレスと数を root task 経由で確認。壊れたデバイスは N-7 の再起動で直る） |
 | N-7 | virtio-net ドライバの強制終了（T-05 の NIC 版） | 合格（root task が DMA を止めて再起動し、ドライバはデバイスを初期化し直す。TCP は再送で回復） |
+| N-8 | セグメントを両方向で 8 個に 1 個わざと落としながら、ホストのエコーサーバと 64 KiB を往復（`NET_TEST`、ktest だけの権限） | 合格（内容が一致。約 5〜6 秒、落とした 29 個を高速再送・NewReno の抜けの送り直し・再送タイマで回復、順序の乱れたセグメントを保持） |
+| N-9 | 自分のアドレスへの TCP（両端とも Kura の TCP。6 個に 1 個を落としながら 256 KiB を一方向） | 合格（SACK の範囲を約 400〜600 受け取り、抜けだけを約 50 回送り直す。約 6〜15 秒（TCG）。受信側のウィンドウを開く確認応答が落ちたときはゼロウィンドウの探査（間隔は最大 2 秒）で立ち直る） |
+| N-10 | MTU を越える 6,000 バイトの UDP データグラムをホストと往復（`NET_SEND_MORE`・`NET_RECV_PARTIAL`） | 合格（5 つの断片に分けて送り、slirp が断片で返したものを組み立てる） |
+| N-11 | IPv6：ルータ広告からアドレスを自動設定し（SLAAC）、slirp の仮想ホスト fec0::2 へ ping6 | 合格（fec0::5054:ff:fe12:3456。近隣探索で解決し、ICMPv6 のエコーが返る） |
+| N-12 | IPv6 の TCP（自分のグローバルアドレスへ、6 個に 1 個を落としながら 64 KiB） | 合格（内容が一致。受け付けた側の相手のアドレスが IPv6（`NET_PEER6`）） |
+| N-13 | IPv6 の UDP（6,000 バイト） | 合格（断片ヘッダで分けて送り、組み立てて受け取る） |
 | T-12-HTTP | ホストからゲストの HTTP サーバへ（ポート転送） | 合格（`HOST-HTTP: PASS`） |
 | T-12-NGINX | 本物の nginx（`test-nginx`） | 合格（index.html・256 KiB（TCG で 約 300 KiB/s）・同時 4 本・404・keep-alive・206。アクセスログの行の数を ktest が /data で確かめ、SIGTERM で終了コード 0） |
 
@@ -271,7 +277,7 @@ SMP の試験（FR-10）：
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | △ | virtio-net（`servers/vnet`）と virtio-blk（`servers/vblk`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。virtio-console・NVMe・実機 NIC はない |
-| FR-23 | △ | TCP/IP スタック（`servers/net`、Tsurugi で新規に実装）：Ethernet・ARP・IPv4・ICMP・UDP・TCP・DHCP。ソケットは badge に結び付け、待受ポート・外への接続・UDP はポリシーで許可したものだけ。パケットフィルタは既定で全拒否。IPv6・マルチキュー・輻輳制御・SACK・ウィンドウスケール・IP の断片化はない。ゼロコピーはドライバとスタックの間（共有 DMA メモリ）まで |
+| FR-23 | ○ | TCP/IP スタック（`servers/net`、Tsurugi で新規に実装）：Ethernet・ARP・IPv4・IPv6（近隣探索・SLAAC・拡張ヘッダ）・ICMP・ICMPv6・UDP・TCP・DHCP・IP の断片化と組立て（IPv4・IPv6、16 KiB まで、重なる断片は捨てる）。TCP はウィンドウスケール・タイムスタンプ・SACK（送受信）・順序の乱れたデータの保持・NewReno の輻輳制御（スロースタート・高速再送と高速回復）・RFC 6298 の RTT 推定と再送タイマ・ゼロウィンドウの探査。自分のアドレス宛ては IP 層で折り返す。ソケットは badge に結び付け、待受ポート・外への接続・UDP はポリシーで許可したものだけ。パケットフィルタは既定で全拒否。Linux 互換レイヤは AF_INET6 を扱う。NIC のマルチキュー（RSS）は試験の環境（QEMU の slirp）で使えないため未実装。ゼロコピーはドライバとスタックの間（共有 DMA メモリ）までで、アプリとの間は IPC バッファ（928 バイト）の写し |
 | FR-24 | △ | 改ざん検知付きの読取専用 FS（/srv/www と /srv/etc（アプリの設定、公開しない）、署名済み initrd）と、書き込める FS（/data、KuraFS：ファイル・ディレクトリ・作成・書込み・切り詰め・名前の変更・削除・fsync）。/data はブロックサーバが暗号化・改ざん検知し、操作ごとにジャーナルで原子的に書く。どのディレクトリに触れるか・書けるかは badge で決まる。tmpfs、パーミッション・所有者・ハードリンク・シンボリックリンクはない。ファイルは最大 約 4 MiB（直接 20 ＋ 間接 1,024 ブロック） |
 | FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 160 の syscall 番号を扱う（ファイル・ディレクトリ・TCP と UDP のソケット・sendmsg/recvmsg・epoll・poll/select・io_uring のサブセット・パイプ・socketpair・eventfd・mmap/brk/mprotect・clone（スレッド）・futex・シグナル（sigaction・sigprocmask・kill/tgkill・ハンドラとフレーム・rt_sigreturn・例外の SIGSEGV/SIGILL/SIGFPE・alarm/setitimer・pause/sigsuspend）・statx・chdir/getcwd・時刻・乱数・資格情報など。うち約 20 は権限・所有者の変更など受け付けて無視するもの）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。musl で静的リンクした nginx 1.24.0 が動く（`test-nginx`。nginx のために、待受中のソケットへの listen（backlog の変更）・送信バッファが一杯のときの sendfile の EAGAIN・root でない uid を直した）。glibc / musl の動的リンクは未確認 |
 | FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
@@ -323,14 +329,14 @@ SMP の試験（FR-10）：
 | NBRecv で相手がいない | 即復帰 | Timeout を返して即復帰 | 戻り値で区別するため |
 | 監査イベント | カーネルが発行 | カーネルは 1 ページのリングに書き、監査サーバが読む | カーネルからユーザ空間への IPC を作らない |
 | サーバ間のデータ | 共有 Frame（リング） | 小さなデータは IPC バッファ（最大 928 バイト）。パケットは共有 Frame（policy の `dma_kib` と `kind = "shared"`） | 試作版の簡略化 |
-| TCP の再送 | （記載なし） | 再送タイマ 300 ms から倍々（最大 3 秒、8 回で打切り）の Go-Back-N。順序の乱れたセグメントは捨てて確認応答を返す | 試作版の簡略化（輻輳制御・SACK・RTT の推定は今後） |
+| TCP の再送 | （記載なし） | RFC 6298 の再送タイマ（初期値 1 秒、最小 200 ms、最大 30 秒、10 回で打切り）・NewReno・SACK。ソケットのバッファは送受信とも 32 KiB（ウィンドウスケール 2） | ネットワークサーバのメモリ（root task が渡すフレームの数）に合わせた大きさ |
 | 鍵管理の Sign | 署名 | 鍵ごとの HMAC-SHA256 | 公開鍵署名の実装は今後 |
 | fastpath | Call / ReplyRecv | Call のみ（ReplyRecv は通常経路） | 試作版の簡略化 |
 
 ## 今後の作業
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
-ファームウェアの更新（PCR 0）での再封印・TPM の測定ログ（イベントログ）を使った遠隔証明、UEFI Secure Boot、大きなファイル、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
+ファームウェアの更新（PCR 0）での再封印・TPM の測定ログ（イベントログ）を使った遠隔証明、UEFI Secure Boot、大きなファイル、NIC のマルチキュー（RSS）、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、IPv6 の重複アドレス検出（DAD）と DHCPv6、
 Linux 互換（nginx の master・worker の構成（fork）、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、Isabelle/HOL・Coq による証明、カバレッジに導かれたファジング（ネットワークのパケット・ディスクの形式）、実機での性能測定。
 
 ## 履歴

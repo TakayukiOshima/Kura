@@ -1,0 +1,189 @@
+//! IP の断片化（IPv4：RFC 791、IPv6：RFC 8200 の断片ヘッダ）。
+//! - 受信：断片を組み立てる（同時に 4 つまで、1 つの大きさは 16 KiB まで、30 秒で捨てる）。重なる断片は捨てる（RFC 5722 の考え方）。
+//!   8 バイト単位の受信済みの印で全部がそろったかを確かめる
+//! - 送信：MTU を越える上位の層（UDP のデータグラム・ICMP のエコー応答）を断片に分けて送る
+
+use kura_net.pkt
+use kura_net.ifc
+use kura_net.ipx
+use kura_net.ipx.Addr
+use kura_net.ip6
+
+pub const NBUF: usize = 4
+pub const MAXLEN: u64 = 16384
+const TIMEOUT_NS: u64 = 30_000_000_000
+
+static mut BUF: [65536]u8 = [0; 65536]
+/// 8 バイト単位の受信済みの印（バッファごとに 2048 ビット = 32 語）
+static mut MAP: [128]u64 = [0; 128]
+static mut USED: [4]bool = [false; 4]
+static mut SRC: [4]Addr = [ipx.Addr { v6: false, v4: 0, h: 0, l: 0 }; 4]
+static mut DST: [4]Addr = [ipx.Addr { v6: false, v4: 0, h: 0, l: 0 }; 4]
+static mut PROTO: [4]u64 = [0; 4]
+static mut ID: [4]u64 = [0; 4]
+/// 全体の長さ（最後の断片が来るまでは 0）
+static mut TOTAL: [4]u64 = [0; 4]
+static mut T0: [4]u64 = [0; 4]
+pub static mut REASSEMBLED: u64 = 0
+pub static mut FRAGS_IN: u64 = 0
+pub static mut FRAGS_OUT: u64 = 0
+pub static mut DROPPED: u64 = 0
+
+fn same(b: usize, src: Addr, dst: Addr, proto: u64, id: u64) -> bool {
+    // SAFETY: ネットワークサーバは単一スレッド（この module の static mut はすべて同じ）
+    unsafe { USED[b] && PROTO[b] == proto && ID[b] == id && ipx.eq(SRC[b], src) && ipx.eq(DST[b], dst) }
+}
+
+fn has(b: usize, unit: u64) -> bool {
+    // SAFETY: 同上
+    unsafe { (MAP[b * 32 + (unit / 64) as usize] >> (unit % 64)) & 1 == 1 }
+}
+
+fn mark(b: usize, unit: u64) {
+    // SAFETY: 同上
+    unsafe { MAP[b * 32 + (unit / 64) as usize] |= 1u64 << (unit % 64) }
+}
+
+fn release(b: usize) {
+    // SAFETY: 同上
+    unsafe {
+        USED[b] = false
+        let mut k: usize = 0
+        while k < 32 { MAP[b * 32 + k] = 0; k += 1 }
+    }
+}
+
+/// 古い組立てを捨てる
+pub fn expire(now: u64) {
+    let mut b: usize = 0
+    while b < NBUF {
+        // SAFETY: 同上
+        if unsafe { USED[b] && now > T0[b] && now - T0[b] > TIMEOUT_NS } {
+            release(b)
+            // SAFETY: 同上
+            unsafe { DROPPED += 1 }
+        }
+        b += 1
+    }
+}
+
+/// 断片を 1 つ受け取る（off は先頭からのバイト数、more は後ろにまだ断片があるか）。全部そろったら（バッファの番号、全体の長さ）
+pub fn input(src: Addr, dst: Addr, proto: u64, id: u64, off: u64, more: bool, data: &[]u8, now: u64) -> Option[(usize, u64)] {
+    // SAFETY: 同上
+    unsafe { FRAGS_IN += 1 }
+    let n = data.len() as u64
+    // 最後以外の断片は 8 の倍数の長さ。全体は MAXLEN まで
+    if (more && n % 8 != 0) || off + n > MAXLEN || n == 0 { return None }
+    let mut b: usize = NBUF
+    let mut i: usize = 0
+    while i < NBUF { if same(i, src, dst, proto, id) { b = i }; i += 1 }
+    if b == NBUF {
+        // 空きを探す（なければ最も古いものを捨てる）
+        i = 0
+        let mut oldest: usize = 0
+        while i < NBUF {
+            // SAFETY: 同上
+            unsafe {
+                if !USED[i] && b == NBUF { b = i }
+                if T0[i] < T0[oldest] { oldest = i }
+            }
+            i += 1
+        }
+        if b == NBUF {
+            release(oldest)
+            // SAFETY: 同上
+            unsafe { DROPPED += 1 }
+            b = oldest
+        }
+        // SAFETY: 同上
+        unsafe {
+            USED[b] = true
+            SRC[b] = src
+            DST[b] = dst
+            PROTO[b] = proto
+            ID[b] = id
+            TOTAL[b] = 0
+            T0[b] = now
+        }
+    }
+    // 重なる断片は組立て全体を捨てる（重なりを使った攻撃を避ける）
+    let first = off / 8
+    let last = (off + n + 7) / 8
+    let mut u = first
+    while u < last {
+        if has(b, u) {
+            release(b)
+            // SAFETY: 同上
+            unsafe { DROPPED += 1 }
+            return None
+        }
+        u += 1
+    }
+    // SAFETY: 同上（off + n <= MAXLEN、b < NBUF）
+    unsafe {
+        if !more {
+            if TOTAL[b] != 0 && TOTAL[b] != off + n { release(b); DROPPED += 1; return None }
+            TOTAL[b] = off + n
+        } else if TOTAL[b] != 0 && off + n > TOTAL[b] { release(b); DROPPED += 1; return None }
+        let base = b * MAXLEN as usize + off as usize
+        let mut k: usize = 0
+        while k < n as usize { BUF[base + k] = data[k]; k += 1 }
+    }
+    u = first
+    while u < last { mark(b, u); u += 1 }
+    // そろったか
+    // SAFETY: 同上
+    let total = unsafe { TOTAL[b] }
+    if total == 0 { return None }
+    u = 0
+    while u < (total + 7) / 8 { if !has(b, u) { return None }; u += 1 }
+    // SAFETY: 同上
+    unsafe { REASSEMBLED += 1 }
+    Some((b, total))
+}
+
+/// 組み立てたデータ（バッファ b の先頭から n バイト）
+pub fn data(b: usize, n: u64) -> &'static []u8 {
+    // SAFETY: 同上。組み立て終えたバッファは、次の input か done まで変わらない
+    unsafe { &BUF[b * MAXLEN as usize..b * MAXLEN as usize + n as usize] }
+}
+
+/// 組み立てたデータを使い終えた
+pub fn done(b: usize) { release(b) }
+
+static mut ID_OUT: u64 = 0x4B00_0000
+
+/// 上位の層（data、len バイト）を断片に分けて送る。IPv4 は 1,480 バイト、IPv6 は MTU から IPv6 と断片のヘッダを引いた 8 の倍数（MTU 1,500 なら 1,448）ずつ
+pub fn send_big(src: Addr, dst: Addr, proto: u64, data: &[]u8) {
+    let len = data.len() as u64
+    // SAFETY: 同上
+    let id = unsafe {
+        ID_OUT = (ID_OUT + 1) & 0xFFFF_FFFF
+        ID_OUT
+    }
+    let chunk: u64 = if dst.v6 { (ip6.mtu() - 48) & 0xFFF8 } else { 1480 }
+    let o = ifc.out()
+    let mut off: u64 = 0
+    while off < len {
+        let n = if len - off > chunk { chunk } else { len - off }
+        let more = off + n < len
+        if dst.v6 {
+            // 断片ヘッダ（8 バイト）の後ろに断片
+            let p = ipx.L4_6
+            pkt.put8(o, p, proto)
+            pkt.put8(o, p + 1, 0)
+            pkt.put16(o, p + 2, (off & 0xFFF8) | (if more { 1 } else { 0 }))
+            pkt.put32(o, p + 4, id)
+            let mut k: u64 = 0
+            while k < n { o[p + 8 + k as usize] = data[(off + k) as usize]; k += 1 }
+            ip6.send(src.h, src.l, dst.h, dst.l, 44, (n + 8) as usize)
+        } else {
+            let mut k: u64 = 0
+            while k < n { o[pkt.L4 + k as usize] = data[(off + k) as usize]; k += 1 }
+            ifc.send_ip_frag(dst.v4, proto, n as usize, id & 0xFFFF, (off / 8) | (if more { 0x2000 } else { 0 }))
+        }
+        // SAFETY: 同上
+        unsafe { FRAGS_OUT += 1 }
+        off += n
+    }
+}

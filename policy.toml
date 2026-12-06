@@ -49,7 +49,7 @@ image = "net.elf"
 priority = 180
 budget_us = 3000
 period_us = 10000
-memory_mib = 4
+memory_mib = 8
 restart = "always"
 caps = [
   { to = "vnet", kind = "notification", badge = 2 },
@@ -187,8 +187,8 @@ caps = [
   { to = "audit", kind = "endpoint", rights = "W", badge = 99 },
   { to = "linux", kind = "endpoint", rights = "W" },
   { to = "httpd", kind = "endpoint", rights = "W" },
-  # 外への接続（TCP・UDP・ping）を許した 2 つ目の送信権（badge の NET_BADGE_CONNECT）
-  { to = "net",   kind = "endpoint", rights = "W", badge = 0x20000 },
+  # 外への接続（TCP・UDP・ping）を許した 2 つ目の送信権（badge の NET_BADGE_CONNECT）。試験用のわざとの損失（NET_BADGE_TEST）も
+  { to = "net",   kind = "endpoint", rights = "W", badge = 0x60000 },
   # ネットドライバを異常終了させる（T-05 の試験用、badge 4）・範囲外の DMA を試させる（SR-03 の試験用、badge 8）
   { to = "vnet",  kind = "notification", badge = 4 },
   { to = "vnet",  kind = "notification", badge = 8 },

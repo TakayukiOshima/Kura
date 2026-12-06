@@ -47,7 +47,7 @@ pub static mut RX_FRAMES: u64 = 0
 pub fn tx_pending() -> u64 { unsafe { TXQ_N as u64 } }
 
 /// OUT の先頭 n バイトを送信待ちに入れる。キューが空から空でなくなったらドライバに知らせる
-fn enqueue_out(n: usize) {
+pub fn enqueue_out(n: usize) {
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         if TXQ_N >= NTX { TX_DROPS += 1; return }
@@ -57,6 +57,44 @@ fn enqueue_out(n: usize) {
         TXQ_LEN[i] = n as u64
         TXQ_N += 1
         if TXQ_N == 1 && UP_DRIVER { sys.signal(NTFN_DRV); }
+    }
+}
+
+// ---------------- 自分宛ての折返し（NIC を通さない） ----------------
+
+const NLOOP: usize = 32
+static mut LOOPQ: [49152]u8 = [0; 49152]
+static mut LOOP_LEN: [32]u64 = [0; 32]
+static mut LOOP_HEAD: usize = 0
+static mut LOOP_N: usize = 0
+pub static mut LOOP_FRAMES: u64 = 0
+
+/// OUT の先頭 n バイト（自分宛て）を折返しのキューに入れる（受信として後で処理する）
+pub fn loop_out(n: usize) {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        if LOOP_N >= NLOOP { TX_DROPS += 1; return }
+        let i = (LOOP_HEAD + LOOP_N) % NLOOP
+        let mut k: usize = 0
+        while k < n { LOOPQ[i * 1536 + k] = OUT[k]; k += 1 }
+        LOOP_LEN[i] = n as u64
+        LOOP_N += 1
+        LOOP_FRAMES += 1
+    }
+}
+
+/// 折返しのキューの先頭を dst に写して取り出す。戻り値は長さ（空なら 0）
+pub fn loop_pop(dst: &mut [1536]u8) -> usize {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        if LOOP_N == 0 { return 0 }
+        let i = LOOP_HEAD
+        let n = LOOP_LEN[i] as usize
+        let mut k: usize = 0
+        while k < n { dst[k] = LOOPQ[i * 1536 + k]; k += 1 }
+        LOOP_HEAD = (LOOP_HEAD + 1) % NLOOP
+        LOOP_N -= 1
+        n
     }
 }
 
@@ -128,7 +166,7 @@ fn arp_learn(ip: u64, mac: u64) {
     }
 }
 
-fn eth(o: &mut [1536]u8, dst: u64, typ: u64) {
+pub fn eth(o: &mut [1536]u8, dst: u64, typ: u64) {
     pkt.put_mac(o, 0, dst)
     pkt.put_mac(o, 6, mac())
     pkt.put16(o, 12, typ)
@@ -195,17 +233,22 @@ pub fn expire(now: u64) {
 
 /// OUT の L4 以降に上位の層（l4len バイト）を書いた後で呼ぶ：IPv4 と Ethernet のヘッダを付けて送る
 pub fn send_ip(dst: u64, proto: u64, l4len: usize) {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    let id = unsafe { IP_ID }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe { IP_ID = (IP_ID + 1) & 0xFFFF }
+    send_ip_frag(dst, proto, l4len, id, 0x4000)
+}
+
+/// send_ip と同じ。識別子 id と、断片の印・位置（フラグ 3 ビット + 8 バイト単位の位置 13 ビット）を指定する
+pub fn send_ip_frag(dst: u64, proto: u64, l4len: usize, id: u64, frag: u64) {
     let o = out()
     let total = 20 + l4len
     pkt.put8(o, L3, 0x45)
     pkt.put8(o, L3 + 1, 0)
     pkt.put16(o, L3 + 2, total as u64)
-    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-    let id = unsafe { IP_ID }
-    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-    unsafe { IP_ID = (IP_ID + 1) & 0xFFFF }
     pkt.put16(o, L3 + 4, id)
-    pkt.put16(o, L3 + 6, 0x4000)
+    pkt.put16(o, L3 + 6, frag)
     pkt.put8(o, L3 + 8, 64)
     pkt.put8(o, L3 + 9, proto)
     pkt.put16(o, L3 + 10, 0)
@@ -219,6 +262,12 @@ pub fn send_ip(dst: u64, proto: u64, l4len: usize) {
     if dst == BCAST {
         eth(o, MAC_BCAST, 0x0800)
         enqueue_out(n)
+        return
+    }
+    if dst == ip() {
+        // 自分宛て：NIC を通さずに受信として折り返す
+        eth(o, mac(), 0x0800)
+        loop_out(n)
         return
     }
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない

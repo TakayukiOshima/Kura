@@ -1,0 +1,67 @@
+//! IPv4 と IPv6 をまとめて扱うためのアドレスと、上位の層（TCP・UDP）から使う送信の入口。
+//! 送信の作業フレーム（ifc.out()）では、上位の層は IPv4 なら L4（34 バイト目）から、IPv6 なら L4_6（54 バイト目）から書く。
+
+use kura_net.pkt
+use kura_net.ifc
+use kura_net.ip6
+
+@derive(Clone, Copy)
+pub struct Addr {
+    pub v6: bool
+    /// IPv4 のアドレス（上位バイトが先頭の 32 ビット値）
+    pub v4: u64
+    /// IPv6 のアドレス（上位 64 ビット・下位 64 ビット）
+    pub h: u64
+    pub l: u64
+}
+
+pub const L4_6: usize = 54
+
+pub fn none() -> Addr { Addr { v6: false, v4: 0, h: 0, l: 0 } }
+pub fn v4(ip: u64) -> Addr { Addr { v6: false, v4: ip & 0xFFFF_FFFF, h: 0, l: 0 } }
+pub fn v6(h: u64, l: u64) -> Addr { Addr { v6: true, v4: 0, h: h, l: l } }
+
+pub fn eq(a: Addr, b: Addr) -> bool {
+    if a.v6 != b.v6 { return false }
+    if a.v6 { a.h == b.h && a.l == b.l } else { a.v4 == b.v4 }
+}
+
+pub fn is_zero(a: Addr) -> bool { if a.v6 { a.h == 0 && a.l == 0 } else { a.v4 == 0 } }
+
+/// 上位の層のヘッダを書き始める位置
+pub fn l4off(a: Addr) -> usize { if a.v6 { L4_6 } else { pkt.L4 } }
+
+/// 上位の層のヘッダとデータの最大の長さ（IP の断片化をしない大きさ）
+pub fn l4max(a: Addr) -> u64 { if a.v6 { ip6.mtu() - 40 } else { 1480 } }
+
+/// 宛先 dst へ送るときの自分のアドレス
+pub fn source(dst: Addr) -> Addr {
+    if dst.v6 {
+        let (h, l) = ip6.source_for(dst.h, dst.l)
+        v6(h, l)
+    } else { v4(ifc.ip()) }
+}
+
+/// TCP・UDP の疑似ヘッダの和
+pub fn pseudo(src: Addr, dst: Addr, proto: u64, len: u64) -> u64 {
+    if src.v6 {
+        let mut s: u64 = proto + (len >> 16) + (len & 0xFFFF)
+        s += sum64(src.h) + sum64(src.l) + sum64(dst.h) + sum64(dst.l)
+        s
+    } else { pkt.pseudo(src.v4, dst.v4, proto, len) }
+}
+
+fn sum64(x: u64) -> u64 { (x >> 48) + ((x >> 32) & 0xFFFF) + ((x >> 16) & 0xFFFF) + (x & 0xFFFF) }
+
+/// 作業フレームの上位の層（l4off(dst) から len バイト）に IP のヘッダを付けて送る
+pub fn send(src: Addr, dst: Addr, proto: u64, len: usize) {
+    if dst.v6 { ip6.send(src.h, src.l, dst.h, dst.l, proto, len) } else { ifc.send_ip(dst.v4, proto, len) }
+}
+
+/// 自分のアドレスか（NIC を通さずに折り返す）
+pub fn is_local(a: Addr) -> bool {
+    if a.v6 { ip6.is_mine(a.h, a.l) || (a.h == 0 && a.l == 1) } else { a.v4 != 0 && a.v4 == ifc.ip() }
+}
+
+/// アドレスを表示する（IPv6 は最も長い 0 の並びを :: に縮める）
+pub fn print(a: Addr) { if a.v6 { pkt.print_ip6(a.h, a.l) } else { pkt.print_ip(a.v4) } }

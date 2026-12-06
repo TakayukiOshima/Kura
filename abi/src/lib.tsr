@@ -306,6 +306,39 @@ pub const NET_RECVFROM: u64 = 0x10B
 /// ICMP エコー（ping）：MR0 宛先 → OK（送った）。NET_PING_RESULT → MR1 応答までの時間（μs、0 ならまだ）
 pub const NET_PING: u64 = 0x10C
 pub const NET_PING_RESULT: u64 = 0x10D
+/// 試験用：MR0 個に 1 個の割合で TCP のセグメントをわざと落とす（0 で止める）。NET_BADGE_TEST が要る
+pub const NET_TEST: u64 = 0x10E
+/// TCP の統計：MR0 = 0 → MR1 再送タイマの満了・MR2 高速再送・MR3 抜けの送り直し。MR0 = 1 → MR1 順序の乱れたセグメント・MR2 受け取った SACK の範囲・MR3 わざと落とした数。
+/// MR0 = 3 → MR1 組み立てた IP データグラム・MR2 受け取った断片・MR3 送った断片
+pub const NET_TCP_STATS: u64 = 0x10F
+/// Accept の MR3（相手のポート）に立つビット：相手は IPv6（アドレスは NET_PEER6 で得る）
+pub const NET_ACCEPT_V6: u64 = 1 << 16
+/// SendTo・SendTo6 の MR1 に立てる：データグラムの続きがある（送らずにためる。最後の要求で全体を 1 つのデータグラムとして送る。
+/// 全体は NET_UDP_MAX バイトまで。MTU を越えるものは IP の断片に分けて送る）
+pub const NET_SEND_MORE: u64 = 1 << 32
+/// RecvFrom・RecvFrom6 の MR1 に立てる：入りきらない分を捨てずに残す（続けて読む）。残りがあれば NET_RECV_MORE が返る
+pub const NET_RECV_PARTIAL: u64 = 1 << 32
+/// RecvFrom の MR3 に立つビット：このデータグラムの続きがある（RecvFrom6 では MR1 の 1 << 32）
+pub const NET_RECV_MORE: u64 = 1 << 17
+/// UDP のデータグラムの最大の長さ（組み立てられる IP のデータグラムの大きさから決まる）
+pub const NET_UDP_MAX: u64 = 16376
+// IPv6（アドレスは上位 64 ビット・下位 64 ビットの 2 語。IPv4 のアドレスは ::ffff:a.b.c.d の形で表す）：
+//   SendTo6   MR0 ソケット、MR1 長さ | 宛先ポート << 16 | NET_SEND_MORE、MR2・MR3 宛先、データは IPC バッファ → MR1 送った長さ
+//   RecvFrom6 MR0 ソケット、MR1 最大長 | NET_RECV_PARTIAL → MR1 長さ | 送信元ポート << 16 | 続きがあれば 1 << 32、MR2・MR3 送信元
+//   Connect6  MR0 ポート、MR1・MR2 宛先 → MR1 ソケット（::1 はループバック、IPv4 の形なら IPv4 で接続）
+//   Peer6     MR0 ソケット → MR1 相手のポート、MR2・MR3 相手のアドレス（Local6 は自分の側）
+//   Status6   → MR1 状態（NET_V6_*）、MR2・MR3 グローバルアドレス（なければリンクローカル）
+//   Ping6     MR1・MR2 宛先 → OK（結果は NET_PING_RESULT）
+pub const NET_SENDTO6: u64 = 0x110
+pub const NET_RECVFROM6: u64 = 0x111
+pub const NET_CONNECT6: u64 = 0x112
+pub const NET_PEER6: u64 = 0x113
+pub const NET_LOCAL6: u64 = 0x114
+pub const NET_STATUS6: u64 = 0x115
+pub const NET_PING6: u64 = 0x116
+/// Status6 の状態：リンクローカルアドレスが使える・ルータ広告からグローバルアドレスを得た
+pub const NET_V6_LINK: u64 = 1
+pub const NET_V6_GLOBAL: u64 = 2
 // ソケットの要求の形：
 //   Listen   MR0 ポート → MR1 ソケット（ループバックと TCP の両方の接続を受ける）
 //   Connect  MR0 ポート、MR1 宛先 IPv4 → MR1 ソケット（ループバックで待受がなければ FailedLookup。TCP は poll で確立を待つ）
@@ -433,6 +466,8 @@ pub const FS_BADGE_WRITE: u64 = 1 << 13
 pub const NET_BADGE_UDP: u64 = 1 << 16
 /// 外（ループバック以外）への接続を許す
 pub const NET_BADGE_CONNECT: u64 = 1 << 17
+/// ネットワークの試験用の操作（NET_TEST）を許す（ktest だけ）
+pub const NET_BADGE_TEST: u64 = 1 << 18
 
 @test
 fn tag_roundtrip() {

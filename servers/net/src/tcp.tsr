@@ -1,11 +1,18 @@
-//! TCP（RFC 793 / 9293 の基本部分）：3 ウェイハンドシェイク、スライディングウィンドウ、再送（Go-Back-N、指数的な後退）、
-//! ゼロウィンドウの探査、FIN による終了と TIME_WAIT、RST。輻輳制御・順序の入れ替わったセグメントの保持・SACK・
-//! ウィンドウスケールはない（README の「設計書との違い」）。
+//! TCP（RFC 9293）：3 ウェイハンドシェイク、スライディングウィンドウ、FIN による終了と TIME_WAIT、RST、ゼロウィンドウの探査。
+//! 拡張：
+//! - ウィンドウスケールとタイムスタンプ（RFC 7323）：相手の大きなウィンドウを使い、自分のウィンドウもずらして知らせる。往復時間をタイムスタンプで測る
+//! - SACK（RFC 2018）：順序の乱れて届いたデータを受信リングの後ろに置いておき、受信済みの範囲を SACK で知らせる。
+//!   送信側は相手の SACK を記録し、抜けた部分だけを送り直す（RFC 6675 の考え方を簡略化）
+//! - 輻輳制御（RFC 5681・RFC 6582 NewReno、初期ウィンドウは RFC 6928 の 10 セグメント）：スロースタート・輻輳回避・
+//!   3 つの重複した確認応答による高速再送と高速回復・再送タイマの満了でのウィンドウの縮小
+//! - 再送タイマ（RFC 6298）：SRTT と RTTVAR から RTO を求める（最小 200 ms、最大 30 秒、倍々の後退、Karn のアルゴリズム）
+//! 試験のために、TCP のセグメントを一定の割合でわざと落とせる（NET_TEST、ktest だけが持つ権限）。
 
-use kura_libos.sys
+use kura_libos.{io, sys}
 use kura_net.pkt
-use kura_net.pkt.L4
 use kura_net.ifc
+use kura_net.ipx
+use kura_net.ipx.Addr
 use kura_net.sock
 use kura_net.sock.s
 
@@ -16,11 +23,16 @@ pub const PSH: u64 = 8
 pub const ACK: u64 = 16
 
 const M32: u64 = 0xFFFF_FFFF
-const RTO_INIT: u64 = 300_000_000
-const RTO_MAX: u64 = 3_000_000_000
-const MAX_RETRIES: u64 = 8
+const RTO_INIT: u64 = 1_000_000_000
+const RTO_MIN: u64 = 200_000_000
+const RTO_MAX: u64 = 30_000_000_000
+const MAX_RETRIES: u64 = 10
+/// ゼロウィンドウの探査：間隔の上限と、答えがないときに打ち切るまでの回数（ウィンドウを開く確認応答が失われても早く立ち直るように）
+const PERSIST_MAX: u64 = 2_000_000_000
+const PERSIST_RETRIES: u64 = 60
 const TIME_WAIT_NS: u64 = 1_000_000_000
-const MSS_MAX: u64 = 1460
+/// 自分のウィンドウのシフト量（受信リングを大きくしたときに 65,535 を越えて知らせられるように申し出ておく）
+const RCV_WS: u64 = 2
 
 fn add(a: u64, b: u64) -> u64 { (a + b) & M32 }
 /// a - b（2^32 を法とする）
@@ -28,75 +40,191 @@ fn diff(a: u64, b: u64) -> u64 { a.wrapping_sub(b) & M32 }
 fn lt(a: u64, b: u64) -> bool { a != b && diff(b, a) < 0x8000_0000 }
 fn le(a: u64, b: u64) -> bool { a == b || lt(a, b) }
 fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 
 static mut EPHEMERAL: u64 = 49152
 pub static mut SEGS_IN: u64 = 0
 pub static mut SEGS_OUT: u64 = 0
+/// 再送タイマの満了による再送・高速再送（高速回復に入った回数）・抜けた部分だけの送り直し・順序の乱れて届いたセグメント・受け取った SACK の範囲
 pub static mut RETRANSMITS: u64 = 0
+pub static mut FAST_RETX: u64 = 0
+pub static mut HOLE_RETX: u64 = 0
+pub static mut OOO_SEGS: u64 = 0
+pub static mut SACK_IN: u64 = 0
+/// 試験用のわざとの損失：LOSS 個に 1 個の割合で TCP のセグメントを落とす（0 なら落とさない）と、落とした数
+pub static mut LOSS: u64 = 0
+pub static mut DROPPED: u64 = 0
+static mut RNG: u64 = 0x2545_F491_4F6C_DD1D
 
 fn isn() -> u64 {
     let t = sys.rdtsc()
     (t ^ (t >> 13)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
 }
 
-fn wnd(i: u64) -> u64 { min(sock.rx_space(i), 65535) }
+/// わざと落とすか（試験用）
+fn lose() -> bool {
+    // SAFETY: ネットワークサーバは単一スレッド（この module の static mut はすべて同じ）
+    unsafe {
+        if LOSS == 0 { return false }
+        RNG ^= RNG << 13
+        RNG ^= RNG >> 7
+        RNG ^= RNG << 17
+        if RNG % LOSS == 0 {
+            DROPPED += 1
+            return true
+        }
+    }
+    false
+}
+
+fn ms(now: u64) -> u64 { (now / 1_000_000) & M32 }
+
+/// 知らせる受信ウィンドウ（ヘッダに書く値。実際のバイト数はこれを rcv_ws だけ左にずらしたもの）
+fn wnd(i: u64) -> u64 {
+    let k = *s(i)
+    min(sock.rx_space(i), 65535u64 << k.rcv_ws) >> k.rcv_ws
+}
+
+/// 1 つのセグメントに載せるデータの最大（タイムスタンプのオプションの分を引く）
+fn mss_eff(i: u64) -> u64 {
+    let k = *s(i)
+    if k.ts_ok { k.mss - 12 } else { k.mss }
+}
+
+/// 自分が使う MSS（宛先の種類で決まる）
+fn my_mss(a: Addr) -> u64 { ipx.l4max(a) - 20 }
+
+fn put_ts(o: &mut [1536]u8, p: usize, val: u64, ecr: u64) {
+    pkt.put8(o, p, 8)
+    pkt.put8(o, p + 1, 10)
+    pkt.put32(o, p + 2, val)
+    pkt.put32(o, p + 6, ecr)
+}
 
 /// セグメントを 1 つ送る。データは送信リングの先頭から off バイト目から n バイト
 fn seg(i: u64, seq: u64, flags: u64, off: u64, n: u64) {
     let k = *s(i)
     let o = ifc.out()
-    let hl: u64 = if flags & SYN != 0 { 24 } else { 20 }
-    pkt.put16(o, L4, k.port)
-    pkt.put16(o, L4 + 2, k.rport)
-    pkt.put32(o, L4 + 4, seq)
-    pkt.put32(o, L4 + 8, if flags & ACK != 0 { k.rcv_nxt } else { 0 })
-    pkt.put16(o, L4 + 12, ((hl / 4) << 12) | flags)
-    let w = wnd(i)
-    pkt.put16(o, L4 + 14, w)
-    pkt.put16(o, L4 + 16, 0)
-    pkt.put16(o, L4 + 18, 0)
-    if hl == 24 {
-        pkt.put8(o, L4 + 20, 2)
-        pkt.put8(o, L4 + 21, 4)
-        pkt.put16(o, L4 + 22, MSS_MAX)
+    let l4 = ipx.l4off(k.ra)
+    let now = sys.time_ns()
+    // オプション
+    let mut p = l4 + 20
+    if flags & SYN != 0 {
+        // SYN（offer）：全部を申し出る。SYN-ACK：相手が申し出たものだけに答える
+        let synack = flags & ACK != 0
+        let want_sack = !synack || k.sack_ok
+        let want_ts = !synack || k.ts_ok
+        let want_ws = !synack || k.rcv_ws != 0
+        pkt.put8(o, p, 2)
+        pkt.put8(o, p + 1, 4)
+        pkt.put16(o, p + 2, my_mss(k.ra))
+        p += 4
+        if want_sack && want_ts {
+            pkt.put8(o, p, 4)
+            pkt.put8(o, p + 1, 2)
+            put_ts(o, p + 2, ms(now), if synack { k.ts_recent } else { 0 })
+            p += 12
+        } else if want_ts {
+            pkt.put8(o, p, 1)
+            pkt.put8(o, p + 1, 1)
+            put_ts(o, p + 2, ms(now), if synack { k.ts_recent } else { 0 })
+            p += 12
+        } else if want_sack {
+            pkt.put8(o, p, 1)
+            pkt.put8(o, p + 1, 1)
+            pkt.put8(o, p + 2, 4)
+            pkt.put8(o, p + 3, 2)
+            p += 4
+        }
+        if want_ws {
+            pkt.put8(o, p, 1)
+            pkt.put8(o, p + 1, 3)
+            pkt.put8(o, p + 2, 3)
+            pkt.put8(o, p + 3, RCV_WS)
+            p += 4
+        }
+    } else if flags & RST == 0 {
+        if k.ts_ok {
+            pkt.put8(o, p, 1)
+            pkt.put8(o, p + 1, 1)
+            put_ts(o, p + 2, ms(now), k.ts_recent)
+            p += 12
+        }
+        // SACK はデータを載せない確認応答にだけ付ける（データの大きさを MSS に収めるため）
+        if k.sack_ok && k.oo_n > 0 && n == 0 && flags & ACK != 0 {
+            let nb = min(k.oo_n, if k.ts_ok { 3 } else { 4 })
+            pkt.put8(o, p, 1)
+            pkt.put8(o, p + 1, 1)
+            pkt.put8(o, p + 2, 5)
+            pkt.put8(o, p + 3, 2 + 8 * nb)
+            p += 4
+            // 最後に更新した範囲を先に（RFC 2018）
+            let first = k.oo_last % k.oo_n
+            pkt.put32(o, p, k.oo_s[first as usize])
+            pkt.put32(o, p + 4, k.oo_e[first as usize])
+            p += 8
+            let mut b: u64 = 0
+            let mut put: u64 = 1
+            while b < k.oo_n && put < nb {
+                if b != first {
+                    pkt.put32(o, p, k.oo_s[b as usize])
+                    pkt.put32(o, p + 4, k.oo_e[b as usize])
+                    p += 8
+                    put += 1
+                }
+                b += 1
+            }
+        }
     }
+    let hl = (p - l4) as u64
+    pkt.put16(o, l4, k.port)
+    pkt.put16(o, l4 + 2, k.rport)
+    pkt.put32(o, l4 + 4, seq)
+    pkt.put32(o, l4 + 8, if flags & ACK != 0 { k.rcv_nxt } else { 0 })
+    pkt.put16(o, l4 + 12, ((hl / 4) << 12) | flags)
+    let w = if flags & SYN != 0 { min(sock.rx_space(i), 65535) } else { wnd(i) }
+    pkt.put16(o, l4 + 14, w)
+    pkt.put16(o, l4 + 16, 0)
+    pkt.put16(o, l4 + 18, 0)
     let mut j: u64 = 0
     while j < n {
-        o[L4 + (hl + j) as usize] = sock.tx_peek(i, off + j)
+        o[l4 + (hl + j) as usize] = sock.tx_peek(i, off + j)
         j += 1
     }
     let len = hl + n
-    let c = pkt.fold(pkt.sum(pkt.pseudo(ifc.ip(), k.rip, 6, len), o, L4, len as usize))
-    pkt.put16(o, L4 + 16, c)
+    let c = pkt.fold(pkt.sum(ipx.pseudo(k.la, k.ra, 6, len), o, l4, len as usize))
+    pkt.put16(o, l4 + 16, c)
     s(i).adv_wnd = w
     // SAFETY: 単一スレッド
     unsafe { SEGS_OUT += 1 }
-    ifc.send_ip(k.rip, 6, len as usize)
+    if flags & (SYN | RST) == 0 && lose() { return }
+    ipx.send(k.la, k.ra, 6, len as usize)
 }
 
-/// 接続のない相手への RST（受けたセグメントへの応答）
-fn rst_reply(rip: u64, rport: u64, lport: u64, seq: u64, ack: u64, flags: u64, dlen: u64) {
+/// 接続のない相手への RST（受けたセグメントへの応答）。me は受けたセグメントの宛先（自分）
+fn rst_reply(rip: Addr, me: Addr, rport: u64, lport: u64, seq: u64, ack: u64, flags: u64, dlen: u64) {
     let o = ifc.out()
-    pkt.put16(o, L4, lport)
-    pkt.put16(o, L4 + 2, rport)
+    let l4 = ipx.l4off(rip)
+    pkt.put16(o, l4, lport)
+    pkt.put16(o, l4 + 2, rport)
     if flags & ACK != 0 {
-        pkt.put32(o, L4 + 4, ack)
-        pkt.put32(o, L4 + 8, 0)
-        pkt.put16(o, L4 + 12, (5 << 12) | RST)
+        pkt.put32(o, l4 + 4, ack)
+        pkt.put32(o, l4 + 8, 0)
+        pkt.put16(o, l4 + 12, (5 << 12) | RST)
     } else {
         let mut l = dlen
         if flags & SYN != 0 { l += 1 }
         if flags & FIN != 0 { l += 1 }
-        pkt.put32(o, L4 + 4, 0)
-        pkt.put32(o, L4 + 8, add(seq, l))
-        pkt.put16(o, L4 + 12, (5 << 12) | RST | ACK)
+        pkt.put32(o, l4 + 4, 0)
+        pkt.put32(o, l4 + 8, add(seq, l))
+        pkt.put16(o, l4 + 12, (5 << 12) | RST | ACK)
     }
-    pkt.put16(o, L4 + 14, 0)
-    pkt.put16(o, L4 + 16, 0)
-    pkt.put16(o, L4 + 18, 0)
-    let c = pkt.fold(pkt.sum(pkt.pseudo(ifc.ip(), rip, 6, 20), o, L4, 20))
-    pkt.put16(o, L4 + 16, c)
-    ifc.send_ip(rip, 6, 20)
+    pkt.put16(o, l4 + 14, 0)
+    pkt.put16(o, l4 + 16, 0)
+    pkt.put16(o, l4 + 18, 0)
+    let c = pkt.fold(pkt.sum(ipx.pseudo(me, rip, 6, 20), o, l4, 20))
+    pkt.put16(o, l4 + 16, c)
+    ipx.send(me, rip, 6, 20)
 }
 
 fn ack_now(i: u64) { seg(i, s(i).snd_nxt, ACK, 0, 0) }
@@ -116,7 +244,194 @@ fn abort(i: u64) {
     if k.owner == sock.ORPHAN { sock.free(i) }
 }
 
-/// 送れるだけ送る：ウィンドウの中の未送信のデータ、送り終えたら FIN
+/// 輻輳制御の初期値（RFC 6928 の初期ウィンドウ）
+fn cc_init(i: u64) {
+    let k = s(i)
+    k.cwnd = min(10 * k.mss, max(2 * k.mss, 14600))
+    k.ssthresh = M32
+    k.dupacks = 0
+    k.in_rec = false
+}
+
+/// 往復時間の標本 r（ナノ秒）で SRTT・RTTVAR・RTO を更新する（RFC 6298）
+fn rtt_sample(i: u64, r: u64) {
+    let k = s(i)
+    if k.srtt == 0 {
+        k.srtt = if r == 0 { 1 } else { r }
+        k.rttvar = r / 2
+    } else {
+        let d = if k.srtt > r { k.srtt - r } else { r - k.srtt }
+        k.rttvar = (3 * k.rttvar + d) / 4
+        k.srtt = (7 * k.srtt + r) / 8
+        if k.srtt == 0 { k.srtt = 1 }
+    }
+}
+
+fn rto_of(i: u64) -> u64 {
+    let k = *s(i)
+    if k.srtt == 0 { return RTO_INIT }
+    min(max(k.srtt + max(4 * k.rttvar, 1_000_000), RTO_MIN), RTO_MAX)
+}
+
+// ---------------- SACK の記録（送信側） ----------------
+
+/// 相手が受け取った範囲 [a, b) を記録する（重なり・隣り合うものはまとめる。送ったことのある範囲だけ）
+fn sb_add(i: u64, a0: u64, b0: u64) {
+    let k = *s(i)
+    let mut a = a0
+    let mut b = b0
+    if lt(a, k.snd_una) { a = k.snd_una }
+    if lt(k.snd_max, b) { b = k.snd_max }
+    if !lt(a, b) { return }
+    // SAFETY: 単一スレッド
+    unsafe { SACK_IN += 1 }
+    // 重なるものを取り込んで消す
+    let m = s(i)
+    let mut j: u64 = 0
+    while j < m.sb_n {
+        let (sj, ej) = (m.sb_s[j as usize], m.sb_e[j as usize])
+        if le(sj, b) && le(a, ej) {
+            if lt(sj, a) { a = sj }
+            if lt(b, ej) { b = ej }
+            let mut q = j
+            while q + 1 < m.sb_n { m.sb_s[q as usize] = m.sb_s[(q + 1) as usize]; m.sb_e[q as usize] = m.sb_e[(q + 1) as usize]; q += 1 }
+            m.sb_n -= 1
+        } else { j += 1 }
+    }
+    // 番号の順に入れる（いっぱいなら最も後ろのものを捨てる）
+    if m.sb_n as usize == sock.NBLK {
+        if lt(m.sb_s[sock.NBLK - 1], a) { return }
+        m.sb_n -= 1
+    }
+    let mut at = m.sb_n
+    while at > 0 && lt(a, m.sb_s[(at - 1) as usize]) {
+        m.sb_s[at as usize] = m.sb_s[(at - 1) as usize]
+        m.sb_e[at as usize] = m.sb_e[(at - 1) as usize]
+        at -= 1
+    }
+    m.sb_s[at as usize] = a
+    m.sb_e[at as usize] = b
+    m.sb_n += 1
+}
+
+/// 確認応答で snd_una が進んだ：それより前の記録を消す
+fn sb_prune(i: u64) {
+    let m = s(i)
+    let una = m.snd_una
+    let mut j: u64 = 0
+    while j < m.sb_n {
+        if le(m.sb_e[j as usize], una) {
+            let mut q = j
+            while q + 1 < m.sb_n { m.sb_s[q as usize] = m.sb_s[(q + 1) as usize]; m.sb_e[q as usize] = m.sb_e[(q + 1) as usize]; q += 1 }
+            m.sb_n -= 1
+        } else {
+            if lt(m.sb_s[j as usize], una) { m.sb_s[j as usize] = una }
+            j += 1
+        }
+    }
+}
+
+fn sacked(i: u64) -> u64 {
+    let k = *s(i)
+    let mut t: u64 = 0
+    let mut j: u64 = 0
+    while j < k.sb_n { t += diff(k.sb_e[j as usize], k.sb_s[j as usize]); j += 1 }
+    t
+}
+
+/// 送ったが届いたと分かっていない量（SACK で受け取られた分を除く）
+fn pipe(i: u64) -> u64 {
+    let f = diff(s(i).snd_nxt, s(i).snd_una)
+    let sk = sacked(i)
+    if f > sk { f - sk } else { 0 }
+}
+
+/// 高速回復の中で、抜けている部分を 1 セグメント送り直す
+fn retransmit_hole(i: u64, now: u64) {
+    let k = *s(i)
+    let mut p = if lt(k.rexmit_nxt, k.snd_una) { k.snd_una } else { k.rexmit_nxt }
+    let mut j: u64 = 0
+    while j < k.sb_n {
+        if le(k.sb_s[j as usize], p) && lt(p, k.sb_e[j as usize]) { p = k.sb_e[j as usize] }
+        j += 1
+    }
+    if !lt(p, k.recover) || !lt(p, k.snd_nxt) { return }
+    // SACK がなければ snd_una だけ（NewReno）。SACK があれば、その後ろに受け取られた範囲がある抜けだけ
+    let mut end = k.snd_nxt
+    let mut above = false
+    j = 0
+    while j < k.sb_n {
+        if lt(p, k.sb_s[j as usize]) {
+            above = true
+            if lt(k.sb_s[j as usize], end) { end = k.sb_s[j as usize] }
+        }
+        j += 1
+    }
+    if p != k.snd_una && !(k.sack_ok && above) { return }
+    let off = diff(p, k.tx_seq)
+    if off >= k.tx_len { return }
+    let n = min(min(diff(end, p), mss_eff(i)), k.tx_len - off)
+    if n == 0 { return }
+    seg(i, p, ACK | PSH, off, n)
+    s(i).rexmit_nxt = add(p, n)
+    // SAFETY: 単一スレッド
+    unsafe { HOLE_RETX += 1 }
+    arm(i, now)
+}
+
+// ---------------- 順序の乱れたデータ（受信側） ----------------
+
+/// [a, b) を受け取った（受信リングの rcv_nxt より後ろに置いた）
+fn oo_add(i: u64, a0: u64, b0: u64) {
+    let m = s(i)
+    let mut a = a0
+    let mut b = b0
+    let mut j: u64 = 0
+    while j < m.oo_n {
+        let (sj, ej) = (m.oo_s[j as usize], m.oo_e[j as usize])
+        if le(sj, b) && le(a, ej) {
+            if lt(sj, a) { a = sj }
+            if lt(b, ej) { b = ej }
+            let mut q = j
+            while q + 1 < m.oo_n { m.oo_s[q as usize] = m.oo_s[(q + 1) as usize]; m.oo_e[q as usize] = m.oo_e[(q + 1) as usize]; q += 1 }
+            m.oo_n -= 1
+        } else { j += 1 }
+    }
+    if m.oo_n as usize == sock.NBLK {
+        // いっぱい：最も後ろの範囲を忘れる（データは相手が送り直す）
+        if lt(m.oo_s[sock.NBLK - 1], a) { return }
+        m.oo_n -= 1
+    }
+    let mut at = m.oo_n
+    while at > 0 && lt(a, m.oo_s[(at - 1) as usize]) {
+        m.oo_s[at as usize] = m.oo_s[(at - 1) as usize]
+        m.oo_e[at as usize] = m.oo_e[(at - 1) as usize]
+        at -= 1
+    }
+    m.oo_s[at as usize] = a
+    m.oo_e[at as usize] = b
+    m.oo_n += 1
+    m.oo_last = at
+}
+
+/// rcv_nxt に追いついた範囲を受信済みにする
+fn oo_merge(i: u64) {
+    loop {
+        let k = *s(i)
+        if k.oo_n == 0 || lt(k.rcv_nxt, k.oo_s[0]) { break }
+        let m = s(i)
+        if lt(m.rcv_nxt, m.oo_e[0]) {
+            sock.rx_commit(i, diff(m.oo_e[0], m.rcv_nxt))
+            m.rcv_nxt = m.oo_e[0]
+        }
+        let mut q: u64 = 0
+        while q + 1 < m.oo_n { m.oo_s[q as usize] = m.oo_s[(q + 1) as usize]; m.oo_e[q as usize] = m.oo_e[(q + 1) as usize]; q += 1 }
+        m.oo_n -= 1
+        m.oo_last = 0
+    }
+}
+
+/// 送れるだけ送る：ウィンドウ（相手の受信ウィンドウと輻輳ウィンドウの小さいほう）の中の未送信のデータ、送り終えたら FIN
 pub fn output(i: u64, now: u64) {
     let st = s(i).st
     if st != sock.T_ESTABLISHED && st != sock.T_CLOSE_WAIT && st != sock.T_FIN_WAIT_1 && st != sock.T_CLOSING && st != sock.T_LAST_ACK { return }
@@ -125,16 +440,25 @@ pub fn output(i: u64, now: u64) {
         if k.fin_sent { break }
         let sent = diff(k.snd_nxt, k.tx_seq)
         if sent >= k.tx_len { break }
-        let flight = diff(k.snd_nxt, k.snd_una)
-        let room = if k.snd_wnd > flight { k.snd_wnd - flight } else { 0 }
-        let n = min(min(k.tx_len - sent, room), k.mss)
+        let inflight = pipe(i)
+        let w = min(k.snd_wnd, k.cwnd)
+        let room = if w > inflight { w - inflight } else { 0 }
+        let n = min(min(k.tx_len - sent, room), mss_eff(i))
         if n == 0 {
             // ゼロウィンドウ：探査のためにタイマを動かす
-            arm(i, now)
+            if k.snd_wnd == 0 { arm(i, now) }
             break
         }
+        // 往復時間：タイムスタンプがなければ、新しく送るセグメントを 1 つずつ測る（送り直したものは測らない、Karn）
+        let fresh = !lt(k.snd_nxt, k.snd_max)
+        if fresh && !k.ts_ok && s(i).rtt_t0 == 0 {
+            s(i).rtt_seq = add(k.snd_nxt, n)
+            s(i).rtt_t0 = now
+        }
         seg(i, k.snd_nxt, ACK | PSH, sent, n)
-        s(i).snd_nxt = add(k.snd_nxt, n)
+        let m = s(i)
+        m.snd_nxt = add(k.snd_nxt, n)
+        if lt(m.snd_max, m.snd_nxt) { m.snd_max = m.snd_nxt }
         arm(i, now)
     }
     let k = *s(i)
@@ -142,6 +466,7 @@ pub fn output(i: u64, now: u64) {
         seg(i, k.snd_nxt, FIN | ACK, 0, 0)
         let m = s(i)
         m.snd_nxt = add(k.snd_nxt, 1)
+        if lt(m.snd_max, m.snd_nxt) { m.snd_max = m.snd_nxt }
         m.fin_sent = true
         if m.st == sock.T_ESTABLISHED { m.st = sock.T_FIN_WAIT_1 }
         if m.st == sock.T_CLOSE_WAIT { m.st = sock.T_LAST_ACK }
@@ -149,10 +474,57 @@ pub fn output(i: u64, now: u64) {
     }
 }
 
+/// 受け取ったセグメントのオプション
+@derive(Clone, Copy)
+struct Opts {
+    mss: u64
+    /// ウィンドウスケール（シフト量 + 1。0 なら申し出なし）
+    ws: u64
+    sack_ok: bool
+    has_ts: bool
+    tsval: u64
+    tsecr: u64
+    nsack: u64
+    ss: [4]u64
+    se: [4]u64
+}
+
+fn parse_opts(f: &[1536]u8, from: usize, to: usize) -> Opts {
+    let mut o = Opts { mss: 536, ws: 0, sack_ok: false, has_ts: false, tsval: 0, tsecr: 0, nsack: 0, ss: [0; 4], se: [0; 4] }
+    let mut p = from
+    while p < to {
+        let kind = f[p]
+        if kind == 0 { break }
+        if kind == 1 { p += 1; continue }
+        if p + 1 >= to { break }
+        let ol = f[p + 1] as usize
+        if ol < 2 || p + ol > to { break }
+        if kind == 2 && ol == 4 { o.mss = pkt.get16(f, p + 2) }
+        if kind == 3 && ol == 3 { o.ws = min(f[p + 2] as u64, 14) + 1 }
+        if kind == 4 && ol == 2 { o.sack_ok = true }
+        if kind == 8 && ol == 10 {
+            o.has_ts = true
+            o.tsval = pkt.get32(f, p + 2)
+            o.tsecr = pkt.get32(f, p + 6)
+        }
+        if kind == 5 && ol >= 10 {
+            let mut b = p + 2
+            while b + 8 <= p + ol && o.nsack < 4 {
+                o.ss[o.nsack as usize] = pkt.get32(f, b)
+                o.se[o.nsack as usize] = pkt.get32(f, b + 4)
+                o.nsack += 1
+                b += 8
+            }
+        }
+        p += ol
+    }
+    o
+}
+
 /// 受信した TCP のセグメント（f の l4 から n バイト、送信元 src、宛先 dst）
-pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
+pub fn input(f: &[1536]u8, l4: usize, n: usize, src: Addr, dst: Addr, now: u64) {
     if n < 20 { return }
-    if pkt.fold(pkt.sum(pkt.pseudo(src, dst, 6, n as u64), f, l4, n)) != 0 { return }
+    if pkt.fold(pkt.sum(ipx.pseudo(src, dst, 6, n as u64), f, l4, n)) != 0 { return }
     // SAFETY: 単一スレッド
     unsafe { SEGS_IN += 1 }
     let sport = pkt.get16(f, l4)
@@ -165,31 +537,17 @@ pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
     if off < 20 || off > n { return }
     let mut doff = l4 + off
     let mut dlen = (n - off) as u64
-    // MSS オプション
-    let mut mss: u64 = 536
-    if flags & SYN != 0 {
-        let mut p = l4 + 20
-        while p < l4 + off {
-            let kind = f[p]
-            if kind == 0 { break }
-            if kind == 1 { p += 1; continue }
-            if p + 1 >= l4 + off { break }
-            let ol = f[p + 1] as usize
-            if ol < 2 { break }
-            if kind == 2 && ol == 4 && p + 4 <= l4 + off { mss = pkt.get16(f, p + 2) }
-            p += ol
-        }
-        if mss > MSS_MAX { mss = MSS_MAX }
-        if mss < 64 { mss = 64 }
-    }
+    let opt = parse_opts(f, l4 + 20, l4 + off)
+    let mss = min(max(opt.mss, 64), my_mss(src))
     // 接続を探す
     let mut ci: u64 = sock.NSOCK as u64
     let mut i: u64 = 0
     while i < sock.NSOCK as u64 {
         let k = s(i)
-        if k.kind == sock.TCP && k.st != sock.T_CLOSED && k.port == dport && k.rport == sport && k.rip == src { ci = i }
+        if k.kind == sock.TCP && k.st != sock.T_CLOSED && k.port == dport && k.rport == sport && ipx.eq(k.ra, src) { ci = i }
         i += 1
     }
+    if flags & SYN == 0 && lose() { return }
     if ci == sock.NSOCK as u64 {
         // 待受ソケットへの SYN なら新しい接続を作る（パケットフィルタ：待受のないポートは RST で拒む）
         let mut l: u64 = sock.NSOCK as u64
@@ -208,16 +566,24 @@ pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
                     k.owner = s(l).owner
                     k.port = dport
                     k.peer = l
-                    k.rip = src
+                    k.ra = src
+                    k.la = dst
                     k.rport = sport
                     k.st = sock.T_SYN_RCVD
                     k.rcv_nxt = add(seq, 1)
                     k.snd_una = iss
                     k.snd_nxt = add(iss, 1)
+                    k.snd_max = k.snd_nxt
                     k.tx_seq = add(iss, 1)
                     k.snd_wnd = win
                     k.mss = mss
                     k.rto = RTO_INIT
+                    k.sack_ok = opt.sack_ok
+                    k.ts_ok = opt.has_ts
+                    k.ts_recent = opt.tsval
+                    if opt.ws != 0 { k.snd_ws = opt.ws - 1; k.rcv_ws = RCV_WS }
+                    cc_init(c)
+                    s(c).rtt_t0 = now
                     seg(c, iss, SYN | ACK, 0, 0)
                     s(c).rto_at = now + RTO_INIT
                 }
@@ -225,14 +591,14 @@ pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
             }
             return
         }
-        if flags & RST == 0 { rst_reply(src, sport, dport, seq, ack, flags, dlen) }
+        if flags & RST == 0 { rst_reply(src, dst, sport, dport, seq, ack, flags, dlen) }
         return
     }
     let i = ci
     let st = s(i).st
     if st == sock.T_SYN_SENT {
         if flags & ACK != 0 && ack != s(i).snd_nxt {
-            if flags & RST == 0 { rst_reply(src, sport, dport, seq, ack, flags, dlen) }
+            if flags & RST == 0 { rst_reply(src, dst, sport, dport, seq, ack, flags, dlen) }
             return
         }
         if flags & RST != 0 {
@@ -245,10 +611,19 @@ pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
             k.snd_una = ack
             k.snd_wnd = win
             k.mss = mss
+            k.sack_ok = opt.sack_ok
+            k.ts_ok = opt.has_ts
+            k.ts_recent = opt.tsval
+            if opt.ws != 0 { k.snd_ws = opt.ws - 1; k.rcv_ws = RCV_WS } else { k.snd_ws = 0; k.rcv_ws = 0 }
             k.st = sock.T_ESTABLISHED
             k.rto_at = 0
-            k.retries = 0
-            k.rto = RTO_INIT
+            // SYN を送り直していなければ往復時間を測る
+            if k.retries == 0 && k.rtt_t0 != 0 { rtt_sample(i, now - s(i).rtt_t0) }
+            let m = s(i)
+            m.rtt_t0 = 0
+            m.retries = 0
+            cc_init(i)
+            s(i).rto = rto_of(i)
             ack_now(i)
             output(i, now)
         }
@@ -257,7 +632,7 @@ pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
     if flags & RST != 0 {
         // 受信ウィンドウの中の RST だけを受け入れる（偽の RST で切られないように）
         let k = *s(i)
-        if seq == k.rcv_nxt || (lt(k.rcv_nxt, seq) && diff(seq, k.rcv_nxt) < wnd(i)) { abort(i) }
+        if seq == k.rcv_nxt || (lt(k.rcv_nxt, seq) && diff(seq, k.rcv_nxt) < (wnd(i) << k.rcv_ws)) { abort(i) }
         return
     }
     if flags & SYN != 0 {
@@ -268,16 +643,20 @@ pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
     if flags & ACK == 0 { return }
     if st == sock.T_SYN_RCVD {
         if ack != s(i).snd_nxt {
-            rst_reply(src, sport, dport, seq, ack, flags, dlen)
+            rst_reply(src, dst, sport, dport, seq, ack, flags, dlen)
             return
         }
         let l = s(i).peer
         let k = s(i)
         k.st = sock.T_ESTABLISHED
         k.snd_una = ack
-        k.snd_wnd = win
+        k.snd_wnd = win << k.snd_ws
         k.rto_at = 0
-        k.retries = 0
+        if k.retries == 0 && k.rtt_t0 != 0 { rtt_sample(i, now - s(i).rtt_t0) }
+        let m = s(i)
+        m.rtt_t0 = 0
+        m.retries = 0
+        s(i).rto = rto_of(i)
         // 受け付け待ちに入れる（待受が閉じていたら接続を壊す）
         if l < sock.NSOCK as u64 && s(l).kind == sock.LISTEN && (s(l).nback as usize) < sock.BACKLOG {
             let nb = s(l).nback
@@ -289,18 +668,61 @@ pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
             return
         }
     }
+    // タイムスタンプ：相手の最新の値を覚える（確認応答で返す）
+    if opt.has_ts && s(i).ts_ok && le(seq, s(i).rcv_nxt) { s(i).ts_recent = opt.tsval }
+    // SACK：相手が受け取った範囲を記録する
+    if s(i).sack_ok {
+        let mut b: u64 = 0
+        while b < opt.nsack { sb_add(i, opt.ss[b as usize], opt.se[b as usize]); b += 1 }
+    }
     // 確認応答
     let k0 = *s(i)
-    if lt(k0.snd_una, ack) && le(ack, k0.snd_nxt) {
+    let swin = win << k0.snd_ws
+    // 確認応答は送ったことのある最大の番号（snd_max）まで有効（再送タイマで snd_nxt を戻した後も、相手は先まで受け取っていることがある）
+    if lt(k0.snd_una, ack) && le(ack, k0.snd_max) {
+        let acked = diff(ack, k0.snd_una)
+        // 往復時間：タイムスタンプの返り値か、測っていたセグメント
+        if k0.ts_ok && opt.has_ts && opt.tsecr != 0 {
+            // タイムスタンプは送るときの時刻（seg の中で読む）なので、ここでも今の時刻と比べる。未来の値（壊れた・偽の返り値）は使わない
+            let r = diff(ms(sys.time_ns()), opt.tsecr)
+            if r < 0x8000_0000 { rtt_sample(i, min(r * 1_000_000, RTO_MAX)) }
+        } else if k0.rtt_t0 != 0 && le(k0.rtt_seq, ack) {
+            rtt_sample(i, now - k0.rtt_t0)
+            s(i).rtt_t0 = 0
+        }
         let data_end = add(k0.tx_seq, k0.tx_len)
         let upto = if lt(data_end, ack) { data_end } else { ack }
         if lt(k0.tx_seq, upto) { sock.tx_drop(i, diff(upto, k0.tx_seq)) }
         let k = s(i)
         k.snd_una = ack
+        if lt(k.snd_nxt, ack) { k.snd_nxt = ack }
+        // 送り直す前の FIN まで確認応答された
+        if k.fin_pending && ack == add(k.tx_seq, k.tx_len + 1) { k.fin_sent = true }
         k.retries = 0
-        k.rto = RTO_INIT
-        k.rto_at = if ack == k.snd_nxt { 0 } else { now + k.rto }
-        if k.fin_sent && ack == k.snd_nxt {
+        sb_prune(i)
+        s(i).rto = rto_of(i)
+        // 輻輳制御
+        let m = s(i)
+        if m.in_rec {
+            if le(m.recover, ack) {
+                // 回復を終える（RFC 6582：cwnd を ssthresh に）
+                m.in_rec = false
+                m.dupacks = 0
+                m.cwnd = m.ssthresh
+            } else {
+                // 一部だけの確認応答：次の抜けを送り直し、ウィンドウを縮める
+                let deflated = if m.cwnd > acked { m.cwnd - acked } else { 0 }
+                m.cwnd = deflated + m.mss
+                retransmit_hole(i, now)
+            }
+        } else {
+            m.dupacks = 0
+            if m.cwnd < m.ssthresh { m.cwnd += min(acked, 2 * m.mss) } else { m.cwnd += max(1, m.mss * m.mss / m.cwnd) }
+            if m.cwnd > 4 * sock.TXCAP { m.cwnd = 4 * sock.TXCAP }
+        }
+        let k = s(i)
+        k.rto_at = if ack == k.snd_max { 0 } else { now + k.rto }
+        if k.fin_sent && ack == k.snd_max {
             if k.st == sock.T_FIN_WAIT_1 { k.st = sock.T_FIN_WAIT_2 }
             else if k.st == sock.T_CLOSING { k.st = sock.T_TIME_WAIT; k.tw_until = now + TIME_WAIT_NS }
             else if k.st == sock.T_LAST_ACK {
@@ -309,45 +731,82 @@ pub fn input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
                 return
             }
         }
-    } else if lt(k0.snd_nxt, ack) {
+    } else if ack == k0.snd_una && dlen == 0 && flags & FIN == 0 && swin == k0.snd_wnd && k0.snd_una != k0.snd_max {
+        // 重複した確認応答
+        let m = s(i)
+        m.dupacks += 1
+        if !m.in_rec && m.dupacks == 3 {
+            // 高速再送と高速回復（RFC 5681 3.2・RFC 6582）
+            let fl = pipe(i)
+            let m2 = s(i)
+            m2.ssthresh = max(fl / 2, 2 * m2.mss)
+            m2.recover = m2.snd_max
+            m2.in_rec = true
+            m2.cwnd = m2.ssthresh + 3 * m2.mss
+            m2.rexmit_nxt = m2.snd_una
+            m2.rtt_t0 = 0
+            // SAFETY: 単一スレッド
+            unsafe { FAST_RETX += 1 }
+            retransmit_hole(i, now)
+        } else if m.in_rec {
+            m.cwnd += m.mss
+            retransmit_hole(i, now)
+        }
+    } else if lt(k0.snd_max, ack) {
         // まだ送っていない番号への確認応答
         ack_now(i)
         return
     }
-    if le(s(i).snd_una, ack) { s(i).snd_wnd = win }
+    if le(s(i).snd_una, ack) { s(i).snd_wnd = swin }
     // データと FIN
     let mut fin = flags & FIN != 0
     if dlen > 0 || fin {
         let k = *s(i)
         let can_recv = k.st == sock.T_ESTABLISHED || k.st == sock.T_FIN_WAIT_1 || k.st == sock.T_FIN_WAIT_2
         if !can_recv { ack_now(i); return }
+        let orphan = k.owner == sock.ORPHAN
         if seq != k.rcv_nxt {
-            // 再送で一部が重なっていれば、前を切り捨てて受け取る。そうでなければ（順序の乱れ・重複）確認応答だけを返す
             let skip = diff(k.rcv_nxt, seq)
             if lt(seq, k.rcv_nxt) && skip < dlen {
+                // 再送で一部が重なっている：前を切り捨てて受け取る
                 doff += skip as usize
                 dlen -= skip
                 seq = k.rcv_nxt
+            } else if lt(k.rcv_nxt, seq) && dlen > 0 && !orphan {
+                // 順序の乱れ：受信リングの後ろに置いておき、SACK で知らせる（FIN は送り直してもらう）
+                let gap = diff(seq, k.rcv_nxt)
+                let space = sock.rx_space(i)
+                if gap < space {
+                    let take = min(dlen, space - gap)
+                    let mut j: u64 = 0
+                    while j < take { sock.rx_put(i, gap + j, f[doff + j as usize]); j += 1 }
+                    oo_add(i, seq, add(seq, take))
+                    // SAFETY: 単一スレッド
+                    unsafe { OOO_SEGS += 1 }
+                }
+                ack_now(i)
+                return
             } else {
                 ack_now(i)
                 return
             }
         }
-        let orphan = k.owner == sock.ORPHAN
         let take = if orphan { dlen } else { min(dlen, sock.rx_space(i)) }
         if !orphan {
             let mut j: u64 = 0
             while j < take { sock.rx_push(i, f[doff + j as usize]); j += 1 }
         }
-        s(i).rcv_nxt = add(seq, take)
-        if take < dlen { fin = false }
+        let end = add(seq, take)
+        s(i).rcv_nxt = end
+        if !orphan { oo_merge(i) }
+        if take < dlen || s(i).rcv_nxt != end { fin = false }
         if fin {
             let m = s(i)
             m.rcv_nxt = add(m.rcv_nxt, 1)
             m.peer_closed = true
             if m.st == sock.T_ESTABLISHED { m.st = sock.T_CLOSE_WAIT }
             else if m.st == sock.T_FIN_WAIT_1 {
-                if m.fin_sent && m.snd_una == m.snd_nxt { m.st = sock.T_TIME_WAIT; m.tw_until = now + TIME_WAIT_NS } else { m.st = sock.T_CLOSING }
+                if m.fin_sent && m.snd_una == m.snd_max { m.st = sock.T_TIME_WAIT; m.tw_until = now + TIME_WAIT_NS } else { m.st = sock.T_CLOSING }
             } else if m.st == sock.T_FIN_WAIT_2 { m.st = sock.T_TIME_WAIT; m.tw_until = now + TIME_WAIT_NS }
         }
         ack_now(i)
@@ -368,25 +827,38 @@ pub fn timers(now: u64) -> u64 {
                 k.retries += 1
                 // SAFETY: 単一スレッド
                 unsafe { RETRANSMITS += 1 }
-                if k.retries > MAX_RETRIES {
+                let probing = k.st != sock.T_SYN_SENT && k.st != sock.T_SYN_RCVD && k.snd_wnd == 0 && k.tx_len > 0
+                if k.retries > (if probing { PERSIST_RETRIES } else { MAX_RETRIES }) {
                     abort(i)
                 } else {
-                    k.rto = min(k.rto * 2, RTO_MAX)
+                    k.rto = min(k.rto * 2, if probing { PERSIST_MAX } else { RTO_MAX })
                     k.rto_at = now + k.rto
+                    k.rtt_t0 = 0
                     let st = k.st
                     if st == sock.T_SYN_SENT { seg(i, k.snd_una, SYN, 0, 0) }
                     else if st == sock.T_SYN_RCVD { seg(i, k.snd_una, SYN | ACK, 0, 0) }
                     else {
-                        // Go-Back-N：確認応答されていないところから送り直す
                         let m = s(i)
-                        m.snd_nxt = m.snd_una
-                        m.fin_sent = false
-                        let flight_room = m.snd_wnd
-                        if flight_room == 0 && m.tx_len > 0 {
-                            // ゼロウィンドウの探査：1 バイトだけ送る
+                        let flight = diff(m.snd_max, m.snd_una)
+                        if m.snd_wnd == 0 && m.tx_len > 0 {
+                            // ゼロウィンドウの探査：1 バイトだけ送る（輻輳ではない）
+                            m.snd_nxt = m.snd_una
+                            m.fin_sent = false
                             seg(i, m.snd_nxt, ACK, 0, 1)
-                            s(i).snd_nxt = add(s(i).snd_nxt, 1)
+                            let m2 = s(i)
+                            m2.snd_nxt = add(m2.snd_nxt, 1)
+                            // 探査の 1 バイトも送ったものに数える（その確認応答を受け入れるため）
+                            if lt(m2.snd_max, m2.snd_nxt) { m2.snd_max = m2.snd_nxt }
                         } else {
+                            // 再送タイマの満了：ウィンドウを 1 セグメントにしてスロースタートからやり直す（RFC 5681 3.1）。
+                            // 受け取られた範囲の記録は捨てて、確認応答されていないところから送り直す
+                            m.ssthresh = max(flight / 2, 2 * m.mss)
+                            m.cwnd = m.mss
+                            m.in_rec = false
+                            m.dupacks = 0
+                            m.sb_n = 0
+                            m.snd_nxt = m.snd_una
+                            m.fin_sent = false
                             output(i, now)
                         }
                     }
@@ -406,7 +878,9 @@ pub fn timers(now: u64) -> u64 {
 // ---------------- アプリからの操作 ----------------
 
 /// 外への接続を始める（SYN を送る）。結果は poll で分かる（OUT で確立、ERR で失敗）
-pub fn connect(owner: u64, rip: u64, rport: u64, now: u64) -> Option[u64] {
+pub fn connect(owner: u64, ra: Addr, rport: u64, now: u64) -> Option[u64] {
+    let la = ipx.source(ra)
+    if ipx.is_zero(la) { return None }
     match sock.alloc() {
         Some(c) => {
             // 使っていない一時ポート
@@ -428,13 +902,17 @@ pub fn connect(owner: u64, rip: u64, rport: u64, now: u64) -> Option[u64] {
             k.kind = sock.TCP
             k.owner = owner
             k.port = port
-            k.rip = rip
+            k.ra = ra
+            k.la = la
             k.rport = rport
             k.st = sock.T_SYN_SENT
             k.snd_una = iss
             k.snd_nxt = add(iss, 1)
+            k.snd_max = k.snd_nxt
             k.tx_seq = add(iss, 1)
             k.rto = RTO_INIT
+            k.mss = my_mss(ra)
+            k.rtt_t0 = now
             seg(c, iss, SYN, 0, 0)
             s(c).rto_at = now + RTO_INIT
             Some(c)
@@ -462,7 +940,7 @@ pub fn send(i: u64, want: u64, now: u64) -> (u64, u64) {
 pub fn after_read(i: u64) {
     let k = *s(i)
     if k.st == sock.T_ESTABLISHED || k.st == sock.T_FIN_WAIT_1 || k.st == sock.T_FIN_WAIT_2 {
-        if k.adv_wnd < k.mss * 2 && wnd(i) >= k.mss * 2 { ack_now(i) }
+        if (k.adv_wnd << k.rcv_ws) < k.mss * 2 && (wnd(i) << k.rcv_ws) >= k.mss * 2 { ack_now(i) }
     }
 }
 
@@ -485,6 +963,7 @@ pub fn close(i: u64, now: u64) {
     s(i).owner = sock.ORPHAN
     // 読まれなかったデータは捨てる
     s(i).len = 0
+    s(i).oo_n = 0
     if st == sock.T_ESTABLISHED || st == sock.T_CLOSE_WAIT {
         s(i).fin_pending = true
         output(i, now)
@@ -495,6 +974,66 @@ pub fn close(i: u64, now: u64) {
 pub fn reset_conn(i: u64) {
     if s(i).kind == sock.TCP && s(i).st != sock.T_CLOSED { seg(i, s(i).snd_nxt, RST | ACK, 0, 0) }
     sock.free(i)
+}
+
+/// 診断：TCP のソケットの状態を出す（NET_TCP_STATS の 2）
+pub fn dump() {
+    let mut i: u64 = 0
+    while i < sock.NSOCK as u64 {
+        let k = *s(i)
+        if k.kind == sock.TCP {
+            io.puts("net: tcp ")
+            io.dec(i)
+            io.puts(" st ")
+            io.dec(k.st)
+            io.puts(" port ")
+            io.dec(k.port)
+            io.puts("->")
+            io.dec(k.rport)
+            io.puts(" una ")
+            io.dec(k.snd_una)
+            io.puts(" nxt +")
+            io.dec(diff(k.snd_nxt, k.snd_una))
+            io.puts(" max +")
+            io.dec(diff(k.snd_max, k.snd_una))
+            io.puts(" wnd ")
+            io.dec(k.snd_wnd)
+            io.puts(" cwnd ")
+            io.dec(k.cwnd)
+            io.puts(" ssth ")
+            io.dec(k.ssthresh)
+            io.puts(" rec ")
+            io.dec(if k.in_rec { 1 } else { 0 })
+            io.puts(" dup ")
+            io.dec(k.dupacks)
+            io.puts(" sb ")
+            io.dec(k.sb_n)
+            io.puts(" tx ")
+            io.dec(k.tx_len)
+            io.puts(" rx ")
+            io.dec(k.len)
+            io.puts(" oo ")
+            io.dec(k.oo_n)
+            io.puts(" rcvnxt ")
+            io.dec(k.rcv_nxt)
+            io.puts(" rto ")
+            io.dec(k.rto / 1_000_000)
+            io.puts(" at ")
+            io.dec(if k.rto_at == 0 { 0 } else { 1 })
+            io.puts(" retries ")
+            io.dec(k.retries)
+            io.puts(" ws ")
+            io.dec(k.snd_ws)
+            io.puts("/")
+            io.dec(k.rcv_ws)
+            io.puts(" ts ")
+            io.dec(if k.ts_ok { 1 } else { 0 })
+            io.puts(" sack ")
+            io.dec(if k.sack_ok { 1 } else { 0 })
+            io.puts("\n")
+        }
+        i += 1
+    }
 }
 
 /// poll のビット（abi の NET_POLL_*）
