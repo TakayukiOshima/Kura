@@ -15,6 +15,9 @@ use kura_net.sock
 use kura_net.sock.s
 use kura_net.tcp
 use kura_net.ipx
+use kura_net.ipx.Addr
+use kura_net.frag
+use kura_net.ip6
 
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! {
@@ -174,10 +177,13 @@ const PING_ID: u64 = 0x4B55
 static mut PING_SEQ: u64 = 0
 static mut PING_T0: u64 = 0
 static mut PING_RTT: u64 = 0
-static mut PING_DST: u64 = 0
+static mut PING_DST: Addr = ipx.Addr { v6: false, v4: 0, h: 0, l: 0 }
 static mut PING_PRINT: bool = false
 
-fn ping(dst: u64, print: bool) {
+fn ping(dst: u64, print: bool) { ping_addr(ipx.v4(dst), print) }
+
+/// ICMP（IPv6 では ICMPv6）のエコー要求を送る
+fn ping_addr(dst: Addr, print: bool) {
     let o = ifc.out()
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
@@ -187,54 +193,91 @@ fn ping(dst: u64, print: bool) {
         PING_DST = dst
         PING_PRINT = print
     }
-    pkt.put8(o, L4, 8)
-    pkt.put8(o, L4 + 1, 0)
-    pkt.put16(o, L4 + 2, 0)
-    pkt.put16(o, L4 + 4, PING_ID)
+    let p = ipx.l4off(dst)
+    pkt.put8(o, p, if dst.v6 { 128 } else { 8 })
+    pkt.put8(o, p + 1, 0)
+    pkt.put16(o, p + 2, 0)
+    pkt.put16(o, p + 4, PING_ID)
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-    pkt.put16(o, L4 + 6, unsafe { PING_SEQ })
+    pkt.put16(o, p + 6, unsafe { PING_SEQ })
     let mut k: usize = 0
-    while k < 32 { o[L4 + 8 + k] = (k as u8) + 97; k += 1 }
-    let c = pkt.fold(pkt.sum(0, o, L4, 40))
-    pkt.put16(o, L4 + 2, c)
-    ifc.send_ip(dst, 1, 40)
+    while k < 32 { o[p + 8 + k] = (k as u8) + 97; k += 1 }
+    let src = ipx.source(dst)
+    let c = pkt.fold(pkt.sum(if dst.v6 { ipx.pseudo(src, dst, 58, 40) } else { 0 }, o, p, 40))
+    pkt.put16(o, p + 2, c)
+    ipx.send(src, dst, if dst.v6 { 58 } else { 1 }, 40)
 }
 
-fn icmp_input(f: &[1536]u8, l4: usize, n: usize, src: u64) {
-    if n < 8 || pkt.fold(pkt.sum(0, f, l4, n)) != 0 { return }
-    let typ = f[l4] as u64
-    if typ == 8 && n <= 1400 {
-        // エコー要求 → エコー応答（同じ識別子・番号・データ）
-        let o = ifc.out()
-        let mut k: usize = 0
-        while k < n { o[L4 + k] = f[l4 + k]; k += 1 }
-        pkt.put8(o, L4, 0)
-        pkt.put16(o, L4 + 2, 0)
-        let c = pkt.fold(pkt.sum(0, o, L4, n))
-        pkt.put16(o, L4 + 2, c)
-        ifc.send_ip(src, 1, n)
+/// 大きなデータグラム（断片に分けて送るもの）を組み立てる場所
+static mut BIG: [16384]u8 = [0; 16384]
+/// アプリから受け取った UDP のデータ（送信リングにためた分と、最後の要求の分）
+static mut UDPBUF: [16384]u8 = [0; 16384]
+/// UDP のデータの最大の長さ（組み立てられる大きさから UDP のヘッダを引く）
+const UDP_MAX: u64 = 16376
+
+/// BIG の o バイト目に 16 ビットの値を書く
+fn big16(o: usize, v: u64) {
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-    } else if typ == 0 && pkt.get16(f, l4 + 4) == PING_ID && pkt.get16(f, l4 + 6) == unsafe { PING_SEQ } && src == unsafe { PING_DST } {
-        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-        let rtt = (sys.time_ns() - unsafe { PING_T0 }) / 1000
-        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-        unsafe { PING_RTT = if rtt == 0 { 1 } else { rtt } }
-        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-        if unsafe { PING_PRINT } {
-            io.puts("net: ping ")
-            pkt.print_ip(src)
-            io.puts(": reply in ")
-            io.dec(rtt)
-            io.puts(" us\n")
+    unsafe {
+        BIG[o] = ((v >> 8) & 0xFF) as u8
+        BIG[o + 1] = (v & 0xFF) as u8
+    }
+}
+
+fn icmp_input(d: &[]u8, src: u64) {
+    let n = d.len()
+    if n < 8 || pkt.fold(pkt.ssum(0, d)) != 0 { return }
+    let typ = d[0] as u64
+    if typ == 8 {
+        // エコー要求 → エコー応答（同じ識別子・番号・データ）。MTU を越えるものは断片に分けて返す
+        if n <= 1480 {
+            let o = ifc.out()
+            let mut k: usize = 0
+            while k < n { o[L4 + k] = d[k]; k += 1 }
+            pkt.put8(o, L4, 0)
+            pkt.put16(o, L4 + 2, 0)
+            let c = pkt.fold(pkt.sum(0, o, L4, n))
+            pkt.put16(o, L4 + 2, c)
+            ifc.send_ip(src, 1, n)
+        } else {
             // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-            unsafe { PING_PRINT = false }
+            let bb = unsafe { &mut BIG }
+            let mut k: usize = 0
+            while k < n { bb[k] = d[k]; k += 1 }
+            bb[0] = 0
+            bb[2] = 0
+            bb[3] = 0
+            let c = pkt.fold(pkt.ssum(0, &bb[0..n]))
+            big16(2, c)
+            frag.send_big(ipx.v4(ifc.ip()), ipx.v4(src), 1, &bb[0..n])
         }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    } else if typ == 0 && pkt.g16(d, 4) == PING_ID && pkt.g16(d, 6) == unsafe { PING_SEQ } && ipx.eq(ipx.v4(src), unsafe { PING_DST }) {
+        ping_reply(ipx.v4(src))
+    }
+}
+
+/// 自分の ping への応答が来た
+fn ping_reply(src: Addr) {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    let rtt = (sys.time_ns() - unsafe { PING_T0 }) / 1000
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe { PING_RTT = if rtt == 0 { 1 } else { rtt } }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    if unsafe { PING_PRINT } {
+        io.puts("net: ping ")
+        ipx.print(src)
+        io.puts(": reply in ")
+        io.dec(rtt)
+        io.puts(" us\n")
+        // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+        unsafe { PING_PRINT = false }
     }
 }
 
 // ---------------- UDP ----------------
 
-/// OUT の L4 + 8 以降の n バイトに UDP のヘッダを付けて送る
+/// OUT の L4 + 8 以降の n バイトに UDP のヘッダを付けて送る（DHCP 用。IPv4 の 1 フレームに収まるもの）
 fn udp_out(sport: u64, dst: u64, dport: u64, n: usize) {
     let o = ifc.out()
     let len = (n + 8) as u64
@@ -248,35 +291,91 @@ fn udp_out(sport: u64, dst: u64, dport: u64, n: usize) {
     ifc.send_ip(dst, 17, n + 8)
 }
 
-/// UDP のデータグラムを、結び付いたソケットの受信リングに入れる（8 バイトの見出し：長さ・送信元・送信元ポート）
-fn udp_deliver(port: u64, src: u64, sport: u64, f: &[1536]u8, d: usize, n: usize) {
+/// UDP のデータグラム（データ data）を送る。MTU を越えるものは IP の断片に分ける
+fn udp_send(sport: u64, dst: Addr, dport: u64, data: &[]u8) {
+    let src = ipx.source(dst)
+    let n = data.len()
+    let len = (n + 8) as u64
+    if len <= ipx.l4max(dst) {
+        let o = ifc.out()
+        let p = ipx.l4off(dst)
+        let mut k: usize = 0
+        while k < n { o[p + 8 + k] = data[k]; k += 1 }
+        pkt.put16(o, p, sport)
+        pkt.put16(o, p + 2, dport)
+        pkt.put16(o, p + 4, len)
+        pkt.put16(o, p + 6, 0)
+        let mut c = pkt.fold(pkt.sum(ipx.pseudo(src, dst, 17, len), o, p, n + 8))
+        if c == 0 { c = 0xFFFF }
+        pkt.put16(o, p + 6, c)
+        ipx.send(src, dst, 17, n + 8)
+        return
+    }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    let bb = unsafe { &mut BIG }
+    let mut k: usize = 0
+    while k < n { bb[8 + k] = data[k]; k += 1 }
+    big16(0, sport)
+    big16(2, dport)
+    big16(4, len)
+    big16(6, 0)
+    let mut c = pkt.fold(pkt.ssum(ipx.pseudo(src, dst, 17, len), &bb[0..n + 8]))
+    if c == 0 { c = 0xFFFF }
+    big16(6, c)
+    frag.send_big(src, dst, 17, &bb[0..n + 8])
+}
+
+/// UDP の受信リングに置くデータグラムの見出し：長さ（2）・IPv6 か（1）・0（1）・送信元ポート（2）・送信元アドレス（16。IPv4 は先頭の 4 バイト）
+const UHDR: u64 = 22
+
+/// UDP のデータグラムを、結び付いたソケットの受信リングに入れる
+fn udp_deliver(port: u64, src: Addr, sport: u64, data: &[]u8) {
+    let n = data.len()
     let mut i: u64 = 0
     while i < sock.NSOCK as u64 {
         if s(i).kind == sock.UDP && s(i).port == port {
-            if sock.rx_space(i) < (n + 8) as u64 { return }
+            if sock.rx_space(i) < n as u64 + UHDR { return }
             sock.rx_push(i, ((n >> 8) & 0xFF) as u8)
             sock.rx_push(i, (n & 0xFF) as u8)
-            let mut k: u64 = 0
-            while k < 4 { sock.rx_push(i, ((src >> (24 - 8 * k)) & 0xFF) as u8); k += 1 }
+            sock.rx_push(i, if src.v6 { 1 } else { 0 })
+            sock.rx_push(i, 0)
             sock.rx_push(i, ((sport >> 8) & 0xFF) as u8)
             sock.rx_push(i, (sport & 0xFF) as u8)
+            let mut k: u64 = 0
+            while k < 16 {
+                let b = if src.v6 {
+                    if k < 8 { (src.h >> (56 - 8 * k)) & 0xFF } else { (src.l >> (56 - 8 * (k - 8))) & 0xFF }
+                } else if k < 4 { (src.v4 >> (24 - 8 * k)) & 0xFF } else { 0 }
+                sock.rx_push(i, b as u8)
+                k += 1
+            }
             let mut j: usize = 0
-            while j < n { sock.rx_push(i, f[d + j]); j += 1 }
+            while j < n { sock.rx_push(i, data[j]); j += 1 }
             return
         }
         i += 1
     }
 }
 
-fn udp_input(f: &[1536]u8, l4: usize, n: usize, src: u64, dst: u64, now: u64) {
-    if n < 8 { return }
-    let len = pkt.get16(f, l4 + 4) as usize
-    if len < 8 || len > n { return }
-    if pkt.get16(f, l4 + 6) != 0 && pkt.fold(pkt.sum(pkt.pseudo(src, dst, 17, len as u64), f, l4, len)) != 0 { return }
-    let sport = pkt.get16(f, l4)
-    let dport = pkt.get16(f, l4 + 2)
-    if dport == 68 && sport == 67 { dhcp_input(f, l4 + 8, len - 8, now); return }
-    udp_deliver(dport, src, sport, f, l4 + 8, len - 8)
+/// UDP のデータグラム d（ヘッダから）を受け取る。DHCP の応答なら true（呼出し側が DHCP として処理する）
+fn udp_input(d: &[]u8, src: Addr, dst: Addr) -> bool {
+    let n = d.len()
+    if n < 8 { return false }
+    let len = pkt.g16(d, 4) as usize
+    if len < 8 || len > n { return false }
+    // IPv6 ではチェックサムは省けない
+    if (pkt.g16(d, 6) != 0 || src.v6) && pkt.fold(pkt.ssum(ipx.pseudo(src, dst, 17, len as u64), &d[0..len])) != 0 { return false }
+    let sport = pkt.g16(d, 0)
+    let dport = pkt.g16(d, 2)
+    if dport == 68 && sport == 67 && !src.v6 { return true }
+    udp_deliver(dport, src, sport, &d[8..len])
+    false
+}
+
+/// IPv4 の上位の層（組み立てた断片）を処理する
+fn deliver_v4(proto: u64, d: &[]u8, src: u64, dst: u64) {
+    if proto == 1 { icmp_input(d, src) }
+    if proto == 17 { udp_input(d, ipx.v4(src), ipx.v4(dst)); }
 }
 
 // ---------------- 受信したフレーム ----------------
@@ -305,11 +404,81 @@ fn drain_loopback(now: u64) {
     }
 }
 
+/// IPv6 のフレーム（RXF の先頭 n バイト）
+fn v6_input(n: usize, now: u64) {
+    let f = rxf()
+    let r = ip6.input(f, n, now)
+    if r.proto == 0 { return }
+    let src = ipx.v6(r.sh, r.sl)
+    let dst = ipx.v6(r.dh, r.dl)
+    if r.frag {
+        if r.proto != 58 && r.proto != 17 { return }
+        match frag.input(src, dst, r.proto, r.fid, r.foff, r.fmore, &f[r.off..r.off + r.len], now) {
+            Some((b, len)) => {
+                deliver_v6(r.proto, frag.data(b, len), src, dst)
+                frag.done(b)
+            }
+            None => {}
+        }
+        return
+    }
+    if r.proto == 6 {
+        // マルチキャスト宛ての TCP は捨てる
+        if ip6.is_mine(r.dh, r.dl) || (r.dh == 0 && r.dl == 1) { tcp.input(f, r.off, r.len, src, dst, now) }
+        return
+    }
+    deliver_v6(r.proto, &f[r.off..r.off + r.len], src, dst)
+}
+
+fn deliver_v6(proto: u64, d: &[]u8, src: Addr, dst: Addr) {
+    if proto == 58 { icmp6_input(d, src, dst) }
+    if proto == 17 { udp_input(d, src, dst); }
+}
+
+/// ICMPv6 のエコー要求・応答（近隣探索は ip6 が処理する）
+fn icmp6_input(d: &[]u8, src: Addr, dst: Addr) {
+    let n = d.len()
+    if n < 8 || pkt.fold(pkt.ssum(ipx.pseudo(src, dst, 58, n as u64), d)) != 0 { return }
+    let typ = d[0] as u64
+    if typ == 128 {
+        // マルチキャスト宛てなら、送信元に合ったアドレスから答える
+        let me = if ipx.is_local(dst) { dst } else { ipx.source(src) }
+        if ipx.is_zero(me) { return }
+        let c0 = ipx.pseudo(me, src, 58, n as u64)
+        if (n as u64) <= ipx.l4max(src) {
+            let o = ifc.out()
+            let p = ipx.L4_6
+            let mut k: usize = 0
+            while k < n { o[p + k] = d[k]; k += 1 }
+            pkt.put8(o, p, 129)
+            pkt.put16(o, p + 2, 0)
+            let c = pkt.fold(pkt.sum(c0, o, p, n))
+            pkt.put16(o, p + 2, c)
+            ipx.send(me, src, 58, n)
+        } else {
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+            let bb = unsafe { &mut BIG }
+            let mut k: usize = 0
+            while k < n { bb[k] = d[k]; k += 1 }
+            bb[0] = 129
+            bb[2] = 0
+            bb[3] = 0
+            let c = pkt.fold(pkt.ssum(c0, &bb[0..n]))
+            big16(2, c)
+            frag.send_big(me, src, 58, &bb[0..n])
+        }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    } else if typ == 129 && pkt.g16(d, 4) == PING_ID && pkt.g16(d, 6) == unsafe { PING_SEQ } && ipx.eq(src, unsafe { PING_DST }) {
+        ping_reply(src)
+    }
+}
+
 /// RXF の先頭 n バイトのフレームを処理する
 fn process(n: usize, now: u64) -> bool {
     let f = rxf()
     let typ = pkt.get16(f, 12)
     if typ == 0x0806 { ifc.handle_arp(f, n); return true }
+    if typ == 0x86DD { v6_input(n, now); return true }
     if typ != 0x0800 || n < L4 { return true }
     // IPv4：版・ヘッダ長・全長・チェックサム。断片化したパケットは扱わない（捨てる）
     let vihl = f[L3] as usize
@@ -318,7 +487,6 @@ fn process(n: usize, now: u64) -> bool {
     let total = pkt.get16(f, L3 + 2) as usize
     if total < ihl || L3 + total > n { return true }
     if pkt.fold(pkt.sum(0, f, L3, ihl)) != 0 { return true }
-    if pkt.get16(f, L3 + 6) & 0x3FFF != 0 { return true }
     let proto = f[L3 + 9] as u64
     let src = pkt.get32(f, L3 + 12)
     let dst = pkt.get32(f, L3 + 16)
@@ -326,9 +494,22 @@ fn process(n: usize, now: u64) -> bool {
     let l4n = total - ihl
     let me = ifc.ip()
     if dst != me && dst != ifc.BCAST && !(me == 0 && proto == 17) { return true }
-    if proto == 1 && me != 0 { icmp_input(f, l4, l4n, src) }
+    let fo = pkt.get16(f, L3 + 6)
+    if fo & 0x3FFF != 0 {
+        // 断片：組み立てる（ICMP と UDP だけ。TCP は MSS に合わせて送られるので、断片は捨てる）
+        if me == 0 || (proto != 1 && proto != 17) { return true }
+        match frag.input(ipx.v4(src), ipx.v4(dst), proto, pkt.get16(f, L3 + 4), (fo & 0x1FFF) * 8, fo & 0x2000 != 0, &f[l4..l4 + l4n], now) {
+            Some((b, len)) => {
+                deliver_v4(proto, frag.data(b, len), src, dst)
+                frag.done(b)
+            }
+            None => {}
+        }
+        return true
+    }
+    if proto == 1 && me != 0 { icmp_input(&f[l4..l4 + l4n], src) }
     if proto == 6 && me != 0 { tcp.input(f, l4, l4n, ipx.v4(src), ipx.v4(dst), now) }
-    if proto == 17 { udp_input(f, l4, l4n, src, dst, now) }
+    if proto == 17 && udp_input(&f[l4..l4 + l4n], ipx.v4(src), ipx.v4(dst)) { dhcp_input(f, l4 + 8, pkt.get16(f, l4 + 4) as usize - 8, now) }
     true
 }
 
@@ -393,6 +574,90 @@ fn close_sock(i: u64, now: u64) {
     }
 }
 
+/// IPv6 の形のアドレス（::ffff:a.b.c.d は IPv4）
+fn from6(h: u64, l: u64) -> Addr {
+    if h == 0 && (l >> 32) == 0xFFFF { ipx.v4(l & 0xFFFF_FFFF) } else { ipx.v6(h, l) }
+}
+
+/// アドレスを IPv6 の形に（IPv4 は ::ffff:a.b.c.d）
+fn to6(a: Addr) -> (u64, u64) {
+    if a.v6 { (a.h, a.l) } else { (0, (0xFFFFu64 << 32) | a.v4) }
+}
+
+/// UDP の送信（SendTo・SendTo6）。more ならためるだけ
+fn udp_sendto(x: u64, badge: u64, dst: Addr, dport: u64, want: u64, more: bool) -> [4]u64 {
+    if !sock.owned(x, badge) || s(x).kind != sock.UDP { return [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+    let n = min(want, sys.BYTES_MAX)
+    let pend = s(x).tx_len
+    if pend + n > UDP_MAX {
+        s(x).tx_len = 0
+        return [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0]
+    }
+    if more {
+        let mut k: u64 = 0
+        while k < n { sock.tx_push(x, sys.get_byte(k)); k += 1 }
+        return [kura_abi.OK, n, 0, 0]
+    }
+    // ためた分と、この要求の分をまとめる
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    let ub = unsafe { &mut UDPBUF }
+    let mut k: u64 = 0
+    while k < pend { ub[k as usize] = sock.tx_peek(x, k); k += 1 }
+    k = 0
+    while k < n { ub[(pend + k) as usize] = sys.get_byte(k); k += 1 }
+    s(x).tx_len = 0
+    s(x).tx_head = 0
+    let total = (pend + n) as usize
+    let loop4 = !dst.v6 && dst.v4 >> 24 == 127
+    let loop6 = dst.v6 && dst.h == 0 && dst.l == 1
+    if loop4 || loop6 {
+        // ループバック：同じ計算機の UDP ソケットへ直接届ける
+        udp_deliver(dport, if loop6 { dst } else { ipx.v4(0x7F00_0001) }, s(x).port, &ub[0..total])
+        return [kura_abi.OK, n, 0, 0]
+    }
+    if badge & kura_abi.NET_BADGE_CONNECT == 0 && !ipx.is_local(dst) {
+        audit_denied(if dst.v6 { kura_abi.NET_SENDTO6 } else { kura_abi.NET_SENDTO }, if dst.v6 { dst.l } else { dst.v4 })
+        return [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+    }
+    if (!dst.v6 && !ifc.up()) || (dst.v6 && ipx.is_zero(ipx.source(dst))) { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
+    udp_send(s(x).port, dst, dport, &ub[0..total])
+    [kura_abi.OK, n, 0, 0]
+}
+
+/// UDP の受信（RecvFrom・RecvFrom6）。戻り値は（返信、データの長さ）。読みかけの位置は rcv_nxt に持つ（UDP では使わない欄）
+fn udp_recvfrom(x: u64, badge: u64, m1: u64, six: bool) -> ([4]u64, u64) {
+    if !sock.owned(x, badge) || s(x).kind != sock.UDP { return ([kura_abi.E_INVALID_ARGUMENT, 0, 0, 0], 0) }
+    if s(x).len < UHDR { return ([kura_abi.E_TIMEOUT, 0, 0, 0], 0) }
+    let partial = m1 & kura_abi.NET_RECV_PARTIAL != 0
+    let max = min(m1 & 0xFFFF_FFFF, sys.BYTES_MAX)
+    let dl = ((sock.rx_peek(x, 0) as u64) << 8) | (sock.rx_peek(x, 1) as u64)
+    let v6 = sock.rx_peek(x, 2) != 0
+    let sport = ((sock.rx_peek(x, 4) as u64) << 8) | (sock.rx_peek(x, 5) as u64)
+    let mut h: u64 = 0
+    let mut l: u64 = 0
+    let mut k: u64 = 0
+    while k < 8 { h = (h << 8) | (sock.rx_peek(x, 6 + k) as u64); l = (l << 8) | (sock.rx_peek(x, 14 + k) as u64); k += 1 }
+    let src = if v6 { ipx.v6(h, l) } else { ipx.v4(h >> 32) }
+    let off = s(x).rcv_nxt
+    let n = min(dl - off, max)
+    let mut buf: [928]u8 = [0; 928]
+    k = 0
+    while k < n { buf[k as usize] = sock.rx_peek(x, UHDR + off + k); k += 1 }
+    let rest = partial && off + n < dl
+    if rest { s(x).rcv_nxt = off + n } else {
+        // 入りきらない分は捨てる（データグラムの意味）
+        sock.rx_drop(x, UHDR + dl)
+        s(x).rcv_nxt = 0
+    }
+    sys.put_bytes(&buf[0..n as usize])
+    if six {
+        let (a, b) = to6(src)
+        ([kura_abi.OK, n | (sport << 16) | (if rest { 1u64 << 32 } else { 0 }), a, b], n)
+    } else {
+        ([kura_abi.OK, n, if v6 { 0 } else { src.v4 }, sport | (if rest { kura_abi.NET_RECV_MORE } else { 0 }) | (if v6 { kura_abi.NET_ACCEPT_V6 } else { 0 })], n)
+    }
+}
+
 // ---------------- 要求の処理 ----------------
 
 /// 1 つの要求を処理する。戻り値は（返信、返信の長さ）
@@ -417,6 +682,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
             unsafe { ifc.MAC = v }
             // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
             if unsafe { DH_STATE } != DH_BOUND { dhcp_start(now) } else { ping(unsafe { ifc.GW }, false) }
+            ip6.start(now)
             return ([kura_abi.OK, 0, 0, 0], 1)
         }
         // ネットワークサーバが再起動した後は、ドライバに Hello からやり直してもらう
@@ -588,46 +854,66 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
             }
         }
         kura_abi.NET_SENDTO => {
-            let x = r.mr(0)
-            let n = min(min(r.mr(1), sys.BYTES_MAX), 1472)
-            let dst = r.mr(2) & 0xFFFF_FFFF
-            let dport = r.mr(3) & 0xFFFF
-            if !sock.owned(x, badge) || s(x).kind != sock.UDP { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if dst >> 24 == 127 {
-                // ループバック：同じ計算機の UDP ソケットへ直接届ける
-                let f = ifc.out()
-                let mut k: u64 = 0
-                while k < n { f[L4 + 8 + k as usize] = sys.get_byte(k); k += 1 }
-                udp_deliver(dport, 0x7F00_0001, s(x).port, ifc.out(), L4 + 8, n as usize)
-                [kura_abi.OK, n, 0, 0]
-            } else if badge & kura_abi.NET_BADGE_CONNECT == 0 {
-                audit_denied(kura_abi.NET_SENDTO, dst)
-                [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
-            } else if !ifc.up() { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else {
-                let f = ifc.out()
-                let mut k: u64 = 0
-                while k < n { f[L4 + 8 + k as usize] = sys.get_byte(k); k += 1 }
-                udp_out(s(x).port, dst, dport, n as usize)
-                [kura_abi.OK, n, 0, 0]
-            }
+            let more = r.mr(1) & kura_abi.NET_SEND_MORE != 0
+            udp_sendto(r.mr(0), badge, ipx.v4(r.mr(2)), r.mr(3) & 0xFFFF, r.mr(1) & 0xFFFF_FFFF, more)
+        }
+        kura_abi.NET_SENDTO6 => {
+            let m1 = r.mr(1)
+            udp_sendto(r.mr(0), badge, from6(r.mr(2), r.mr(3)), (m1 >> 16) & 0xFFFF, m1 & 0xFFFF, m1 & kura_abi.NET_SEND_MORE != 0)
         }
         kura_abi.NET_RECVFROM => {
+            let (o, n) = udp_recvfrom(r.mr(0), badge, r.mr(1), false)
+            if o[0] == kura_abi.OK { len = sys.words_for(n) }
+            o
+        }
+        kura_abi.NET_RECVFROM6 => {
+            let (o, n) = udp_recvfrom(r.mr(0), badge, r.mr(1), true)
+            if o[0] == kura_abi.OK { len = sys.words_for(n) }
+            o
+        }
+        kura_abi.NET_CONNECT6 => {
+            let a = from6(r.mr(1), r.mr(2))
+            let port = r.mr(0)
+            if !a.v6 && (a.v4 == 0 || a.v4 >> 24 == 127) {
+                loopback_connect(badge, port)
+            } else if badge & kura_abi.NET_BADGE_CONNECT == 0 && !ipx.is_local(a) {
+                audit_denied(kura_abi.NET_CONNECT6, a.l)
+                [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+            } else if port == 0 || port > 65535 || (a.v6 && ipx.is_zero(ipx.source(a))) || (!a.v6 && !ifc.up()) {
+                [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
+            } else {
+                match tcp.connect(badge, a, port, now) {
+                    Some(c) => [kura_abi.OK, c, 0, 0]
+                    None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
+                }
+            }
+        }
+        kura_abi.NET_PEER6 => {
+            len = 4
             let x = r.mr(0)
-            let max = min(r.mr(1), sys.BYTES_MAX)
-            if !sock.owned(x, badge) || s(x).kind != sock.UDP { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if s(x).len < 8 { [kura_abi.E_TIMEOUT, 0, 0, 0] } else {
-                let dl = ((sock.rx_peek(x, 0) as u64) << 8) | (sock.rx_peek(x, 1) as u64)
-                let mut src: u64 = 0
-                let mut k: u64 = 0
-                while k < 4 { src = (src << 8) | (sock.rx_peek(x, 2 + k) as u64); k += 1 }
-                let sport = ((sock.rx_peek(x, 6) as u64) << 8) | (sock.rx_peek(x, 7) as u64)
-                let n = min(dl, max)
-                let mut buf: [928]u8 = [0; 928]
-                k = 0
-                while k < n { buf[k as usize] = sock.rx_peek(x, 8 + k); k += 1 }
-                // 入りきらない分は捨てる（データグラムの意味）
-                sock.rx_drop(x, 8 + dl)
-                sys.put_bytes(&buf[0..n as usize])
-                len = sys.words_for(n)
-                [kura_abi.OK, n, src, sport]
+            if !sock.owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                let (h, l) = to6(s(x).ra)
+                [kura_abi.OK, s(x).rport, h, l]
+            }
+        }
+        kura_abi.NET_LOCAL6 => {
+            len = 4
+            let x = r.mr(0)
+            if !sock.owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                let (h, l) = to6(s(x).la)
+                [kura_abi.OK, s(x).port, h, l]
+            }
+        }
+        kura_abi.NET_STATUS6 => {
+            len = 4
+            let (st6, h, l) = ip6.status()
+            [kura_abi.OK, st6, h, l]
+        }
+        kura_abi.NET_PING6 => {
+            let a = from6(r.mr(1), r.mr(2))
+            if badge & kura_abi.NET_BADGE_CONNECT == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else if ipx.is_zero(ipx.source(a)) { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else {
+                ping_addr(a, false)
+                [kura_abi.OK, 0, 0, 0]
             }
         }
         kura_abi.NET_PING => {
@@ -657,13 +943,14 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
                 match r.mr(0) {
                     0 => [kura_abi.OK, tcp.RETRANSMITS, tcp.FAST_RETX, tcp.HOLE_RETX]
                     2 => { tcp.dump(); [kura_abi.OK, 0, 0, 0] }
+                    3 => [kura_abi.OK, frag.REASSEMBLED, frag.FRAGS_IN, frag.FRAGS_OUT]
                     _ => [kura_abi.OK, tcp.OOO_SEGS, tcp.SACK_IN, tcp.DROPPED]
                 }
             }
         }
         _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
     }
-    if label == kura_abi.NET_RECV || label == kura_abi.NET_RECVFROM {
+    if label == kura_abi.NET_RECV || label == kura_abi.NET_RECVFROM || label == kura_abi.NET_RECVFROM6 {
         // データの後ろに MR を置く形なので、長さはデータの分（words_for）
         return (out, if out[0] == kura_abi.OK { len } else { 2 })
     }
@@ -673,7 +960,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
 
 @export
 extern "C" fn _start(info: u64) -> ! {
-    io.puts("net: started (TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP; loopback streams)\n")
+    io.puts("net: started (TCP/IP: Ethernet, ARP, IPv4, IPv6 + ND/SLAAC, ICMP, ICMPv6, UDP, TCP, DHCP, IP fragments; loopback streams)\n")
     if server.info().shm_pages < kura_abi.NETDRV_DMA_PAGES { io.puts("net: no shared driver memory; NIC disabled\n") }
     let mut r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, 100_000_000)
     loop {
@@ -688,10 +975,13 @@ extern "C" fn _start(info: u64) -> ! {
         let t1 = tcp.timers(now2)
         drain_loopback(now2)
         let t2 = dhcp_timer(now2)
+        let t3 = ip6.timer(now2)
         ifc.expire(now2)
+        frag.expire(now2)
         let mut next = now2 + 100_000_000
         if t1 != 0 && t1 < next { next = t1 }
         if t2 != 0 && t2 < next { next = t2 }
+        if t3 != 0 && t3 < next { next = t3 }
         let wait = if next > now2 + 1_000_000 { next - now2 } else { 1_000_000 }
         r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, wait)
     }

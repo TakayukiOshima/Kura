@@ -1,6 +1,480 @@
-//! IPv6（仮）：後で近隣探索・SLAAC・ICMPv6 を入れる
+//! IPv6（RFC 8200）と近隣探索（RFC 4861）・アドレスの自動設定（SLAAC、RFC 4862）。
+//! - リンクローカルアドレスは MAC から作る修正 EUI-64（fe80::/64）。ルータ要請（RS）を送り、ルータ広告（RA）の
+//!   接頭辞情報（A フラグ、長さ 64）からグローバルアドレスを作る。RA の MTU とルータ（既定の経路）も使う
+//! - 近隣要請（NS）と近隣広告（NA）でアドレスを解決する（キャッシュ 16 件。解決を待つフレームは 4 つまで、2 秒で捨てる）。
+//!   自分のアドレスへの NS には NA で答える。重複アドレス検出（DAD）は省く（試験の環境は QEMU のユーザネットワーク）
+//! - 拡張ヘッダ：ホップバイホップ・宛先オプション・経路（残りのセグメントが 0 のもの）を読み飛ばす。断片ヘッダは呼出し側に返す
+//! - 宛先が自分のアドレスか ::1 のフレームは NIC を通さずに折り返す
+//! ICMPv6 のエコー・UDP・TCP は呼出し側（main）が処理する。送信の作業フレームでは上位の層は 54 バイト目（ipx.L4_6）から
 
-pub fn mtu() -> u64 { 1500 }
-pub fn source_for(h: u64, l: u64) -> (u64, u64) { (0, 0) }
-pub fn send(sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, len: usize) {}
-pub fn is_mine(h: u64, l: u64) -> bool { false }
+use kura_libos.{io, sys}
+use kura_net.pkt
+use kura_net.ifc
+
+const L3: usize = 14
+const L4: usize = 54
+const ETH_V6: u64 = 0x86DD
+const LL_PREFIX: u64 = 0xFE80_0000_0000_0000
+
+static mut IID: u64 = 0
+static mut HAVE_LL: bool = false
+static mut GH: u64 = 0
+static mut GL: u64 = 0
+static mut HAVE_G: bool = false
+/// グローバルの接頭辞がリンク上にあるか（RA の L フラグ）
+static mut ONLINK: bool = false
+static mut MTU: u64 = 1500
+/// 既定のルータ（リンクローカルアドレスの下位 64 ビット。0 ならなし）
+static mut RTR: u64 = 0
+static mut RS_TRIES: u64 = 0
+static mut RS_NEXT: u64 = 0
+pub static mut RA_SEEN: u64 = 0
+
+// SAFETY: ネットワークサーバは単一スレッド（この module の static mut はすべて同じ）
+pub fn mtu() -> u64 { unsafe { MTU } }
+
+/// 状態（kura_abi.NET_V6_*）と、グローバルアドレス（なければリンクローカル）
+pub fn status() -> (u64, u64, u64) {
+    // SAFETY: 同上
+    unsafe {
+        let f = (if HAVE_LL { 1 } else { 0 }) | (if HAVE_G { 2 } else { 0 })
+        if HAVE_G { (f, GH, GL) } else if HAVE_LL { (f, LL_PREFIX, IID) } else { (0, 0, 0) }
+    }
+}
+
+pub fn is_mine(h: u64, l: u64) -> bool {
+    // SAFETY: 同上
+    unsafe { (HAVE_LL && h == LL_PREFIX && l == IID) || (HAVE_G && h == GH && l == GL) }
+}
+
+fn is_ll(h: u64) -> bool { (h >> 54) == (0xFE80 >> 6) }
+fn is_mc(h: u64) -> bool { (h >> 56) == 0xFF }
+fn is_loop(h: u64, l: u64) -> bool { h == 0 && l == 1 }
+
+/// 宛先へ送るときの自分のアドレス（使えるものがなければ (0, 0)）
+pub fn source_for(h: u64, l: u64) -> (u64, u64) {
+    if is_loop(h, l) { return (0, 1) }
+    // SAFETY: 同上
+    unsafe {
+        if !HAVE_LL { return (0, 0) }
+        if is_ll(h) || (is_mc(h) && ((h >> 48) & 0xF) <= 2) { return (LL_PREFIX, IID) }
+        if HAVE_G { return (GH, GL) }
+        if is_mine(h, l) { return (h, l) }
+    }
+    (0, 0)
+}
+
+/// NIC が使えるようになった：リンクローカルアドレスを作り、ルータ要請を始める
+pub fn start(now: u64) {
+    let m = ifc.mac()
+    // 修正 EUI-64：MAC の上位 3 バイト（U/L ビットを反転）・ff:fe・下位 3 バイト
+    let hi = ((m >> 24) & 0xFF_FFFF) ^ 0x02_0000
+    // SAFETY: 同上
+    unsafe {
+        IID = (hi << 40) | (0xFFFEu64 << 24) | (m & 0xFF_FFFF)
+        HAVE_LL = true
+        RS_TRIES = 0
+        RS_NEXT = now
+    }
+}
+
+/// ルータ要請の再送（1 秒ごとに 4 回まで）。次に呼んでほしい時刻（0 ならなし）
+pub fn timer(now: u64) -> u64 {
+    expire(now)
+    // SAFETY: 同上
+    unsafe {
+        if !HAVE_LL || HAVE_G || RS_TRIES >= 4 { return 0 }
+        if now < RS_NEXT { return RS_NEXT }
+        RS_TRIES += 1
+        RS_NEXT = now + 1_000_000_000
+    }
+    send_rs()
+    // SAFETY: 同上
+    unsafe { RS_NEXT }
+}
+
+// ---------------- 近隣キャッシュ ----------------
+
+const NNB: usize = 16
+static mut NB_H: [16]u64 = [0; 16]
+static mut NB_L: [16]u64 = [0; 16]
+static mut NB_MAC: [16]u64 = [0; 16]
+static mut NB_NEXT: usize = 0
+
+fn nb_lookup(h: u64, l: u64) -> Option[u64] {
+    let mut i: usize = 0
+    while i < NNB {
+        // SAFETY: 同上
+        unsafe { if NB_MAC[i] != 0 && NB_H[i] == h && NB_L[i] == l { return Some(NB_MAC[i]) } }
+        i += 1
+    }
+    None
+}
+
+fn nb_learn(h: u64, l: u64, mac: u64) {
+    if mac == 0 || is_mc(h) { return }
+    // SAFETY: 同上
+    unsafe {
+        let mut i: usize = 0
+        while i < NNB {
+            if NB_MAC[i] != 0 && NB_H[i] == h && NB_L[i] == l { NB_MAC[i] = mac; flush(h, l, mac); return }
+            i += 1
+        }
+        NB_H[NB_NEXT] = h
+        NB_L[NB_NEXT] = l
+        NB_MAC[NB_NEXT] = mac
+        NB_NEXT = (NB_NEXT + 1) % NNB
+    }
+    flush(h, l, mac)
+}
+
+/// 解決を待つフレーム
+const NPEND: usize = 4
+static mut PEND: [6144]u8 = [0; 6144]
+static mut PEND_LEN: [4]u64 = [0; 4]
+static mut PEND_H: [4]u64 = [0; 4]
+static mut PEND_L: [4]u64 = [0; 4]
+static mut PEND_T: [4]u64 = [0; 4]
+pub static mut DROPS: u64 = 0
+
+fn flush(h: u64, l: u64, mac: u64) {
+    // SAFETY: 同上
+    unsafe {
+        let mut p: usize = 0
+        while p < NPEND {
+            if PEND_LEN[p] != 0 && PEND_H[p] == h && PEND_L[p] == l {
+                let n = PEND_LEN[p] as usize
+                let o = ifc.out()
+                let mut k: usize = 0
+                while k < n { o[k] = PEND[p * 1536 + k]; k += 1 }
+                pkt.put_mac(o, 0, mac)
+                PEND_LEN[p] = 0
+                ifc.enqueue_out(n)
+            }
+            p += 1
+        }
+    }
+}
+
+fn expire(now: u64) {
+    // SAFETY: 同上
+    unsafe {
+        let mut p: usize = 0
+        while p < NPEND {
+            if PEND_LEN[p] != 0 && now > PEND_T[p] && now - PEND_T[p] > 2_000_000_000 { PEND_LEN[p] = 0; DROPS += 1 }
+            p += 1
+        }
+    }
+}
+
+// ---------------- 送信 ----------------
+
+fn put_addr(o: &mut [1536]u8, at: usize, h: u64, l: u64) {
+    pkt.put32(o, at, h >> 32)
+    pkt.put32(o, at + 4, h & 0xFFFF_FFFF)
+    pkt.put32(o, at + 8, l >> 32)
+    pkt.put32(o, at + 12, l & 0xFFFF_FFFF)
+}
+
+fn get_h(f: &[1536]u8, at: usize) -> u64 { (pkt.get32(f, at) << 32) | pkt.get32(f, at + 4) }
+fn get_l(f: &[1536]u8, at: usize) -> u64 { (pkt.get32(f, at + 8) << 32) | pkt.get32(f, at + 12) }
+
+/// 作業フレームの上位の層（54 バイト目から len バイト）に IPv6 のヘッダを付けて送る
+pub fn send(sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, len: usize) { send_hl(sh, sl, dh, dl, proto, len, 64) }
+
+fn send_hl(sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, len: usize, hl: u64) {
+    if L4 + len > pkt.FRAME_MAX { return }
+    let o = ifc.out()
+    pkt.put32(o, L3, 0x6000_0000)
+    pkt.put16(o, L3 + 4, len as u64)
+    pkt.put8(o, L3 + 6, proto)
+    pkt.put8(o, L3 + 7, hl)
+    put_addr(o, L3 + 8, sh, sl)
+    put_addr(o, L3 + 24, dh, dl)
+    let n = if L4 + len < 60 { 60 } else { L4 + len }
+    let mut k = L4 + len
+    while k < n { o[k] = 0; k += 1 }
+    if is_mine(dh, dl) || is_loop(dh, dl) {
+        ifc.eth(o, ifc.mac(), ETH_V6)
+        ifc.loop_out(n)
+        return
+    }
+    if is_mc(dh) {
+        // 33:33 と宛先の下位 32 ビット
+        ifc.eth(o, (0x3333u64 << 32) | (dl & 0xFFFF_FFFF), ETH_V6)
+        ifc.enqueue_out(n)
+        return
+    }
+    // 次の転送先：リンクローカルかリンク上の接頭辞ならそのもの、それ以外は既定のルータ
+    // SAFETY: 同上
+    let (hh, hl2) = unsafe {
+        if is_ll(dh) || (ONLINK && HAVE_G && dh == GH) { (dh, dl) } else if RTR != 0 { (LL_PREFIX, RTR) } else { (0, 0) }
+    }
+    if hh == 0 && hl2 == 0 {
+        // SAFETY: 同上
+        unsafe { DROPS += 1 }
+        return
+    }
+    match nb_lookup(hh, hl2) {
+        Some(m) => {
+            ifc.eth(o, m, ETH_V6)
+            ifc.enqueue_out(n)
+        }
+        None => {
+            ifc.eth(o, 0, ETH_V6)
+            // SAFETY: 同上
+            unsafe {
+                let mut p: usize = 0
+                let mut slot = NPEND
+                while p < NPEND { if PEND_LEN[p] == 0 && slot == NPEND { slot = p }; p += 1 }
+                if slot == NPEND { DROPS += 1 } else {
+                    let mut k2: usize = 0
+                    while k2 < n { PEND[slot * 1536 + k2] = o[k2]; k2 += 1 }
+                    PEND_LEN[slot] = n as u64
+                    PEND_H[slot] = hh
+                    PEND_L[slot] = hl2
+                    PEND_T[slot] = sys.time_ns()
+                }
+            }
+            send_ns(hh, hl2)
+        }
+    }
+}
+
+/// ICMPv6（作業フレームの 54 バイト目から len バイト）のチェックサムを入れて送る（近隣探索はホップ数 255）
+fn icmp6_out(sh: u64, sl: u64, dh: u64, dl: u64, len: usize, hl: u64) {
+    let o = ifc.out()
+    pkt.put16(o, L4 + 2, 0)
+    let ps = sum64(sh) + sum64(sl) + sum64(dh) + sum64(dl) + 58 + len as u64
+    let c = pkt.fold(pkt.sum(ps, o, L4, len))
+    pkt.put16(o, L4 + 2, c)
+    send_hl(sh, sl, dh, dl, 58, len, hl)
+}
+
+fn sum64(x: u64) -> u64 { (x >> 48) + ((x >> 32) & 0xFFFF) + ((x >> 16) & 0xFFFF) + (x & 0xFFFF) }
+
+/// 近隣要請（要請ノードマルチキャスト ff02::1:ffXX:XXXX へ）
+fn send_ns(h: u64, l: u64) {
+    let (sh, sl) = source_for(h, l)
+    if sh == 0 && sl == 0 { return }
+    let o = ifc.out()
+    pkt.put8(o, L4, 135)
+    pkt.put8(o, L4 + 1, 0)
+    pkt.put32(o, L4 + 4, 0)
+    put_addr(o, L4 + 8, h, l)
+    pkt.put8(o, L4 + 24, 1)
+    pkt.put8(o, L4 + 25, 1)
+    pkt.put_mac(o, L4 + 26, ifc.mac())
+    icmp6_out(sh, sl, 0xFF02_0000_0000_0000, 0x0000_0001_FF00_0000 | (l & 0xFF_FFFF), 32, 255)
+}
+
+/// ルータ要請（全ルータ ff02::2 へ）
+fn send_rs() {
+    // SAFETY: 同上
+    let iid = unsafe { IID }
+    let o = ifc.out()
+    pkt.put8(o, L4, 133)
+    pkt.put8(o, L4 + 1, 0)
+    pkt.put32(o, L4 + 4, 0)
+    pkt.put8(o, L4 + 8, 1)
+    pkt.put8(o, L4 + 9, 1)
+    pkt.put_mac(o, L4 + 10, ifc.mac())
+    icmp6_out(LL_PREFIX, iid, 0xFF02_0000_0000_0000, 2, 16, 255)
+}
+
+/// 近隣広告（target について、宛先 (dh, dl) へ。solicited なら S フラグ）
+fn send_na(th: u64, tl: u64, dh: u64, dl: u64, solicited: bool) {
+    let o = ifc.out()
+    pkt.put8(o, L4, 136)
+    pkt.put8(o, L4 + 1, 0)
+    pkt.put32(o, L4 + 4, if solicited { 0x6000_0000 } else { 0x2000_0000 })
+    put_addr(o, L4 + 8, th, tl)
+    pkt.put8(o, L4 + 24, 2)
+    pkt.put8(o, L4 + 25, 1)
+    pkt.put_mac(o, L4 + 26, ifc.mac())
+    icmp6_out(th, tl, dh, dl, 32, 255)
+}
+
+// ---------------- 受信 ----------------
+
+/// 受信したパケットのうち、呼出し側が処理するもの
+@derive(Clone, Copy)
+pub struct In {
+    /// 上位の層（0 なら処理済みか捨てた）。断片なら断片ヘッダの次のヘッダ
+    pub proto: u64
+    /// フレームの中の上位の層（または断片のデータ）の位置と長さ
+    pub off: usize
+    pub len: usize
+    pub sh: u64
+    pub sl: u64
+    pub dh: u64
+    pub dl: u64
+    /// 断片か。そうなら識別子・位置（バイト）・後ろにまだあるか
+    pub frag: bool
+    pub fid: u64
+    pub foff: u64
+    pub fmore: bool
+}
+
+fn nothing() -> In { In { proto: 0, off: 0, len: 0, sh: 0, sl: 0, dh: 0, dl: 0, frag: false, fid: 0, foff: 0, fmore: false } }
+
+/// 自分が受け取る宛先か（自分のアドレス、全ノード、自分の要請ノードマルチキャスト）
+fn accept_dst(h: u64, l: u64) -> bool {
+    if is_mine(h, l) || is_loop(h, l) { return true }
+    if h == 0xFF02_0000_0000_0000 && l == 1 { return true }
+    // SAFETY: 同上
+    let iid = unsafe { IID }
+    // SAFETY: 同上
+    let gl = unsafe { GL }
+    h == 0xFF02_0000_0000_0000 && (l >> 24) == 0x0000_0001_FF && ((l & 0xFF_FFFF) == (iid & 0xFF_FFFF) || (l & 0xFF_FFFF) == (gl & 0xFF_FFFF))
+}
+
+/// フレーム f（n バイト、Ethernet の種類は IPv6）を処理する
+pub fn input(f: &[1536]u8, n: usize, now: u64) -> In {
+    let none = nothing()
+    // SAFETY: 同上
+    if n < L4 || f[L3] >> 4 != 6 || !unsafe { HAVE_LL } { return none }
+    let plen = pkt.get16(f, L3 + 4) as usize
+    if L4 + plen > n { return none }
+    let sh = get_h(f, L3 + 8)
+    let sl = get_l(f, L3 + 8)
+    let dh = get_h(f, L3 + 24)
+    let dl = get_l(f, L3 + 24)
+    if !accept_dst(dh, dl) || is_mc(sh) { return none }
+    // ::1 は折り返したフレームだけ
+    if (is_loop(dh, dl) || is_loop(sh, sl)) && pkt.get_mac(f, 6) != ifc.mac() { return none }
+    let hop = f[L3 + 7] as u64
+    let mut nh = f[L3 + 6] as u64
+    let mut p = L4
+    let end = L4 + plen
+    // 拡張ヘッダを読み飛ばす
+    loop {
+        if nh == 0 || nh == 60 || nh == 43 {
+            if p + 8 > end { return none }
+            if nh == 43 && f[p + 3] != 0 { return none }
+            nh = f[p] as u64
+            p += (f[p + 1] as usize + 1) * 8
+            if p > end { return none }
+        } else { break }
+    }
+    let mut r = nothing()
+    r.sh = sh
+    r.sl = sl
+    r.dh = dh
+    r.dl = dl
+    if nh == 44 {
+        if p + 8 > end { return none }
+        let fo = pkt.get16(f, p + 2)
+        r.proto = f[p] as u64
+        r.frag = true
+        r.foff = fo & 0xFFF8
+        r.fmore = fo & 1 != 0
+        r.fid = pkt.get32(f, p + 4)
+        r.off = p + 8
+        r.len = end - p - 8
+        return r
+    }
+    if nh == 58 {
+        let len = end - p
+        if len < 4 { return none }
+        let ps = sum64(sh) + sum64(sl) + sum64(dh) + sum64(dl) + 58 + len as u64
+        if pkt.fold(pkt.sum(ps, f, p, len)) != 0 { return none }
+        let typ = f[p] as u64
+        if typ >= 133 && typ <= 137 {
+            // 近隣探索はホップ数 255 のものだけ（ルータを越えてきたものではない）
+            if hop == 255 { nd_input(f, p, len, sh, sl, dh, dl, now) }
+            return none
+        }
+    }
+    r.proto = nh
+    r.off = p
+    r.len = end - p
+    r
+}
+
+/// オプション（[from, end)）から、種類 typ のリンク層アドレスを探す
+fn opt_mac(f: &[1536]u8, from: usize, end: usize, typ: u64) -> u64 {
+    let mut q = from
+    while q + 8 <= end {
+        let ol = f[q + 1] as usize * 8
+        if ol == 0 || q + ol > end { return 0 }
+        if f[q] as u64 == typ && ol >= 8 { return pkt.get_mac(f, q + 2) }
+        q += ol
+    }
+    0
+}
+
+fn nd_input(f: &[1536]u8, p: usize, len: usize, sh: u64, sl: u64, dh: u64, dl: u64, now: u64) {
+    let typ = f[p] as u64
+    let end = p + len
+    if f[p + 1] != 0 { return }
+    if typ == 134 && len >= 16 && is_ll(sh) {
+        // ルータ広告
+        // SAFETY: 同上
+        unsafe { RA_SEEN += 1 }
+        let life = pkt.get16(f, p + 6)
+        let smac = opt_mac(f, p + 16, end, 1)
+        if smac != 0 { nb_learn(sh, sl, smac) }
+        // SAFETY: 同上
+        unsafe { if life != 0 { RTR = sl } else if RTR == sl { RTR = 0 } }
+        let mut q = p + 16
+        while q + 8 <= end {
+            let ol = f[q + 1] as usize * 8
+            if ol == 0 || q + ol > end { break }
+            let ot = f[q] as u64
+            if ot == 5 && ol == 8 {
+                let m = pkt.get32(f, q + 4)
+                // SAFETY: 同上
+                if m >= 1280 && m <= 1500 { unsafe { MTU = m } }
+            }
+            if ot == 3 && ol == 32 {
+                let plen = f[q + 2] as u64
+                let fl = f[q + 3] as u64
+                let valid = pkt.get32(f, q + 4)
+                let ph = get_h(f, q + 16)
+                if plen == 64 && fl & 0x40 != 0 && valid != 0 && !is_ll(ph) && !is_mc(ph) {
+                    // SAFETY: 同上
+                    unsafe {
+                        let first = !HAVE_G || GH != ph
+                        GH = ph
+                        GL = IID
+                        HAVE_G = true
+                        ONLINK = fl & 0x80 != 0
+                        if first {
+                            io.puts("net: IPv6 address ")
+                            pkt.print_ip6(GH, GL)
+                            io.puts(" (SLAAC), link-local ")
+                            pkt.print_ip6(LL_PREFIX, IID)
+                            io.puts("\n")
+                        }
+                    }
+                }
+            }
+            q += ol
+        }
+        return
+    }
+    if typ == 135 && len >= 24 {
+        // 近隣要請：自分のアドレスなら答える
+        let th = get_h(f, p + 8)
+        let tl = get_l(f, p + 8)
+        if !is_mine(th, tl) { return }
+        let unspec = sh == 0 && sl == 0
+        if !unspec {
+            let smac = opt_mac(f, p + 24, end, 1)
+            if smac != 0 { nb_learn(sh, sl, smac) }
+            send_na(th, tl, sh, sl, true)
+        } else {
+            send_na(th, tl, 0xFF02_0000_0000_0000, 1, false)
+        }
+        return
+    }
+    if typ == 136 && len >= 24 {
+        // 近隣広告
+        let th = get_h(f, p + 8)
+        let tl = get_l(f, p + 8)
+        let tmac = opt_mac(f, p + 24, end, 2)
+        let m = if tmac != 0 { tmac } else { pkt.get_mac(f, 6) }
+        nb_learn(th, tl, m)
+    }
+}

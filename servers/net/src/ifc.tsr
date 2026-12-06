@@ -47,7 +47,7 @@ pub static mut RX_FRAMES: u64 = 0
 pub fn tx_pending() -> u64 { unsafe { TXQ_N as u64 } }
 
 /// OUT の先頭 n バイトを送信待ちに入れる。キューが空から空でなくなったらドライバに知らせる
-fn enqueue_out(n: usize) {
+pub fn enqueue_out(n: usize) {
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         if TXQ_N >= NTX { TX_DROPS += 1; return }
@@ -166,7 +166,7 @@ fn arp_learn(ip: u64, mac: u64) {
     }
 }
 
-fn eth(o: &mut [1536]u8, dst: u64, typ: u64) {
+pub fn eth(o: &mut [1536]u8, dst: u64, typ: u64) {
     pkt.put_mac(o, 0, dst)
     pkt.put_mac(o, 6, mac())
     pkt.put16(o, 12, typ)
@@ -233,17 +233,22 @@ pub fn expire(now: u64) {
 
 /// OUT の L4 以降に上位の層（l4len バイト）を書いた後で呼ぶ：IPv4 と Ethernet のヘッダを付けて送る
 pub fn send_ip(dst: u64, proto: u64, l4len: usize) {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    let id = unsafe { IP_ID }
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe { IP_ID = (IP_ID + 1) & 0xFFFF }
+    send_ip_frag(dst, proto, l4len, id, 0x4000)
+}
+
+/// send_ip と同じ。識別子 id と、断片の印・位置（フラグ 3 ビット + 8 バイト単位の位置 13 ビット）を指定する
+pub fn send_ip_frag(dst: u64, proto: u64, l4len: usize, id: u64, frag: u64) {
     let o = out()
     let total = 20 + l4len
     pkt.put8(o, L3, 0x45)
     pkt.put8(o, L3 + 1, 0)
     pkt.put16(o, L3 + 2, total as u64)
-    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-    let id = unsafe { IP_ID }
-    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-    unsafe { IP_ID = (IP_ID + 1) & 0xFFFF }
     pkt.put16(o, L3 + 4, id)
-    pkt.put16(o, L3 + 6, 0x4000)
+    pkt.put16(o, L3 + 6, frag)
     pkt.put8(o, L3 + 8, 64)
     pkt.put8(o, L3 + 9, proto)
     pkt.put16(o, L3 + 10, 0)

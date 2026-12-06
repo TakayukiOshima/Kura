@@ -145,36 +145,59 @@ fn udp_bind(i: u64, port: u64) -> i64 {
     }
 }
 
-/// 宛先（0 と 127.0.0.0/8 はループバック）へデータグラムを送る
-fn udp_send(i: u64, buf: u64, n: u64, ip: u64, port: u64) -> i64 {
-    if n > sys.BYTES_MAX { return -EMSGSIZE }
-    if port == 0 { return -EDESTADDRREQ }
+/// 宛先 d（IPv4 の 0 と 127.0.0.0/8 はループバック）へデータグラムを送る。MTU を越えるものはネットワークサーバが IP の断片に分ける
+fn udp_send(i: u64, buf: u64, n: u64, d: SA) -> i64 {
+    if n > kura_abi.NET_UDP_MAX { return -EMSGSIZE }
+    if d.port == 0 { return -EDESTADDRREQ }
     let b = udp_bind(i, 0)
     if b < 0 { return b }
-    sys.put_bytes(mem.bytes(buf, n))
-    let dst = if ip == 0 { 0x7F00_0001 } else { ip }
-    let r = sys.call(CAP_NET, kura_abi.NET_SENDTO, sys.words_for(n), [fd(i).id, n, dst, port])
-    match r.mr(0) {
-        kura_abi.OK => r.mr(1) as i64
-        kura_abi.E_PERMISSION_DENIED => -EACCES
-        kura_abi.E_FAILED_LOOKUP => -ENETUNREACH
-        _ => -EINVAL
+    let dst = if d.ip == 0 { 0x7F00_0001 } else { d.ip }
+    let mut off: u64 = 0
+    loop {
+        let c = if n - off > sys.BYTES_MAX { sys.BYTES_MAX } else { n - off }
+        let more = if off + c < n { kura_abi.NET_SEND_MORE } else { 0 }
+        sys.put_bytes(mem.bytes(buf + off, c))
+        let r = if d.v6 {
+            sys.call(CAP_NET, kura_abi.NET_SENDTO6, sys.words_for(c), [fd(i).id, c | (d.port << 16) | more, d.h, d.l])
+        } else {
+            sys.call(CAP_NET, kura_abi.NET_SENDTO, sys.words_for(c), [fd(i).id, c | more, dst, d.port])
+        }
+        match r.mr(0) {
+            kura_abi.OK => {}
+            kura_abi.E_PERMISSION_DENIED => return -EACCES
+            kura_abi.E_FAILED_LOOKUP => return -ENETUNREACH
+            _ => return -EINVAL
+        }
+        off += c
+        if off >= n { break }
     }
+    n as i64
 }
 
-/// データグラムを 1 つ受け取る（長さを返す。送り元を addr に書く）。なければ -1000（待つ）か -EAGAIN
+/// データグラムを 1 つ受け取る（長さを返す。送り元を addr に書く。入りきらない分は捨てる）。なければ -1000（待つ）か -EAGAIN
 fn udp_recv(i: u64, buf: u64, n: u64, addr: u64, alenp: u64, nonblock: bool) -> i64 {
     if fd(i).id == st.UNBOUND { return if nonblock || fd(i).nonblock { -EAGAIN } else { -1000 } }
-    let want = if n > sys.BYTES_MAX { sys.BYTES_MAX } else { n }
-    let r = sys.call(CAP_NET, kura_abi.NET_RECVFROM, 2, [fd(i).id, want, 0, 0])
-    if r.mr(0) == kura_abi.E_TIMEOUT { return if nonblock || fd(i).nonblock { -EAGAIN } else { -1000 } }
-    if r.mr(0) != kura_abi.OK { return -EINVAL }
-    let got = r.mr(1)
-    let src = r.mr(2)
-    let sport = r.mr(3)
-    let mut k: u64 = 0
-    while k < got { mem.w8(buf + k, sys.get_byte(k)); k += 1 }
-    write_sockaddr(addr, alenp, sport, if src == 0x7F00_0001 { 0 } else { src })
+    let mut got: u64 = 0
+    let mut src = SA { v6: false, ip: 0, h: 0, l: 0, port: 0 }
+    loop {
+        let want = if n - got > sys.BYTES_MAX { sys.BYTES_MAX } else { n - got }
+        let r = sys.call(CAP_NET, kura_abi.NET_RECVFROM6, 2, [fd(i).id, want | kura_abi.NET_RECV_PARTIAL, 0, 0])
+        if r.mr(0) == kura_abi.E_TIMEOUT && got == 0 { return if nonblock || fd(i).nonblock { -EAGAIN } else { -1000 } }
+        if r.mr(0) != kura_abi.OK { return if got > 0 { got as i64 } else { -EINVAL } }
+        let c = r.mr(1) & 0xFFFF
+        let mut k: u64 = 0
+        while k < c { mem.w8(buf + got + k, sys.get_byte(k)); k += 1 }
+        got += c
+        src = from6(r.mr(2), r.mr(3), (r.mr(1) >> 16) & 0xFFFF)
+        if r.mr(1) & (1u64 << 32) == 0 { break }
+        if got >= n {
+            // 入りきらない残りを捨てる
+            sys.call(CAP_NET, kura_abi.NET_RECVFROM6, 2, [fd(i).id, 0, 0, 0]);
+            break
+        }
+    }
+    if !src.v6 && src.ip == 0x7F00_0001 { src.ip = 0 }
+    write_sa(addr, alenp, fd(i).fam6, src)
     got as i64
 }
 
@@ -493,7 +516,7 @@ fn write(i: i64, buf: u64, n: u64) -> i64 {
             w
         }
         F_DIR => -EISDIR
-        F_UDP => { let (ip, port) = (f.peer_ip, f.peer_port); udp_send(i as u64, buf, n, ip, port) }
+        F_UDP => udp_send(i as u64, buf, n, peer_sa(f))
         F_PIPE => pipe_write(f, buf, n)
         F_EVENTFD => {
             if n < 8 { return -EINVAL }
@@ -605,38 +628,93 @@ fn getdents(i: i64, buf: u64, cnt: u64) -> i64 {
     used as i64
 }
 
-/// 宛先の IPv4 アドレス（上位バイトが先頭）。IPv6 は ::1（ループバック、0 を返す）だけ。読めなければ None、扱えなければ Some(1)
-fn sockaddr_ip(addr: u64, len: u64) -> Option[u64] {
+/// ソケットのアドレス。IPv4（v6 = false）は ip（上位バイトが先頭。0 はループバック）、IPv6 は h・l
+@derive(Clone, Copy)
+struct SA {
+    v6: bool
+    ip: u64
+    h: u64
+    l: u64
+    port: u64
+}
+
+/// IPv6 の形のアドレスから（::ffff:a.b.c.d は IPv4、::1 と :: はループバック）
+fn from6(h: u64, l: u64, port: u64) -> SA {
+    if h == 0 && (l >> 32) == 0xFFFF { return SA { v6: false, ip: l & 0xFFFF_FFFF, h: 0, l: 0, port: port } }
+    if h == 0 && l <= 1 { return SA { v6: false, ip: 0, h: 0, l: 0, port: port } }
+    SA { v6: true, ip: 0, h: h, l: l, port: port }
+}
+
+/// アプリの sockaddr_in・sockaddr_in6 を読む（読めなければ None）
+fn sockaddr(addr: u64, len: u64) -> Option[SA] {
     if len < 8 || !mem.ok(addr, 8, false) { return None }
     let b = mem.bytes(addr, 8)
     let fam = (b[0] as u64) | ((b[1] as u64) << 8)
-    if fam == 2 { return Some(((b[4] as u64) << 24) | ((b[5] as u64) << 16) | ((b[6] as u64) << 8) | (b[7] as u64)) }
+    let port = ((b[2] as u64) << 8) | (b[3] as u64)
+    if fam == 2 { return Some(SA { v6: false, ip: ((b[4] as u64) << 24) | ((b[5] as u64) << 16) | ((b[6] as u64) << 8) | (b[7] as u64), h: 0, l: 0, port: port }) }
     if fam == 10 && len >= 24 && mem.ok(addr, 24, false) {
         let v = mem.bytes(addr + 8, 16)
-        let mut zero = true
-        let mut k = 0
-        while k < 15 { if v[k] != 0 { zero = false }; k += 1 }
-        return if zero && v[15] == 1 { Some(0) } else { Some(1) }
+        let mut h: u64 = 0
+        let mut l: u64 = 0
+        let mut k: usize = 0
+        while k < 8 { h = (h << 8) | (v[k] as u64); l = (l << 8) | (v[8 + k] as u64); k += 1 }
+        return Some(from6(h, l, port))
     }
     None
 }
 
-fn sockaddr_port(addr: u64, len: u64) -> Option[u64] {
-    if len < 8 || !mem.ok(addr, 8, false) { return None }
-    let b = mem.bytes(addr, 4)
-    let fam = (b[0] as u64) | ((b[1] as u64) << 8)
-    if fam != 2 && fam != 10 { return None }
-    Some(((b[2] as u64) << 8) | (b[3] as u64))
+fn peer_sa(f: &Fd) -> SA { SA { v6: f.peer6, ip: f.peer_ip, h: f.ph, l: f.pl, port: f.peer_port } }
+
+fn set_peer(f: &mut Fd, a: SA) {
+    f.peer6 = a.v6
+    f.peer_ip = a.ip
+    f.ph = a.h
+    f.pl = a.l
+    f.peer_port = a.port
 }
 
-fn write_sockaddr(addr: u64, lenp: u64, port: u64, ip: u64) {
-    if addr == 0 || !mem.ok(lenp, 4, true) || !mem.ok(addr, 16, true) { return }
-    let a = if ip == 0 { 0x7F00_0001 } else { ip }
+fn be16(v: u64) -> u16 { (((v & 0xFF) << 8) | ((v >> 8) & 0xFF)) as u16 }
+
+/// アドレスをアプリの sockaddr に書く（AF_INET6 のソケットなら sockaddr_in6。IPv4 は ::ffff:a.b.c.d、ループバックは ::1）
+fn write_sa(addr: u64, lenp: u64, six: bool, a: SA) {
+    if addr == 0 || !mem.ok(lenp, 4, true) { return }
+    if six {
+        if !mem.ok(addr, 28, true) { return }
+        let (h, l) = if a.v6 { (a.h, a.l) } else if a.ip == 0 { (0u64, 1u64) } else { (0u64, (0xFFFFu64 << 32) | a.ip) }
+        mem.w16(addr, 10)
+        mem.w16(addr + 2, be16(a.port))
+        mem.w32(addr + 4, 0)
+        let mut k: u64 = 0
+        while k < 8 {
+            mem.w8(addr + 8 + k, ((h >> (56 - 8 * k)) & 0xFF) as u8)
+            mem.w8(addr + 16 + k, ((l >> (56 - 8 * k)) & 0xFF) as u8)
+            k += 1
+        }
+        mem.w32(addr + 24, 0)
+        mem.w32(lenp, 28)
+        return
+    }
+    if !mem.ok(addr, 16, true) { return }
+    let ip = if a.v6 { 0 } else if a.ip == 0 { 0x7F00_0001 } else { a.ip }
     mem.w16(addr, 2)
-    mem.w16(addr + 2, (((port & 0xFF) << 8) | (port >> 8)) as u16)
-    mem.w32(addr + 4, (((a >> 24) & 0xFF) | (((a >> 16) & 0xFF) << 8) | (((a >> 8) & 0xFF) << 16) | ((a & 0xFF) << 24)) as u32)
+    mem.w16(addr + 2, be16(a.port))
+    mem.w32(addr + 4, (((ip >> 24) & 0xFF) | (((ip >> 16) & 0xFF) << 8) | (((ip >> 8) & 0xFF) << 16) | ((ip & 0xFF) << 24)) as u32)
     mem.w64(addr + 8, 0)
     mem.w32(lenp, 16)
+}
+
+/// getsockname：接続したソケットは自分の側のアドレス（ネットワークサーバに聞く）、それ以外はポートだけ（アドレスはループバック）
+fn local_name(i: u64, addr: u64, lenp: u64) {
+    let f = *fd(i)
+    let mut a = SA { v6: false, ip: 0, h: 0, l: 0, port: f.port }
+    if f.kind == F_STREAM || (f.kind == F_UDP && f.id != st.UNBOUND) {
+        let q = net1(kura_abi.NET_LOCAL6, f.id)
+        if q.mr(0) == kura_abi.OK {
+            a = from6(q.mr(2), q.mr(3), q.mr(1))
+            if f.kind == F_UDP { a = SA { v6: false, ip: 0, h: 0, l: 0, port: q.mr(1) } }
+        }
+    }
+    write_sa(addr, lenp, f.fam6, a)
 }
 
 fn accept(i: i64, addr: u64, lenp: u64, flags: u64, nb_override: bool) -> i64 {
@@ -651,9 +729,13 @@ fn accept(i: i64, addr: u64, lenp: u64, flags: u64, nb_override: bool) -> i64 {
     n.id = r.mr(1)
     n.nonblock = flags & 0x800 != 0
     n.port = f.port
-    n.peer_ip = r.mr(2)
-    n.peer_port = r.mr(3)
-    write_sockaddr(addr, lenp, n.peer_port, n.peer_ip)
+    n.fam6 = f.fam6
+    let pa = if r.mr(3) & kura_abi.NET_ACCEPT_V6 != 0 {
+        let q = net1(kura_abi.NET_PEER6, r.mr(1))
+        SA { v6: true, ip: 0, h: q.mr(2), l: q.mr(3), port: r.mr(3) & 0xFFFF }
+    } else { SA { v6: false, ip: r.mr(2), h: 0, l: 0, port: r.mr(3) & 0xFFFF } }
+    set_peer(&mut n, pa)
+    write_sa(addr, lenp, n.fam6, pa)
     st.alloc_fd(n)
 }
 
@@ -1185,14 +1267,15 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 let mut f = st.none_fd()
                 f.kind = if ty == 2 { F_UDP } else { F_SOCK }
                 if ty == 2 { f.id = st.UNBOUND }
+                f.fam6 = a[0] == 10
                 f.nonblock = a[1] & 0x800 != 0
                 st.alloc_fd(f)
             }
         }
         49 => {
             if !st.valid(i0) { -EBADF } else {
-                match sockaddr_port(a[1], a[2]) {
-                    Some(p) => if fd(a[0]).kind == F_UDP { udp_bind(a[0], p) } else { fd(a[0]).port = p; 0 }
+                match sockaddr(a[1], a[2]) {
+                    Some(sa) => if fd(a[0]).kind == F_UDP { udp_bind(a[0], sa.port) } else { fd(a[0]).port = sa.port; 0 }
                     None => -EINVAL
                 }
             }
@@ -1207,35 +1290,33 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         }
         42 if st.valid(i0) && fd(a[0]).kind == F_UDP => {
             // UDP の connect：既定の宛先を覚える（結び付けがなければ一時ポートに）
-            match (sockaddr_port(a[1], a[2]), sockaddr_ip(a[1], a[2])) {
-                (Some(p), Some(ip)) => {
-                    if ip == 1 { -ENETUNREACH } else {
-                        let b = udp_bind(a[0], 0)
-                        if b < 0 { b } else { fd(a[0]).peer_ip = ip; fd(a[0]).peer_port = p; 0 }
-                    }
+            match sockaddr(a[1], a[2]) {
+                Some(sa) => {
+                    let b = udp_bind(a[0], 0)
+                    if b < 0 { b } else { set_peer(fd(a[0]), sa); 0 }
                 }
-                _ => -EINVAL
+                None => -EINVAL
             }
         }
         42 => {
             if !st.valid(i0) || fd(a[0]).kind != F_SOCK { -EINVAL } else {
-                match (sockaddr_port(a[1], a[2]), sockaddr_ip(a[1], a[2])) {
-                    (Some(p), Some(ip)) => {
-                        if ip == 1 { -ENETUNREACH } else {
-                            let r = sys.call(CAP_NET, kura_abi.NET_CONNECT, 2, [p, ip, 0, 0])
-                            let e = r.mr(0)
-                            if e == kura_abi.OK {
-                                let f = fd(a[0])
-                                f.kind = F_STREAM
-                                f.id = r.mr(1)
-                                f.peer_port = p
-                                f.peer_ip = ip
-                                // TCP（ループバック以外）は確立を待つ（非ブロッキングなら EINPROGRESS）
-                                if ip == 0 || ip >> 24 == 127 { 0 } else if f.nonblock { -EINPROGRESS } else { return Res.Defer(st.P_CONNECT, 0, a) }
-                            } else if e == kura_abi.E_PERMISSION_DENIED { -EACCES } else if e == kura_abi.E_FAILED_LOOKUP && !(ip == 0 || ip >> 24 == 127) { -ENETUNREACH } else { -ECONNREFUSED }
-                        }
+                match sockaddr(a[1], a[2]) {
+                    Some(sa) => {
+                        let p = sa.port
+                        let ip = sa.ip
+                        let r = if sa.v6 { sys.call(CAP_NET, kura_abi.NET_CONNECT6, 3, [p, sa.h, sa.l, 0]) } else { sys.call(CAP_NET, kura_abi.NET_CONNECT, 2, [p, ip, 0, 0]) }
+                        let lo = !sa.v6 && (ip == 0 || ip >> 24 == 127)
+                        let e = r.mr(0)
+                        if e == kura_abi.OK {
+                            let f = fd(a[0])
+                            f.kind = F_STREAM
+                            f.id = r.mr(1)
+                            set_peer(f, sa)
+                            // TCP（ループバック以外）は確立を待つ（非ブロッキングなら EINPROGRESS）
+                            if lo { 0 } else if f.nonblock { -EINPROGRESS } else { return Res.Defer(st.P_CONNECT, 0, a) }
+                        } else if e == kura_abi.E_PERMISSION_DENIED { -EACCES } else if e == kura_abi.E_FAILED_LOOKUP && !lo { -ENETUNREACH } else { -ECONNREFUSED }
                     }
-                    _ => -EINVAL
+                    None => -EINVAL
                 }
             }
         }
@@ -1247,11 +1328,11 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         44 if st.valid(i0) && fd(a[0]).kind == F_UDP => {
             // sendto：宛先があればそこへ、なければ connect した宛先へ
             if !mem.ok(a[1], a[2], false) { -EFAULT } else if a[4] != 0 {
-                match (sockaddr_port(a[4], a[5]), sockaddr_ip(a[4], a[5])) {
-                    (Some(p), Some(ip)) => if ip == 1 { -ENETUNREACH } else { udp_send(a[0], a[1], a[2], ip, p) }
-                    _ => -EINVAL
+                match sockaddr(a[4], a[5]) {
+                    Some(sa) => udp_send(a[0], a[1], a[2], sa)
+                    None => -EINVAL
                 }
-            } else { let (ip, p) = (fd(a[0]).peer_ip, fd(a[0]).peer_port); udp_send(a[0], a[1], a[2], ip, p) }
+            } else { let pa = peer_sa(fd(a[0])); udp_send(a[0], a[1], a[2], pa) }
         }
         45 if st.valid(i0) && fd(a[0]).kind == F_UDP => {
             if !mem.ok(a[1], a[2], true) { -EFAULT } else {
@@ -1287,11 +1368,11 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                             }
                             if fd(a[0]).kind == F_UDP {
                                 if name != 0 {
-                                    match (sockaddr_port(name, namelen), sockaddr_ip(name, namelen)) {
-                                        (Some(p), Some(ip)) => udp_send(a[0], tb, off, ip, p)
-                                        _ => -EINVAL
+                                    match sockaddr(name, namelen) {
+                                        Some(sa) => udp_send(a[0], tb, off, sa)
+                                        None => -EINVAL
                                     }
-                                } else { let (ip, p) = (fd(a[0]).peer_ip, fd(a[0]).peer_port); udp_send(a[0], tb, off, ip, p) }
+                                } else { let pa = peer_sa(fd(a[0])); udp_send(a[0], tb, off, pa) }
                             } else { let w = write(i0, tb, off); if w == -1000 { -EAGAIN } else { w } }
                         } else {
                             let x = if fd(a[0]).kind == F_UDP { udp_recv(a[0], tb, tmp_n, name, if name != 0 { m + 8 } else { 0 }, true) } else { read(i0, tb, tmp_n, true) }
@@ -1333,8 +1414,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 0
             }
         }
-        51 => if st.valid(i0) { write_sockaddr(a[1], a[2], fd(a[0]).port, 0); 0 } else { -EBADF }
-        52 => if !st.valid(i0) { -EBADF } else if fd(a[0]).kind != F_STREAM && !(fd(a[0]).kind == F_UDP && fd(a[0]).peer_port != 0) { -ENOTCONN } else { write_sockaddr(a[1], a[2], fd(a[0]).peer_port, fd(a[0]).peer_ip); 0 }
+        51 => if st.valid(i0) { local_name(a[0], a[1], a[2]); 0 } else { -EBADF }
+        52 => if !st.valid(i0) { -EBADF } else if fd(a[0]).kind != F_STREAM && !(fd(a[0]).kind == F_UDP && fd(a[0]).peer_port != 0) { -ENOTCONN } else { let pa = peer_sa(fd(a[0])); write_sa(a[1], a[2], fd(a[0]).fam6, pa); 0 }
         54 => 0
         55 => {
             if mem.ok(a[3], 4, true) && mem.ok(a[4], 4, true) { mem.w32(a[3], 0); mem.w32(a[4], 4); 0 } else { -EFAULT }

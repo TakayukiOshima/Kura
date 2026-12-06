@@ -62,3 +62,6 @@ pub fn send(src: Addr, dst: Addr, proto: u64, len: usize) {
 pub fn is_local(a: Addr) -> bool {
     if a.v6 { ip6.is_mine(a.h, a.l) || (a.h == 0 && a.l == 1) } else { a.v4 != 0 && a.v4 == ifc.ip() }
 }
+
+/// アドレスを表示する（IPv6 は最も長い 0 の並びを :: に縮める）
+pub fn print(a: Addr) { if a.v6 { pkt.print_ip6(a.h, a.l) } else { pkt.print_ip(a.v4) } }
