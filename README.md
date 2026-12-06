@@ -173,7 +173,7 @@ Linux 互換レイヤの時刻の計算（nanosleep・poll・select・futex・se
 | `servers/blk` | ブロックサーバ：ブロックごとの ChaCha20 と HMAC-SHA256、メタデータのハッシュの一覧と HMAC 付きのヘッダ、ジャーナル（コミットの記録・起動時の書き直し） | 662 |
 | `servers/tpm` | TPM サーバ：TIS のドライバ、PCR の読取り、/data の単調カウンタ、封印した鍵が閉じていることの確認 | 228 |
 | `servers/` の他 | audit・keys・drv | 208 |
-| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む） | 2,968 |
+| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む。TCP のソケットはネットワークサーバとの共有リングで運ぶ `compat/linux/src/ring.tsr`） | 3,135 |
 | `tests/ktest` | 結合テスト | 1,019 |
 | `tests/linux` | 互換レイヤの試験用の Linux 実行ファイル（C、libc なし。Linux 上と Kura 上で同じ結果になる）：`hello.c`（機能の試験）、`httpd.c`（HTTP サーバ） | — |
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
@@ -248,15 +248,15 @@ SMP の試験（FR-10）：
 | I-1 | ドライバにわざと DMA 用メモリの外（IOVA 0x1000_0000）を読む送信を渡させる（SR-03） | 合格（IOMMU が拒んでフォールトを記録。アドレスと数を root task 経由で確認。壊れたデバイスは N-7 の再起動で直る） |
 | N-7 | virtio-net ドライバの強制終了（T-05 の NIC 版） | 合格（root task が DMA を止めて再起動し、ドライバはデバイスを初期化し直す。TCP は再送で回復） |
 | N-8 | セグメントを両方向で 8 個に 1 個わざと落としながら、ホストのエコーサーバと 64 KiB を往復（`NET_TEST`、ktest だけの権限） | 合格（内容が一致。約 5〜6 秒、落とした 29 個を高速再送・NewReno の抜けの送り直し・再送タイマで回復、順序の乱れたセグメントを保持） |
-| N-9 | 自分のアドレスへの TCP（両端とも Kura の TCP。6 個に 1 個を落としながら 256 KiB を一方向） | 合格（SACK の範囲を約 400〜600 受け取り、抜けだけを約 50 回送り直す。約 6〜15 秒（TCG）。受信側のウィンドウを開く確認応答が落ちたときはゼロウィンドウの探査（間隔は最大 2 秒）で立ち直る） |
+| N-9 | 自分のアドレスへの TCP（両端とも Kura の TCP。送るときと受けるときにそれぞれ 12 個に 1 個（自分宛てでは約 16%）を落としながら 256 KiB を一方向） | 合格（SACK の範囲を約 400 受け取り、抜けだけを約 30 回送り直す。約 2〜5 秒（TCG）。受信側のウィンドウを開く確認応答が落ちたときはゼロウィンドウの探査（間隔は最大 2 秒）で立ち直る） |
 | N-10 | MTU を越える 6,000 バイトの UDP データグラムをホストと往復（`NET_SEND_MORE`・`NET_RECV_PARTIAL`） | 合格（5 つの断片に分けて送り、slirp が断片で返したものを組み立てる） |
 | N-11 | IPv6：ルータ広告からアドレスを自動設定し（SLAAC）、slirp の仮想ホスト fec0::2 へ ping6 | 合格（fec0::5054:ff:fe12:3456。近隣探索で解決し、ICMPv6 のエコーが返る） |
-| N-12 | IPv6 の TCP（自分のグローバルアドレスへ、6 個に 1 個を落としながら 64 KiB） | 合格（内容が一致。受け付けた側の相手のアドレスが IPv6（`NET_PEER6`）） |
+| N-12 | IPv6 の TCP（自分のグローバルアドレスへ、送受信それぞれ 12 個に 1 個を落としながら 64 KiB） | 合格（内容が一致。受け付けた側の相手のアドレスが IPv6（`NET_PEER6`）） |
 | N-13 | IPv6 の UDP（6,000 バイト） | 合格（断片ヘッダで分けて送り、組み立てて受け取る） |
 | N-14 | アプリとネットワークサーバの共有リング（ゼロコピー）：自分への TCP の両端をリングに結び付けて 1 MiB | 合格（内容が一致、IPC はデータを運ばず知らせ 128 回。リングのソケットへの NET_SEND・NET_RECV は拒否、相手が閉じたことがリングの状態に出る。参考：リング 1 MiB 1,601 ms、IPC 256 KiB 1,154 ms） |
 | N-15 | 共有リングの再利用と権限 | 合格（閉じたソケットのリングを次の接続で使い、ホストと 64 KiB をエコー。ポリシーで許していないリング番号と、別の badge のソケットの結び付けは拒否） |
-| T-12-HTTP | ホストからゲストの HTTP サーバへ（ポート転送） | 合格（`HOST-HTTP: PASS`） |
-| T-12-NGINX | 本物の nginx（`test-nginx`） | 合格（index.html・256 KiB（TCG で 約 300 KiB/s）・同時 4 本・404・keep-alive・206。アクセスログの行の数を ktest が /data で確かめ、SIGTERM で終了コード 0） |
+| T-12-HTTP | ホストからゲストの HTTP サーバへ（ポート転送） | 合格（`HOST-HTTP: PASS`。接続はすべて共有リングで運ばれる：`RING-CHECK: PASS httpd-linux 8 connection(s), 617 bytes in, 263373 bytes out, 44 notification(s)`） |
+| T-12-NGINX | 本物の nginx（`test-nginx`） | 合格（index.html・256 KiB（TCG で 約 300〜480 KiB/s）・同時 4 本・404・keep-alive・206。アクセスログの行の数を ktest が /data で確かめ、SIGTERM で終了コード 0。接続は共有リングで運ばれる（`RING-CHECK`）） |
 
 カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification・IOSpace（割当て・マップ・世代による古い Unmap の無視）・PCID の貸し借り（同じ VSpace へ戻るときは TLB を消さない・マップを外した／作り直した VSpace は消す・7 つ目で取り上げる）など 13 件が合格。
 
@@ -281,7 +281,7 @@ SMP の試験（FR-10）：
 | FR-22 | △ | virtio-net（`servers/vnet`）と virtio-blk（`servers/vblk`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。virtio-console・NVMe・実機 NIC はない |
 | FR-23 | ○ | TCP/IP スタック（`servers/net`、Tsurugi で新規に実装）：Ethernet・ARP・IPv4・IPv6（近隣探索・SLAAC・拡張ヘッダ）・ICMP・ICMPv6・UDP・TCP・DHCP・IP の断片化と組立て（IPv4・IPv6、16 KiB まで、重なる断片は捨てる）。TCP はウィンドウスケール・タイムスタンプ・SACK（送受信）・順序の乱れたデータの保持・NewReno の輻輳制御（スロースタート・高速再送と高速回復）・RFC 6298 の RTT 推定と再送タイマ・ゼロウィンドウの探査。自分のアドレス宛ては IP 層で折り返す。ソケットは badge に結び付け、待受ポート・外への接続・UDP はポリシーで許可したものだけ。パケットフィルタは既定で全拒否。Linux 互換レイヤは AF_INET6 を扱う。NIC のマルチキュー（RSS）は試験の環境（QEMU の slirp）で使えないため未実装。ゼロコピーはドライバとスタックの間が共有 DMA メモリ、アプリとスタックの間が共有リング（ポリシーの `kind = "ring"`、1 つ 68 KiB：制御ページと受信・送信の 32 KiB ずつ。TCP のソケットの送受信バッファそのものとして使い、IPC は知らせるだけ） |
 | FR-24 | △ | 改ざん検知付きの読取専用 FS（/srv/www と /srv/etc（アプリの設定、公開しない）、署名済み initrd）と、書き込める FS（/data、KuraFS：ファイル・ディレクトリ・作成・書込み・切り詰め・名前の変更・削除・fsync）。/data はブロックサーバが暗号化・改ざん検知し、操作ごとにジャーナルで原子的に書く。どのディレクトリに触れるか・書けるかは badge で決まる。tmpfs、パーミッション・所有者・ハードリンク・シンボリックリンクはない。ファイルは最大 約 4 MiB（直接 20 ＋ 間接 1,024 ブロック） |
-| FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 160 の syscall 番号を扱う（ファイル・ディレクトリ・TCP と UDP のソケット・sendmsg/recvmsg・epoll・poll/select・io_uring のサブセット・パイプ・socketpair・eventfd・mmap/brk/mprotect・clone（スレッド）・futex・シグナル（sigaction・sigprocmask・kill/tgkill・ハンドラとフレーム・rt_sigreturn・例外の SIGSEGV/SIGILL/SIGFPE・alarm/setitimer・pause/sigsuspend）・statx・chdir/getcwd・時刻・乱数・資格情報など。うち約 20 は権限・所有者の変更など受け付けて無視するもの）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。musl で静的リンクした nginx 1.24.0 が動く（`test-nginx`。nginx のために、待受中のソケットへの listen（backlog の変更）・送信バッファが一杯のときの sendfile の EAGAIN・root でない uid を直した）。glibc / musl の動的リンクは未確認 |
+| FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 160 の syscall 番号を扱う（ファイル・ディレクトリ・TCP と UDP のソケット・sendmsg/recvmsg・epoll・poll/select・io_uring のサブセット・パイプ・socketpair・eventfd・mmap/brk/mprotect・clone（スレッド）・futex・シグナル（sigaction・sigprocmask・kill/tgkill・ハンドラとフレーム・rt_sigreturn・例外の SIGSEGV/SIGILL/SIGFPE・alarm/setitimer・pause/sigsuspend）・statx・chdir/getcwd・時刻・乱数・資格情報など。うち約 20 は権限・所有者の変更など受け付けて無視するもの）。TCP のソケットはポリシーで渡された共有リングでネットワークサーバとデータを受け渡す（ゼロコピー）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。musl で静的リンクした nginx 1.24.0 が動く（`test-nginx`。nginx のために、待受中のソケットへの listen（backlog の変更）・送信バッファが一杯のときの sendfile の EAGAIN・root でない uid を直した）。glibc / musl の動的リンクは未確認 |
 | FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
 | FR-27 | △ | 監査ログの収集のみ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
@@ -314,7 +314,7 @@ SMP の試験（FR-10）：
 | TPM の使い方 | TPM（SR-07） | ブートローダは UEFI の TCG2 プロトコル、起動後は TPM サーバ（`servers/tpm`、TIS の locality 0 のレジスタ 4 KiB だけを root task から受け取る）。PCR 8 はブートローダが最後に「終わり」を記録するため、封印した鍵はカーネル以降の誰も（TPM サーバも）読めない（起動時に TPM サーバが確かめる）。所有者・ロックアウトの認可は機械の秘密から導いた値で、Kura の NV を作る・消す・書くのはブートローダだけ（版の記録は誰でも読める）。ブートローダは再現可能にビルドする（`/Brepro`）。更新は今のブートローダがイベントログから新しい PCR 4 を予測して封印し直す（置き場 A・B を交互に） | 鍵を扱うのを起動の最初の段階だけにする。PolicyAuthorize（署名したポリシー）ではなく予測にしたのは、TPM に ECDSA / RSA の検証用の鍵を持ち込まずに済み、ファームウェアの実際のイベントの並びをそのまま使えるため。鍵管理サーバも機械の秘密を持つので、所有者の認可を導ける（信頼の範囲は同じ） |
 | ディスク全体の差戻し | （記載なし） | ヘッダ（HMAC で保護）に TPM の NV カウンタの値を書く。コミットではヘッダに「進めた後の値」を書き、元の位置への書込みの後に TPM のカウンタを進める。起動時にヘッダの値が TPM の値か 1 つ先でなければ拒む | 途中で止まっても誤検知しない。TPM の NV への書込みはコミットごと（実機の TPM では書込み回数の上限に注意） |
 | 書込みの一貫性 | （記載なし） | ファイルサーバの 1 つの操作 = ブロックサーバの 1 つのトランザクション（最大 40 ブロック。超えれば分かれる）。物理ブロック（データ・メタデータ・一覧・ヘッダ）をジャーナルに書き、Flush、HMAC 付きのコミットの記録、Flush、元の位置へ書く。起動時に確定済みなら書き直す | メタデータのジャーナルではなく、ブロック単位の物理ジャーナル（簡単で、暗号化のメタデータも同時に守れる） |
-| ソケットのデータ | 共有リング | アプリとネットワークサーバの間は、ポリシーで許したアプリだけ共有リング（TCP の送受信バッファそのもの、IPC は NET_RING_KICK の知らせだけ）。ほかは IPC バッファ（1 回 928 バイトまで）。ドライバとネットワークサーバの間は、ドライバの DMA 用メモリを共有し、IPC では番号と長さだけを渡す | Linux 互換レイヤのソケットはまだ IPC バッファ |
+| ソケットのデータ | 共有リング | アプリとネットワークサーバの間は、ポリシーで許したアプリだけ共有リング（TCP の送受信バッファそのもの、IPC は NET_RING_KICK の知らせだけ）。Linux 互換レイヤ（httpd・nginx）の TCP のソケットもリングで運び、read・write・sendfile はアプリのバッファとリングの間で直接写し、epoll などの状態は制御ページを読むだけ（IPC なし）。リングがない・尽きたとき、ループバックの接続、UDP は IPC バッファ（1 回 928 バイトまで）。ドライバとネットワークサーバの間は、ドライバの DMA 用メモリを共有し、IPC では番号と長さだけを渡す | UDP は IPC バッファ |
 | ドライバとネットワークサーバ | ネットドライバへの Endpoint | 呼ぶのはいつもドライバ（受信の受け渡し・送信の引取り）。ネットワークサーバは送るものができたらドライバの Notification を signal するだけで、ドライバを待たない | 互いに Call しあう行き詰まりを作らない |
 | DMA | IOSpace に MapDMA（ドライバが DMA 範囲を設定する） | root task が IOSpace を作ってデバイスに割り当て（IOSpace の Assign、制御用の IOSpace で）、ドライバの DMA 用メモリを MapDMA してから IOVA をドライバに渡す。ドライバ自身は IOSpace を持たない。IOMMU がなければ物理アドレス（Frame の GetAddress）に戻し、警告を出す | ドライバが DMA の範囲を広げられないようにする（権限を最小にする）。DMA 用メモリは root task が持ち続け、再起動しても同じマップのまま |
 | IOSpace の大きさ | （記載なし） | 16 KiB（第 2 段の表 4 枚）。IOVA は 0〜2 MiB（4 KiB のページ 512 枚）、0 番地は使わない | 表の割当てを IOSpace の retype だけで済ませる（カーネルは動的に確保しない）。virtio はリングのアドレス 0 を「未設定」とみなす |
@@ -338,7 +338,7 @@ SMP の試験（FR-10）：
 ## 今後の作業
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
-ファームウェアの更新（PCR 0）での再封印・TPM の測定ログ（イベントログ）を使った遠隔証明、UEFI Secure Boot、大きなファイル、NIC のマルチキュー（RSS）、Linux 互換レイヤのソケットの共有リング化、IPv6 の重複アドレス検出（DAD）と DHCPv6、
+ファームウェアの更新（PCR 0）での再封印・TPM の測定ログ（イベントログ）を使った遠隔証明、UEFI Secure Boot、大きなファイル、NIC のマルチキュー（RSS）、UDP の共有リング、IPv6 の重複アドレス検出（DAD）と DHCPv6、
 Linux 互換（nginx の master・worker の構成（fork）、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、Isabelle/HOL・Coq による証明、カバレッジに導かれたファジング（ネットワークのパケット・ディスクの形式）、実機での性能測定。
 
 ## 履歴

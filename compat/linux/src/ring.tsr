@@ -1,0 +1,159 @@
+//! TCP のソケットのデータをネットワークサーバとの共有リングで受け渡す（ゼロコピー、kura_abi の NET_RING_*）。
+//! ポリシーで kind = "ring" を渡されていれば、受け付けた・つないだ TCP の接続を空いているリングに結び付ける。
+//! read・write・sendfile はアプリのバッファとリングの間で直接写し、IPC（NET_RING_KICK）は知らせるだけ。
+//! 状態（読めるか・書けるか・相手が閉じたか）はリングの制御ページを見るだけで分かる。
+//! リングが尽きたとき・ループバック（TCP ではない）の接続は従来どおり IPC バッファで運ぶ
+
+use kura_abi
+use kura_libos.{server, netring, virtio}
+use kura_libos.netring.Ring
+
+const NR: usize = 8
+/// リングごとの結び付けたソケット（ネットワークサーバのソケット番号 + 1、0 は空き）
+static mut RSOCK: [8]u64 = [0; 8]
+/// 読んだが、まだネットワークサーバに知らせていないバイト数（受信ウィンドウはこれだけ狭く見えている）
+static mut UNKICKED: [8]u64 = [0; 8]
+/// これだけ読んだら知らせる（それまでは IPC を省く）
+const KICK_AFTER: u64 = 8192
+
+pub static mut ATTACHED: u64 = 0
+pub static mut KICKS: u64 = 0
+pub static mut BYTES_IN: u64 = 0
+pub static mut BYTES_OUT: u64 = 0
+
+/// 自分（この互換レイヤ）のリングのグループの badge と数
+fn group() -> (u64, u64) {
+    let inf = server.info()
+    if inf.ring_groups == 0 { return (0, 0) }
+    (inf.ring_badge[0], if inf.ring_count[0] > NR as u64 { NR as u64 } else { inf.ring_count[0] })
+}
+
+fn slot_of(id: u64) -> Option[usize] {
+    let mut k: usize = 0
+    while k < NR {
+        // SAFETY: 互換レイヤは単一スレッド（この module の static mut はすべて同じ）
+        if unsafe { RSOCK[k] } == id + 1 { return Some(k) }
+        k += 1
+    }
+    None
+}
+
+fn ring(k: usize) -> Ring {
+    let (b, _) = group()
+    match netring.at(b, k as u64) { Some(r) => r, None => Ring { base: 0 } }
+}
+
+/// ソケット id がリングを使っているか
+pub fn has(id: u64) -> bool { slot_of(id).is_some() }
+
+/// 新しい TCP の接続（ネットワークサーバのソケット id）を空いているリングに結び付ける（できなければ IPC のまま）
+pub fn attach(cap: u64, id: u64) {
+    let (b, n) = group()
+    let mut k: usize = 0
+    while k < n as usize {
+        // SAFETY: 同上
+        if unsafe { RSOCK[k] } == 0 {
+            match netring.attach(cap, b, id, k as u64) {
+                Some(_) => {
+                    // SAFETY: 同上
+                    unsafe { RSOCK[k] = id + 1; UNKICKED[k] = 0; ATTACHED += 1 }
+                }
+                None => {}
+            }
+            return
+        }
+        k += 1
+    }
+}
+
+/// ソケットを閉じた（ネットワークサーバは NET_CLOSE でリングを放す）
+pub fn release(id: u64) {
+    match slot_of(id) {
+        // SAFETY: 同上
+        Some(k) => unsafe { RSOCK[k] = 0; UNKICKED[k] = 0 }
+        None => {}
+    }
+}
+
+fn kick(cap: u64, id: u64, k: usize) -> u64 {
+    // SAFETY: 同上
+    unsafe { UNKICKED[k] = 0; KICKS += 1 }
+    ring(k).kick(cap, id)
+}
+
+/// 受け取る（dst は確かめ済みのアプリのバッファ）。データがあれば写した数、相手が閉じていれば 0、
+/// 壊れていれば Err(true)、まだなければ Err(false)
+pub fn recv(cap: u64, id: u64, dst: u64, n: u64) -> Result[u64, bool] {
+    let k = match slot_of(id) { Some(k) => k, None => return Err(true) }
+    let r = ring(k)
+    let got = r.read_to(dst, n)
+    if got == 0 {
+        if n == 0 { return Ok(0) }
+        let f = r.flags()
+        // 相手のデータを全部読んでから EOF・リセットを見せる
+        if r.readable() == 0 {
+            if f & kura_abi.RING_F_ERR != 0 { return Err(true) }
+            if f & kura_abi.RING_F_EOF != 0 { return Ok(0) }
+        }
+        return Err(false)
+    }
+    // SAFETY: 同上
+    let pend = unsafe {
+        BYTES_IN += got
+        UNKICKED[k] += got
+        UNKICKED[k]
+    }
+    // 受信領域が空になった・たくさん読んだら、受信ウィンドウを開くために知らせる
+    if pend >= KICK_AFTER || r.readable() == 0 { kick(cap, id, k); }
+    Ok(got)
+}
+
+/// 送る（src は確かめ済みのアプリのバッファ）。書けた数（0 は空きがない）、壊れていれば Err
+pub fn send(cap: u64, id: u64, src: u64, n: u64) -> Result[u64, ()] {
+    let k = match slot_of(id) { Some(k) => k, None => return Err(()) }
+    let r = ring(k)
+    if r.flags() & kura_abi.RING_F_ERR != 0 { return Err(()) }
+    let w = r.write_from(src, n)
+    if w > 0 {
+        // SAFETY: 同上
+        unsafe { BYTES_OUT += w }
+        let b = kick(cap, id, k)
+        if b & kura_abi.NET_POLL_ERR != 0 && w == 0 { return Err(()) }
+    }
+    Ok(w)
+}
+
+/// 送信領域に書くだけ（知らせるのは flush で。sendfile がまとめて知らせる）
+pub fn put(id: u64, src: u64, n: u64) -> u64 {
+    let k = match slot_of(id) { Some(k) => k, None => return 0 }
+    let w = ring(k).write_from(src, n)
+    // SAFETY: 同上
+    unsafe { BYTES_OUT += w }
+    w
+}
+
+/// 書いたデータを送るよう知らせる
+pub fn flush(cap: u64, id: u64) {
+    match slot_of(id) {
+        Some(k) => { kick(cap, id, k); }
+        None => {}
+    }
+}
+
+/// 送信領域の空き（sendfile が読む量を決める）
+pub fn writable(id: u64) -> u64 {
+    match slot_of(id) { Some(k) => ring(k).writable(), None => 0 }
+}
+
+/// 状態（kura_abi の NET_POLL_* と同じビット）。リングの制御ページを見るだけ（IPC なし）。
+/// データの有無と空きは手元の位置で、接続の状態はネットワークサーバが最後に書いたビットで決める
+pub fn poll(id: u64) -> u64 {
+    let k = match slot_of(id) { Some(k) => k, None => return 0 }
+    let r = ring(k)
+    let f = r.flags()
+    let pb = virtio.r64(r.base + kura_abi.RING_POLL)
+    let mut b = pb & (kura_abi.NET_POLL_HUP | kura_abi.NET_POLL_ERR)
+    if r.readable() > 0 || f & (kura_abi.RING_F_EOF | kura_abi.RING_F_ERR) != 0 { b |= kura_abi.NET_POLL_IN }
+    if pb & kura_abi.NET_POLL_OUT != 0 && r.writable() > 0 { b |= kura_abi.NET_POLL_OUT }
+    b
+}
