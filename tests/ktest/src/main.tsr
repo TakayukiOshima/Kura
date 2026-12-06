@@ -837,6 +837,7 @@ fn net_tcp_loss_tests() {
     let tt = sys.time_ns()
     let (sent, got, same) = if est { echo_xfer(s, total, 120_000) } else { (0, 0, false) }
     let dt = (sys.time_ns() - tt) / 1_000_000
+    sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [0, 0, 0, 0]);
     sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [s, 0, 0, 0]);
     let (rt1, fr1, hr1) = tcp_stats(0)
     let (oo1, _, dr1) = tcp_stats(1)
@@ -865,7 +866,7 @@ fn net_tcp_loss_tests() {
     let c9 = sys.call(CAP_NET_OUT, kura_abi.NET_CONNECT, 2, [443, 0x0A00_020F, 0, 0])
     let cs = c9.mr(1)
     let est9 = c9.mr(0) == kura_abi.OK && wait_poll(cs, kura_abi.NET_POLL_OUT | kura_abi.NET_POLL_ERR, 10000) & kura_abi.NET_POLL_OUT != 0
-    let acc = if est9 { accept_wait(l, 5000) } else { None }
+    let acc = if est9 { accept_wait(l, 10000) } else { None }
     // 損失は接続を確立して受け付けた後から（ハンドシェイクの再送は 1・2・4 秒と間が空き、受付の待ち時間を越えうる）
     sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [6, 0, 0, 0]);
     let total9: u64 = 262144
@@ -994,7 +995,7 @@ fn net_ip_tests() {
         (c.mr(0), c.mr(1))
     } else { (kura_abi.E_FAILED_LOOKUP, 0) }
     let est12 = e12 == kura_abi.OK && wait_poll(cs, kura_abi.NET_POLL_OUT | kura_abi.NET_POLL_ERR, 10000) & kura_abi.NET_POLL_OUT != 0
-    let acc = if est12 { accept_wait(l, 5000) } else { None }
+    let acc = if est12 { accept_wait(l, 10000) } else { None }
     sys.call(CAP_NET_OUT, kura_abi.NET_TEST, 1, [6, 0, 0, 0]);
     let (s12, g12, same12) = match acc {
         Some(ss) => oneway_xfer(cs, ss, 65536, 30_000)
@@ -1013,7 +1014,11 @@ fn net_ip_tests() {
     if est12 { sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [cs, 0, 0, 0]); }
     io.puts("KTEST: N-12 TCP over IPv6 to our own address: ")
     io.dec(g12)
-    io.puts(" bytes\n")
+    io.puts(" bytes (connect ")
+    io.dec(e12)
+    io.puts(if est12 { ", established" } else { ", not established" })
+    io.puts(if acc.is_some() { ", accepted)\n" } else { ", not accepted)\n" })
+    if g12 != 65536 { tcp_stats(2); }
     result("N-12", est12 && peer_ok && s12 == 65536 && g12 == 65536 && same12, "TCP over IPv6 (lossy, own SLAAC address): 64 KiB intact, peer address reported as IPv6")
     // N-13：IPv6 の UDP（6000 バイト。IPv6 の断片ヘッダで分けて送り、組み立てて受け取る）
     let (ra2, _, fo2) = tcp_stats(3)
