@@ -216,6 +216,15 @@ pub fn mount() -> bool {
         mkfs(nb)
         formatted = true
     }
+    // 各領域の位置が mkfs の作る形と合わなければ、壊れたディスクとしてマウントしない（作り直してデータを消すこともしない）。
+    // 位置をそのまま信じると、inode 表やビットマップの計算が桁あふれしたり、ディスクの外を指したりする（covfuzz で見つけた）
+    let bm = (nb + 32767) / 32768
+    let ni = rd64(0, 24)
+    if rd64(0, 32) != 1 || rd64(0, 40) != bm || ni < 2 || ni > 1 << 20 || ni % (BS / ISIZE) != 0 || rd64(0, 48) != 1 + bm ||
+       rd64(0, 56) != ni * ISIZE / BS || rd64(0, 64) != 1 + bm + ni * ISIZE / BS || rd64(0, 64) >= nb {
+        io.puts("fs: /data: the superblock is damaged; not mounted\n")
+        return false
+    }
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         NBLOCKS = rd64(0, 16)
@@ -345,7 +354,11 @@ fn ino_off(i: u64) -> u64 { (i * ISIZE) % BS }
 
 // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
 pub fn itype(i: u64) -> u64 { if i == 0 || i >= unsafe { NINODES } { 0 } else { rd32(ino_blk(i), ino_off(i)) } }
-pub fn isize(i: u64) -> u64 { rd64(ino_blk(i), ino_off(i) + 8) }
+/// 大きさ。壊れたディスクの MAX_FILE を超える値は MAX_FILE とみなす（ディレクトリを 2^64 バイト走査し続けないように。covfuzz で見つけた）
+pub fn isize(i: u64) -> u64 {
+    let s = rd64(ino_blk(i), ino_off(i) + 8)
+    if s > MAX_FILE { MAX_FILE } else { s }
+}
 pub fn imtime(i: u64) -> u64 { rd64(ino_blk(i), ino_off(i) + 16) }
 fn set_size(i: u64, s: u64) {
     wr64(ino_blk(i), ino_off(i) + 8, s)
@@ -372,12 +385,20 @@ fn alloc_inode(t: u64) -> u64 {
     0
 }
 
+/// ディスクから読んだブロック番号がデータ領域を指しているか。壊れたディスクの、管理領域（スーパーブロック・ビットマップ・
+/// inode 表）やディスクの外を指す番号は穴（0）とみなす：ファイルへの書込みで管理領域を上書きしたり、読めないブロックを
+/// 何度も読みに行ったりしないように（covfuzz で見つけた）
+fn data_block(x: u64) -> u64 {
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    if x >= unsafe { DATA_START } && x < unsafe { NBLOCKS } { x } else { 0 }
+}
+
 /// ファイルの idx 番目のブロック（alloc なら必要に応じて作る。なければ 0）
 fn bmap(i: u64, idx: u64, alloc: bool) -> u64 {
     let b = ino_blk(i)
     let o = ino_off(i)
     if idx < NDIRECT {
-        let mut x = rd32(b, o + 24 + idx * 4)
+        let mut x = data_block(rd32(b, o + 24 + idx * 4))
         if x == 0 && alloc {
             x = alloc_block()
             if x != 0 { wr32(b, o + 24 + idx * 4, x) }
@@ -386,14 +407,14 @@ fn bmap(i: u64, idx: u64, alloc: bool) -> u64 {
     }
     let k = idx - NDIRECT
     if k >= PER_IND { return 0 }
-    let mut ind = rd32(b, o + 104)
+    let mut ind = data_block(rd32(b, o + 104))
     if ind == 0 {
         if !alloc { return 0 }
         ind = alloc_block()
         if ind == 0 { return 0 }
         wr32(b, o + 104, ind)
     }
-    let mut x = rd32(ind, k * 4)
+    let mut x = data_block(rd32(ind, k * 4))
     if x == 0 && alloc {
         x = alloc_block()
         if x != 0 { wr32(ind, k * 4, x) }
@@ -414,15 +435,15 @@ pub fn truncate(i: u64, size: u64) -> u64 {
             if x != 0 {
                 free_block(x)
                 if idx < NDIRECT { wr32(ino_blk(i), ino_off(i) + 24 + idx * 4, 0) } else {
-                    let ind = rd32(ino_blk(i), ino_off(i) + 104)
-                    wr32(ind, (idx - NDIRECT) * 4, 0)
+                    let ind = data_block(rd32(ino_blk(i), ino_off(i) + 104))
+                    if ind != 0 { wr32(ind, (idx - NDIRECT) * 4, 0) }
                 }
             }
             idx += 1
         }
         if keep <= NDIRECT {
             let ind = rd32(ino_blk(i), ino_off(i) + 104)
-            if ind != 0 { free_block(ind); wr32(ino_blk(i), ino_off(i) + 104, 0) }
+            if ind != 0 { free_block(data_block(ind)); wr32(ino_blk(i), ino_off(i) + 104, 0) }
         }
         // 残る最後のブロックの、新しい末尾より後ろを 0 にする（後で伸ばしたときに古いデータが見えないように）
         if size % BS != 0 {
@@ -553,8 +574,9 @@ pub fn dir_entry(d: u64, idx: u64, name: &mut [64]u8) -> Option[(u64, u64)] {
                 if seen == idx {
                     let l = rd8(x, o + 4)
                     let mut k: u64 = 0
-                    while k < l && k < 56 { name[k as usize] = rd8(x, o + 8 + k) as u8; k += 1 }
-                    return Some((ino, l))
+                    while k < l && k < NAME_MAX { name[k as usize] = rd8(x, o + 8 + k) as u8; k += 1 }
+                    // 壊れたディスクの名前の長さ（56 を超える）は、読んだ分（56 まで）に切り詰める（covfuzz で見つけた）
+                    return Some((ino, k))
                 }
                 seen += 1
             }

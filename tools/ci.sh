@@ -2,7 +2,8 @@
 # Kura の CI（NR-03）。GitHub Actions（.github/workflows/ci.yml）と手元の両方で同じものを動かす。
 #   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号。ファジング 3 種を含む）、カーネルに間接分岐がないことの検査と unsafe の監査
 #   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・TPM の封印と巻き戻し・ブートローダの更新・nginx・1 コア・2 コア）
-#   tools/ci.sh fuzz         QEMU でのファジング（カーネル・IPC・サーバと Linux 互換レイヤ）
+#   tools/ci.sh fuzz         QEMU でのファジング（カーネル・IPC・サーバと Linux 互換レイヤ）と、ホストでのカバレッジに導かれたファジング
+#                            （tools/covfuzz.py：パケットとディスクの形式。被験物ごとに KURA_COVFUZZ_SECS 秒、既定 60）
 #   tools/ci.sh all          全部
 # Tsurugi コンパイラは環境変数 TSR、PATH の tsr、../tsurugi/target/release/tsr の順に探す（tools/kura.py と同じ）。
 set -euo pipefail
@@ -56,6 +57,7 @@ integration() {
 
 fuzz() {
     python3 tools/kura.py test-fuzz
+    python3 tools/covfuzz.py ci "${KURA_COVFUZZ_SECS:-60}"
 }
 
 case "${1:-all}" in

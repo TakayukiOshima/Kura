@@ -53,8 +53,11 @@ jobs:
         with: { path: kura }
       - uses: ./kura/.github/actions/setup
         with: { tsurugi-token: "${{ secrets.TSURUGI_TOKEN }}" }
-      - name: fuzz (nightly runs it 3 times with fresh seeds)
+      - name: fuzz (nightly runs it 3 times with fresh seeds, and the coverage-guided fuzzers for 10 minutes each)
         run: |
           n=1
-          if [ "${{ github.event_name }}" = schedule ]; then n=3; fi
-          for i in $(seq "$n"); do kura/tools/ci.sh fuzz; done
+          if [ "${{ github.event_name }}" = schedule ]; then n=3; export KURA_COVFUZZ_SECS=600; fi
+          for i in $(seq "$n"); do KURA_COVFUZZ_SEED=$i kura/tools/ci.sh fuzz; done
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: covfuzz-crashes, path: "kura/target/covfuzz/*/crashes", if-no-files-found: ignore }
