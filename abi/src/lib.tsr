@@ -407,6 +407,8 @@ pub const TPM_STATUS: u64 = 0x803
 pub const TPM_BADGE_COUNTER: u64 = 1
 /// TPM_STATUS の MR1 に TPM サーバが加える旗：封印した鍵を PolicyPCR で読もうとして TPM に拒まれた（PCR 8 が閉じている）
 pub const TPM_SEALED_CLOSED: u64 = 0x100
+/// TPM_STATUS の MR1 に TPM サーバが加える旗：TPM が所有者とロックアウトの認可が設定済みと答えた（空の認可では Kura の NV を消せない）
+pub const TPM_OWNER_LOCKED: u64 = 0x1000
 pub const ROOT_EXIT: u64 = 0x600
 /// root task への問い合わせ：サーバの再起動回数（結合テスト T-05 用）
 pub const ROOT_STATUS: u64 = 0x601

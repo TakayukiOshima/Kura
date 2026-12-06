@@ -535,7 +535,8 @@ fn tpm_tests() {
         io.puts("KTEST: TPM-1 SKIP no TPM (KURA_TPM=0)\n")
         return
     }
-    let want = boot.TPM_PRESENT | boot.TPM_MEASURED | boot.TPM_KEY_SEALED | boot.TPM_VERSION_CHECKED | boot.TPM_DISK_COUNTER | boot.TPM_CAPPED | kura_abi.TPM_SEALED_CLOSED
+    let want = boot.TPM_PRESENT | boot.TPM_MEASURED | boot.TPM_KEY_SEALED | boot.TPM_VERSION_CHECKED | boot.TPM_DISK_COUNTER | boot.TPM_CAPPED
+        | kura_abi.TPM_SEALED_CLOSED | boot.TPM_OWNER_AUTH | kura_abi.TPM_OWNER_LOCKED
     io.puts("KTEST: TPM-1 flags ")
     io.hex(flags)
     io.puts(", commands ")
@@ -543,7 +544,7 @@ fn tpm_tests() {
     io.puts(", failures ")
     io.dec(st.mr(3))
     io.puts("\n")
-    result("TPM-1", flags & want == want && st.mr(3) == 0, "images measured, machine key sealed in the TPM, version checked, sealed secrets closed after the boot loader")
+    result("TPM-1", flags & want == want && st.mr(3) == 0, "images measured, machine key sealed in the TPM, version checked, sealed secrets closed after the boot loader, owner authorization set")
     // PCR 9：tools/kura.py がカーネル・initrd・署名ファイルのハッシュから同じ値を計算して比べる
     let p = sys.call(CAP_TPM, kura_abi.TPM_PCR_READ, 1, [9, 0, 0, 0])
     let ok = p.err() == kura_abi.OK && p.mr(0) == kura_abi.OK && p.mr(1) == 32

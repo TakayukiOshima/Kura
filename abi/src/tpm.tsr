@@ -2,7 +2,9 @@
 //! （SubmitCommand）で、TPM サーバ（servers/tpm）は TIS のレジスタ（FIFO）で送る。数値はすべて big endian。
 //! 使うコマンド：PCR_Read、NV_DefineSpace・NV_ReadPublic・NV_Read・NV_Write・NV_WriteLock・NV_Increment、
 //! StartAuthSession（ポリシーのセッション）・PolicyPCR・FlushContext、GetRandom。
-//! 認可はパスワードのセッション（空のパスワード）か、PolicyPCR を満たしたポリシーのセッション。
+//! 認可はパスワードのセッション（空のパスワードか、所有者の認可の値）か、PolicyPCR を満たしたポリシーのセッション。
+//! 所有者・ロックアウトの階層の認可（HierarchyChangeAuth）はブートローダが機械の秘密から導いた値にする：
+//! Kura の NV（封印した鍵・版の記録・カウンタ）を作る・消す・書くのは、機械の秘密を持つブートローダだけになる。
 
 pub const ALG_SHA256: u64 = 0x000B
 pub const ALG_NULL: u64 = 0x0010
@@ -11,6 +13,7 @@ pub const ST_NO_SESSIONS: u64 = 0x8001
 pub const ST_SESSIONS: u64 = 0x8002
 
 pub const CC_NV_UNDEFINE_SPACE: u64 = 0x122
+pub const CC_HIERARCHY_CHANGE_AUTH: u64 = 0x129
 pub const CC_NV_DEFINE_SPACE: u64 = 0x12A
 pub const CC_NV_INCREMENT: u64 = 0x134
 pub const CC_NV_WRITE: u64 = 0x137
@@ -19,12 +22,14 @@ pub const CC_NV_READ: u64 = 0x14E
 pub const CC_FLUSH_CONTEXT: u64 = 0x165
 pub const CC_NV_READ_PUBLIC: u64 = 0x169
 pub const CC_START_AUTH_SESSION: u64 = 0x176
+pub const CC_GET_CAPABILITY: u64 = 0x17A
 pub const CC_GET_RANDOM: u64 = 0x17B
 pub const CC_PCR_READ: u64 = 0x17E
 pub const CC_POLICY_PCR: u64 = 0x17F
 
 pub const RH_OWNER: u64 = 0x4000_0001
 pub const RH_NULL: u64 = 0x4000_0007
+pub const RH_LOCKOUT: u64 = 0x4000_000A
 pub const RS_PW: u64 = 0x4000_0009
 
 /// TPM_RC の値（形式 1 のエラーはパラメータの番号などのビットを含むので、比べるときは rc_base を使う）
@@ -35,11 +40,21 @@ pub const RC_NV_UNINITIALIZED: u64 = 0x14A
 pub const RC_NV_DEFINED: u64 = 0x14C
 pub const RC_NV_LOCKED: u64 = 0x148
 pub const RC_NV_AUTHORIZATION: u64 = 0x149
+pub const RC_BAD_AUTH: u64 = 0x0A2
+pub const RC_AUTH_FAIL: u64 = 0x08E
+
+// ---------------- GetCapability ----------------
+pub const CAP_TPM_PROPERTIES: u64 = 6
+pub const PT_PERMANENT: u64 = 0x200
+/// TPMA_PERMANENT：所有者の認可が設定済み・ロックアウトの認可が設定済み
+pub const PERM_OWNER_AUTH_SET: u64 = 1
+pub const PERM_LOCKOUT_AUTH_SET: u64 = 4
 
 /// rc の種類（形式 1 なら下位 6 ビットに 0x080 を足したもの、そうでなければ下位 12 ビット）
 pub fn rc_base(rc: u64) -> u64 { if rc & 0x080 != 0 { (rc & 0x3F) | 0x080 } else { rc & 0xFFF } }
 
 // ---------------- NV の属性（TPMA_NV） ----------------
+pub const NV_OWNERWRITE: u64 = 1 << 1
 pub const NV_AUTHWRITE: u64 = 1 << 2
 pub const NV_POLICYWRITE: u64 = 1 << 3
 pub const NV_COUNTER: u64 = 1 << 4
@@ -50,9 +65,12 @@ pub const NV_NO_DA: u64 = 1 << 25
 pub const NV_WRITTEN: u64 = 1 << 29
 
 // ---------------- Kura が使う NV の番号（所有者の範囲 0x0180_0000〜） ----------------
-/// 機械の秘密（32 バイト）。PolicyPCR で読み書きし、書いた後は書込みを永久に禁止する（封印、SR-07）
+/// 機械の秘密（32 バイト）の置き場 A。PolicyPCR で読み、書くのは所有者の認可で。書いた後は書込みを永久に禁止する（封印、SR-07）
 pub const NV_MACHINE_KEY: u64 = 0x0180_4B00
-/// 起動したイメージの版の最大値（8 バイト）。同じ PolicyPCR（ブートローダの中でだけ満たせる）で読み書きする
+/// 機械の秘密の置き場 B（ブートローダの更新のとき、新しいブートローダの PCR 4 の予測値で封印し直す先。A と交互に使う）
+pub const NV_MACHINE_KEY_B: u64 = 0x0180_4B03
+pub const NV_KEY_SLOTS: [2]u64 = [NV_MACHINE_KEY, NV_MACHINE_KEY_B]
+/// 起動したイメージの版の最大値（8 バイト）。誰でも読め（空の authValue）、書くのは所有者の認可で（ブートローダだけ）
 pub const NV_IMAGE_VERSION: u64 = 0x0180_4B01
 /// /data のディスクの単調カウンタ（ブロックサーバが TPM サーバを通して進める。ディスク全体の差戻しの検知）
 pub const NV_DISK_COUNTER: u64 = 0x0180_4B02
@@ -92,6 +110,8 @@ impl Buf {
     pub fn as_slice(&self) -> &[]u8 { &self.b[0..self.n] }
     /// パスワードのセッション（空のパスワード）1 つの認可の領域
     pub fn auth_pw(&mut self) { self.u32(9); self.u32(RS_PW); self.u16(0); self.u8(1); self.u16(0) }
+    /// パスワードのセッション（パスワード pw）1 つの認可の領域
+    pub fn auth_pw_with(&mut self, pw: &[]u8) { self.u32(9 + pw.len() as u64); self.u32(RS_PW); self.u16(0); self.u8(1); self.tpm2b(pw) }
     /// ポリシーのセッション s 1 つの認可の領域（HMAC なし、セッションは続ける）
     pub fn auth_policy(&mut self, s: u64) { self.u32(9); self.u32(s); self.u16(0); self.u8(1); self.u16(0) }
     /// TPML_PCR_SELECTION（SHA-256 の 1 バンク、PCR 0〜23）
@@ -113,11 +133,11 @@ pub fn get_random(c: &mut Buf, n: u64) { c.header(ST_NO_SESSIONS, CC_GET_RANDOM)
 
 pub fn nv_read_public(c: &mut Buf, index: u64) { c.header(ST_NO_SESSIONS, CC_NV_READ_PUBLIC); c.u32(index); c.finish() }
 
-/// 所有者の階層（空のパスワード）で NV を作る。auth は空、policy は 32 バイトか空
-pub fn nv_define(c: &mut Buf, index: u64, attrs: u64, policy: &[]u8, size: u64) {
+/// 所有者の階層（認可 owner、空なら空のパスワード）で NV を作る。NV の auth は空、policy は 32 バイトか空
+pub fn nv_define(c: &mut Buf, owner: &[]u8, index: u64, attrs: u64, policy: &[]u8, size: u64) {
     c.header(ST_SESSIONS, CC_NV_DEFINE_SPACE)
     c.u32(RH_OWNER)
-    c.auth_pw()
+    c.auth_pw_with(owner)
     c.u16(0)
     // TPM2B_NV_PUBLIC：nvIndex(4) nameAlg(2) attributes(4) authPolicy(2 + n) dataSize(2)
     c.u16(4 + 2 + 4 + 2 + policy.len() as u64 + 2)
@@ -126,6 +146,53 @@ pub fn nv_define(c: &mut Buf, index: u64, attrs: u64, policy: &[]u8, size: u64) 
     c.u32(attrs)
     c.tpm2b(policy)
     c.u16(size)
+    c.finish()
+}
+
+/// 所有者の認可で NV を消す
+pub fn nv_undefine(c: &mut Buf, owner: &[]u8, index: u64) {
+    c.header(ST_SESSIONS, CC_NV_UNDEFINE_SPACE)
+    c.u32(RH_OWNER)
+    c.u32(index)
+    c.auth_pw_with(owner)
+    c.finish()
+}
+
+/// 所有者の認可で NV に書く（TPMA_NV_OWNERWRITE の NV）
+pub fn nv_write_owner(c: &mut Buf, owner: &[]u8, index: u64, data: &[]u8, offset: u64) {
+    c.header(ST_SESSIONS, CC_NV_WRITE)
+    c.u32(RH_OWNER)
+    c.u32(index)
+    c.auth_pw_with(owner)
+    c.tpm2b(data)
+    c.u16(offset)
+    c.finish()
+}
+
+/// 所有者の認可で NV の書込みを禁止する（TPMA_NV_WRITEDEFINE なら永久に）
+pub fn nv_write_lock_owner(c: &mut Buf, owner: &[]u8, index: u64) {
+    c.header(ST_SESSIONS, CC_NV_WRITE_LOCK)
+    c.u32(RH_OWNER)
+    c.u32(index)
+    c.auth_pw_with(owner)
+    c.finish()
+}
+
+/// 階層（RH_OWNER・RH_LOCKOUT）の認可の値を cur から new に変える
+pub fn hierarchy_change_auth(c: &mut Buf, hierarchy: u64, cur: &[]u8, new: &[]u8) {
+    c.header(ST_SESSIONS, CC_HIERARCHY_CHANGE_AUTH)
+    c.u32(hierarchy)
+    c.auth_pw_with(cur)
+    c.tpm2b(new)
+    c.finish()
+}
+
+/// TPM の性質を 1 つ読む（TPM_CAP_TPM_PROPERTIES）
+pub fn get_property(c: &mut Buf, property: u64) {
+    c.header(ST_NO_SESSIONS, CC_GET_CAPABILITY)
+    c.u32(CAP_TPM_PROPERTIES)
+    c.u32(property)
+    c.u32(1)
     c.finish()
 }
 
@@ -243,6 +310,12 @@ pub fn nv_public_attrs(r: &[]u8) -> Option[u64] {
     Some(be(r, 10 + 2 + 4 + 2, 4))
 }
 
+/// GetCapability（性質 1 つ）の応答の値：moreData(1) capability(4) count(4) property(4) value(4)
+pub fn property_value(r: &[]u8, property: u64) -> Option[u64] {
+    if rc(r) != 0 || r.len() < 27 || be(r, 11, 4) != CAP_TPM_PROPERTIES || be(r, 15, 4) < 1 || be(r, 19, 4) != property { return None }
+    Some(be(r, 23, 4))
+}
+
 /// GetRandom の応答の乱数（TPM2B）の位置と長さ
 pub fn random_data(r: &[]u8) -> Option[(usize, usize)] {
     if rc(r) != 0 { return None }
@@ -265,7 +338,8 @@ fn build_pcr_read() {
 fn build_nv_define_and_parse() {
     let mut c = Buf.new()
     let pol: [32]u8 = [7; 32]
-    nv_define(&mut c, NV_MACHINE_KEY, NV_POLICYREAD | NV_POLICYWRITE, &pol, 32)
+    let e: [0]u8 = []
+    nv_define(&mut c, &e, NV_MACHINE_KEY, NV_POLICYREAD | NV_POLICYWRITE, &pol, 32)
     // ヘッダ 10 + ハンドル 4 + 認可 13 + auth 2 + 公開情報 2 + 46
     assert(c.n == 10 + 4 + 13 + 2 + 2 + 46)
     assert(be(c.as_slice(), 2, 4) == c.n as u64)
@@ -280,4 +354,18 @@ fn build_nv_define_and_parse() {
     assert(rc_base(0x18B) == RC_HANDLE)
     assert(rc_base(0x14C) == RC_NV_DEFINED)
     assert(pcr_mask(&SEAL_PCRS) == 0x195)
+}
+
+@test
+fn build_owner_auth_commands() {
+    let mut c = Buf.new()
+    let pw: [32]u8 = [9; 32]
+    hierarchy_change_auth(&mut c, RH_OWNER, &pw, &pw)
+    // ヘッダ 10 + ハンドル 4 + 認可の大きさ 4 + 認可 (9 + 32) + newAuth (2 + 32)
+    assert(c.n == 10 + 4 + 4 + 9 + 32 + 2 + 32)
+    assert(be(c.as_slice(), 14, 4) == 9 + 32)
+    nv_write_owner(&mut c, &pw, NV_IMAGE_VERSION, &pw[0..8], 0)
+    assert(be(c.as_slice(), 10, 4) == RH_OWNER && be(c.as_slice(), 14, 4) == NV_IMAGE_VERSION)
+    let resp: [27]u8 = [0x80, 0x01, 0, 0, 0, 27, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 0, 5]
+    assert(match property_value(&resp, PT_PERMANENT) { Some(v) => v == 5, None => false })
 }

@@ -246,7 +246,9 @@ extern "C" fn _start(info: u64) -> ! {
                     let avail = if pos < f.len { f.len - pos } else { 0 }
                     let n = if avail < want { avail } else { want }
                     let img = initrd()
-                    sys.put_bytes(&img[(f.off + pos) as usize..(f.off + pos + n) as usize])
+                    // A read at or past the end returns nothing (pos can be any value, so it is not added to the offset).
+                    let start = if n == 0 { f.off } else { f.off + pos }
+                    sys.put_bytes(&img[start as usize..(start + n) as usize])
                     len = sys.words_for(n)
                     [kura_abi.OK, n, 0, 0]
                 } else if h(x).kind == H_FILE {
