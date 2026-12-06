@@ -686,7 +686,13 @@ def pcr9_check(out):
         pcr = hashlib.sha256(pcr + d).digest()
     if m.group(1) != pcr.hex():
         return ["TPM-CHECK: FAIL PCR 9 %s, expected %s" % (m.group(1), pcr.hex())]
-    return ["TPM-CHECK: PASS PCR 9 = SHA-256 chain of kernel.elf, initrd.img, boot.sig (%s..)" % pcr.hex()[:16]]
+    # PCR 4：ブートローダがイベントログから読んだ自分の計測値が、ホストで計算した Authenticode のハッシュと一致すること
+    # （ブートローダの更新では、この値で新しいブートローダの PCR 4 を予測する）
+    a = authenticode(open(os.path.join(BUILD, "esp", "EFI", "BOOT", "BOOTX64.EFI"), "rb").read()).hex()
+    m4 = re.search(r"measured in PCR 4 as ([0-9a-f]{64}) \(event log replays PCR 4\)", out)
+    if not m4 or m4.group(1) != a:
+        return ["TPM-CHECK: FAIL boot loader measurement in PCR 4 %s, Authenticode %s" % (m4.group(1) if m4 else "(none)", a)]
+    return ["TPM-CHECK: PASS PCR 9 = SHA-256 chain of kernel.elf, initrd.img, boot.sig (%s..); PCR 4 has the boot loader's Authenticode hash (%s..)" % (pcr.hex()[:16], a[:16])]
 
 
 def patch_loader():
