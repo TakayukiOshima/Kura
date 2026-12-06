@@ -27,7 +27,7 @@ fn slot_service(i: u64) -> u64 { 940 + i }
 /// サーバ i の Notification（自分では待ち、policy で許した他のサーバは signal できる）
 fn slot_ntfn(i: u64) -> u64 { 960 + i }
 /// サーバ i のオブジェクトを置くスロットの範囲（512 個ずつ）
-fn slot_base(i: u64) -> u64 { 1024 + 512 * i }
+fn slot_base(i: u64) -> u64 { 1024 + 1024 * i }
 const SCRATCH_VA: u64 = 0x0000_5000_0000_0000
 const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
 const STACK_PAGES: u64 = 16
@@ -122,7 +122,7 @@ impl Builder {
     fn take(&mut self) -> u64 {
         let s = self.next
         self.next += 1
-        if self.next > slot_base(self.id) + 512 { panic("server slot range exhausted") }
+        if self.next > slot_base(self.id) + 1024 { panic("server slot range exhausted") }
         s
     }
     fn make(&mut self, typ: u64, bits: u64) -> u64 {

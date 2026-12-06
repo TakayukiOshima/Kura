@@ -7,7 +7,7 @@
 UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W^X のページテーブル）
         └▶ kernel（特権モード：ケイパビリティ・IPC・スケジューラ・メモリ管理・割込み転送）
              └▶ root task ─ policy.toml に従って配布・起動・監視・再起動
-                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（/srv/www 読取専用・/data 読み書き）  ├ net（TCP/IP スタック・ソケットの権限）
+                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（/srv/www・/srv/etc 読取専用・/data 読み書き）  ├ net（TCP/IP スタック・ソケットの権限）
                   ├ blk（/data の暗号化・改ざん検知・ジャーナル）  ├ vblk（virtio-blk ドライバ）    ├ vnet（virtio-net ドライバ）├ keys（鍵の代行処理・乱数）├ drv（再起動の試験用）
                   ├ linux・httpd（Linux 互換レイヤ＋Linux の実行ファイル）      └ ktest（結合テスト）
 ```
@@ -55,6 +55,10 @@ python3 tools/kura.py test-tpm-seal
 python3 tools/kura.py test-rollback
 ```
 
+```bash
+python3 tools/kura.py test-nginx
+```
+
 `build` は全パッケージをビルドし、initrd（サーバの ELF・policy.toml・/srv/www）を作り、カーネルと initrd のハッシュに開発用の鍵で
 Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `keys/` に作られ、
 公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
@@ -75,6 +79,14 @@ TPM が鍵を出さない（ESP にファイルがあっても使わない）こ
 QEMU の終了後に `tools/kura.py` がディスクの中身をホストで読み、ゲストが書いたファイル（`/data/linux.txt`・`/data/ktest.bin`）と
 ブロックのビットマップの整合を確かめる（`DISK-CHECK: PASS`）。`test-persist` は同じディスクで 2 回起動し、1 回目に書いたファイルを 2 回目に読み返す。
 `run` はディスクを残す。
+
+`test-nginx` は本物の nginx 1.24.0 を動かす（T-12）。Ubuntu のアーカイブから上流の配布物（`nginx_1.24.0.orig.tar.gz`、nginx.org のものと同じ）を取り、
+SHA-256 を確かめてから musl-gcc で静的リンクする（`musl-tools` パッケージが要る。PCRE・zlib を使う rewrite と gzip は外す。結果は `build/nginx-linux-<設定のハッシュ>` に残し、次からは使い回す）。
+nginx は `httpd` サーバ（`linux.elf`）の中で `httpd-linux` の代わりに動き、`daemon off; master_process off;` の 1 プロセスで epoll と sendfile を使う。
+設定は署名済み initrd の `etc/`（`rootfs/etc/nginx.conf`、ファイルサーバの `/srv/etc`、公開しない）にあり、ポリシーで渡すのは 80 番の待受権と
+`/srv/www`・`/srv/etc` の読取・`/data` の読み書き（アクセスログ・pid・一時ファイル。badge 0x3007）だけ。ホストから index.html・256 KiB のファイル・
+同時 4 本・404・1 本の接続での 3 回の要求（keep-alive）・範囲の要求（206）を確かめ、ktest が `/data/nginx-access.log` に `GET /quit` が現れたのを見て
+Linux 互換レイヤに SIGTERM を頼み（`LINUX_SIGNAL`）、nginx が終了コード 0 で終わることを確かめる（`T-12-NGINX`）。
 
 ネットワークは QEMU のユーザネットワーク（10.0.2.0/24）と virtio-net（`disable-legacy=on,iommu_platform=on`）、IOMMU は QEMU の `intel-iommu`（VT-d）で、ホストの 127.0.0.1:18080（環境変数 `KURA_HTTP_PORT`）を
 ゲストの 80 番へ転送する。結合テストでは Linux の HTTP サーバ（`tests/linux/httpd.c`）が 80 番で待ち、`tools/kura.py` がホストから
@@ -107,7 +119,7 @@ tools/ci.sh fuzz
 - `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
-- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・1 コアと 2 コアの `test`。
+- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-nginx`・1 コアと 2 コアの `test`。
 - `fuzz`（`python3 tools/kura.py test-fuzz`）：QEMU の中でのファジング。ktest の代わりにファジング用のサーバ（`tests/fuzz`）を、hello-linux の代わりに `tests/linux/fuzz.c` を入れて起動する。
   - カーネル・IPC・サーバ：毎回、使い捨ての砂場（CNode・Untyped・各種オブジェクト・実際のファイル・ネットワーク・鍵・監査サーバへの送信権）を作り、
     被験スレッドに乱数の syscall（番号・ケイパビリティのアドレス・タグ・メッセージ・IPC バッファの中身）を呼ばせる。40 回の後、
@@ -136,7 +148,7 @@ Linux 互換レイヤの時刻の計算（nanosleep・poll・select・futex・se
 | `servers/net` | TCP/IP スタック：Ethernet・ARP・IPv4・ICMP・UDP・TCP・DHCP クライアント、ソケットの権限検査、ループバック | 1,597 |
 | `servers/vnet` | virtio-net ドライバ（virtio 1.0 の PCI、MSI-X、VIRTIO_F_ACCESS_PLATFORM、DMA 用メモリの共有でゼロコピー） | 145 |
 | `servers/vblk` | virtio-blk ドライバ（読み・書き・Flush、ファイルサーバとは DMA 用メモリの共有でデータを受け渡す） | 108 |
-| `servers/fs` | ファイルサーバ：/srv/www（署名済み initrd、読取専用）と /data（KuraFS：スーパーブロック・ビットマップ・inode・ディレクトリ、操作ごとにブロックサーバのトランザクション） | 993 |
+| `servers/fs` | ファイルサーバ：/srv/www と /srv/etc（署名済み initrd、読取専用）と /data（KuraFS：スーパーブロック・ビットマップ・inode・ディレクトリ、操作ごとにブロックサーバのトランザクション） | 993 |
 | `servers/blk` | ブロックサーバ：ブロックごとの ChaCha20 と HMAC-SHA256、メタデータのハッシュの一覧と HMAC 付きのヘッダ、ジャーナル（コミットの記録・起動時の書き直し） | 662 |
 | `servers/tpm` | TPM サーバ：TIS のドライバ、PCR の読取り、/data の単調カウンタ、封印した鍵が閉じていることの確認 | 228 |
 | `servers/` の他 | audit・keys・drv | 208 |
@@ -166,7 +178,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
-| T-12 | io_uring を使う nginx | 一部合格（nginx の代わりに Linux の静的実行ファイルで確認。`tests/linux/hello.c`：ファイル・ソケット・epoll・sendfile・io_uring の読取り・clone と futex。`tests/linux/httpd.c`：ホストからの HTTP 要求に virtio-net と TCP/IP スタック経由で答え、256 KiB のファイルを壊さずに返す（TCG で 約 300 KiB/s）。対象外の io_uring の操作は -ENOSYS となり監査に記録される） |
+| T-12 | io_uring を使う nginx | 合格（`test-nginx`：上流の nginx 1.24.0 を musl で静的リンクしたものが、ホストからの HTTP 要求に virtio-net と TCP/IP スタック経由で答え（静的ファイル・sendfile・keep-alive・範囲の要求・404）、/data にアクセスログを書き、SIGTERM で正しく終わる。上流の nginx は io_uring を使わず epoll を使うため、io_uring は次の静的実行ファイルで確かめる。`tests/linux/hello.c`：ファイル・ソケット・epoll・sendfile・io_uring の読取り・clone と futex。`tests/linux/httpd.c`：ホストからの HTTP 要求に virtio-net と TCP/IP スタック経由で答え、256 KiB のファイルを壊さずに返す（TCG で 約 300 KiB/s）。対象外の io_uring の操作は -ENOSYS となり監査に記録される） |
 | T-13 | 64 コア・2 NUMA ノード | 一部合格（4 コア・2 ノードで `test-numa`：全コアでスレッドが動き、各コアのカーネルデータとサーバのメモリがそのコアのノードにある。コア数は 8 まで確認） |
 | K-1 | ユーザのスレッドが CPU の入口の領域を読む（KPTI、SR-06） | 合格（カーネル専用の非公開のページは Not Present のフォールト（エラーコード 0x4）、入口のページは保護違反（0x5）。ユーザ用の表にカーネルの非公開のページがないことを確かめる） |
 
@@ -214,6 +226,7 @@ SMP の試験（FR-10）：
 | I-1 | ドライバにわざと DMA 用メモリの外（IOVA 0x1000_0000）を読む送信を渡させる（SR-03） | 合格（IOMMU が拒んでフォールトを記録。アドレスと数を root task 経由で確認。壊れたデバイスは N-7 の再起動で直る） |
 | N-7 | virtio-net ドライバの強制終了（T-05 の NIC 版） | 合格（root task が DMA を止めて再起動し、ドライバはデバイスを初期化し直す。TCP は再送で回復） |
 | T-12-HTTP | ホストからゲストの HTTP サーバへ（ポート転送） | 合格（`HOST-HTTP: PASS`） |
+| T-12-NGINX | 本物の nginx（`test-nginx`） | 合格（index.html・256 KiB（TCG で 約 300 KiB/s）・同時 4 本・404・keep-alive・206。アクセスログの行の数を ktest が /data で確かめ、SIGTERM で終了コード 0） |
 
 カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification・IOSpace（割当て・マップ・世代による古い Unmap の無視）など 11 件が合格。
 
@@ -237,8 +250,8 @@ SMP の試験（FR-10）：
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | △ | virtio-net（`servers/vnet`）と virtio-blk（`servers/vblk`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。virtio-console・NVMe・実機 NIC はない |
 | FR-23 | △ | TCP/IP スタック（`servers/net`、Tsurugi で新規に実装）：Ethernet・ARP・IPv4・ICMP・UDP・TCP・DHCP。ソケットは badge に結び付け、待受ポート・外への接続・UDP はポリシーで許可したものだけ。パケットフィルタは既定で全拒否。IPv6・マルチキュー・輻輳制御・SACK・ウィンドウスケール・IP の断片化はない。ゼロコピーはドライバとスタックの間（共有 DMA メモリ）まで |
-| FR-24 | △ | 改ざん検知付きの読取専用 FS（/srv/www、署名済み initrd）と、書き込める FS（/data、KuraFS：ファイル・ディレクトリ・作成・書込み・切り詰め・名前の変更・削除・fsync）。/data はブロックサーバが暗号化・改ざん検知し、操作ごとにジャーナルで原子的に書く。どのディレクトリに触れるか・書けるかは badge で決まる。tmpfs、パーミッション・所有者・ハードリンク・シンボリックリンクはない。ファイルは最大 約 4 MiB（直接 20 ＋ 間接 1,024 ブロック） |
-| FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 160 の syscall 番号を扱う（ファイル・ディレクトリ・TCP と UDP のソケット・sendmsg/recvmsg・epoll・poll/select・io_uring のサブセット・パイプ・socketpair・eventfd・mmap/brk/mprotect・clone（スレッド）・futex・シグナル（sigaction・sigprocmask・kill/tgkill・ハンドラとフレーム・rt_sigreturn・例外の SIGSEGV/SIGILL/SIGFPE・alarm/setitimer・pause/sigsuspend）・statx・chdir/getcwd・時刻・乱数・資格情報など。うち約 20 は権限・所有者の変更など受け付けて無視するもの）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。glibc / musl の動的リンクは未確認 |
+| FR-24 | △ | 改ざん検知付きの読取専用 FS（/srv/www と /srv/etc（アプリの設定、公開しない）、署名済み initrd）と、書き込める FS（/data、KuraFS：ファイル・ディレクトリ・作成・書込み・切り詰め・名前の変更・削除・fsync）。/data はブロックサーバが暗号化・改ざん検知し、操作ごとにジャーナルで原子的に書く。どのディレクトリに触れるか・書けるかは badge で決まる。tmpfs、パーミッション・所有者・ハードリンク・シンボリックリンクはない。ファイルは最大 約 4 MiB（直接 20 ＋ 間接 1,024 ブロック） |
+| FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 160 の syscall 番号を扱う（ファイル・ディレクトリ・TCP と UDP のソケット・sendmsg/recvmsg・epoll・poll/select・io_uring のサブセット・パイプ・socketpair・eventfd・mmap/brk/mprotect・clone（スレッド）・futex・シグナル（sigaction・sigprocmask・kill/tgkill・ハンドラとフレーム・rt_sigreturn・例外の SIGSEGV/SIGILL/SIGFPE・alarm/setitimer・pause/sigsuspend）・statx・chdir/getcwd・時刻・乱数・資格情報など。うち約 20 は権限・所有者の変更など受け付けて無視するもの）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。musl で静的リンクした nginx 1.24.0 が動く（`test-nginx`。nginx のために、待受中のソケットへの listen（backlog の変更）・送信バッファが一杯のときの sendfile の EAGAIN・root でない uid を直した）。glibc / musl の動的リンクは未確認 |
 | FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
 | FR-27 | △ | 監査ログの収集のみ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
@@ -296,7 +309,7 @@ SMP の試験（FR-10）：
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、PCID（KPTI の CR3 切替えでの TLB の消去を避ける）と Spectre v2 の対策、IOMMU の割込みの再マップ・AMD-Vi・非コヒーレントな VT-d 装置への対応、
 TPM の所有者の認可の設定と鍵の作り直し・TPM の測定ログ（イベントログ）を使った遠隔証明、UEFI Secure Boot、大きなファイル、TCP の輻輳制御・SACK・ウィンドウスケール・IPv6・マルチキュー、アプリとネットワークサーバの間の共有リング（ゼロコピーの完成）、
-Linux 互換（nginx の実測による syscall の確定、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、Isabelle/HOL・Coq による証明、カバレッジに導かれたファジング（ネットワークのパケット・ディスクの形式）、実機での性能測定。
+Linux 互換（nginx の master・worker の構成（fork）、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、Isabelle/HOL・Coq による証明、カバレッジに導かれたファジング（ネットワークのパケット・ディスクの形式）、実機での性能測定。
 
 ## 履歴
 

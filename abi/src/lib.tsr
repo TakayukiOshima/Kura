@@ -352,8 +352,12 @@ pub const FS_O_EXCL: u64 = 8
 pub const FS_O_DIR: u64 = 16
 pub const FS_DIR_WWW: u64 = 1
 pub const FS_DIR_DATA: u64 = 2
+/// /srv/etc：署名済み initrd の etc/（アプリの設定ファイル、読取専用）
+pub const FS_DIR_ETC: u64 = 4
 /// Linux 互換レイヤへの問い合わせ：アプリの状態（MR1 = 1 なら終了済み、MR2 = 終了コード）
 pub const LINUX_STATUS: u64 = 0x800
+/// Linux 互換レイヤへの依頼：アプリ（プロセス）にシグナル MR0 を送る（SIGTERM で nginx などを正しく止める）
+pub const LINUX_SIGNAL: u64 = 0x801
 pub const KEYS_SIGN: u64 = 0x300
 pub const KEYS_RANDOM: u64 = 0x301
 /// ストレージの鍵（機械の秘密から導いた 32 バイト、IPC バッファ）。KEYS_BADGE_STORAGE を持つ相手（ブロックサーバ）だけ

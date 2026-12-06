@@ -1,5 +1,6 @@
 //! ファイルサーバ（基本設計書 7.3、FR-24）。2 つの公開ディレクトリを持つ：
 //!   /srv/www  署名済み initrd の www/ 以下（読取専用、改ざん検知はローダの署名検証）
+//!   /srv/etc  署名済み initrd の etc/ 以下（読取専用、アプリの設定ファイル。公開はしない）
 //!   /data     virtio-blk のディスクの上の KuraFS（読み書き、servers/fs/src/kfs.tsr）
 //! どちらを使えるかは Endpoint の badge で決まる（下位 12 ビット：公開ディレクトリのビット、ビット 12：読取、ビット 13：書込、9.1）。
 //! パスを正規化した結果が許された公開ディレクトリの外に出れば PermissionDenied を返し、監査に記録する（T-07）。
@@ -16,6 +17,11 @@ fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 const WWW: &str = "/srv/www"
 const WWW_PREFIX: &str = "www/"
 const DATA: &str = "/data"
+const ETC: &str = "/srv/etc"
+const ETC_PREFIX: &str = "etc/"
+
+/// initrd の領域（AREA_WWW・AREA_ETC）の中のファイル名の接頭辞
+fn prefix(area: u64) -> &'static str { if area == AREA_ETC { ETC_PREFIX } else { WWW_PREFIX } }
 
 const H_FREE: u64 = 0
 const H_ROFILE: u64 = 1
@@ -95,6 +101,7 @@ fn under(p: &[]u8, d: &str) -> Option[usize] {
 const AREA_NONE: u64 = 0
 const AREA_WWW: u64 = 1
 const AREA_DATA: u64 = 2
+const AREA_ETC: u64 = 3
 
 /// 要求のパス（IPC バッファの from から n バイト）を正規化し、公開ディレクトリと相対パスに分ける。
 /// 許されていなければ PermissionDenied。戻り値は（エラー、領域、相対パスの開始、長さ）。正規化したパスは out
@@ -110,6 +117,12 @@ fn resolve(badge: u64, from: u64, n: u64, write: bool, out: &mut [256]u8) -> (u6
         match under(q, WWW) {
             // /srv/www は読取専用（署名済み initrd）
             Some(s) => return (if write { kura_abi.E_PERMISSION_DENIED } else { kura_abi.OK }, AREA_WWW, s, k),
+            None => {}
+        }
+    }
+    if badge & kura_abi.FS_DIR_ETC != 0 {
+        match under(q, ETC) {
+            Some(s) => return (if write { kura_abi.E_PERMISSION_DENIED } else { kura_abi.OK }, AREA_ETC, s, k),
             None => {}
         }
     }
@@ -159,15 +172,16 @@ fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
     let (e, area, s, k) = resolve(badge, 0, n, write, &mut norm)
     if e != kura_abi.OK { return [e, 0, 0, 0] }
     let rel = &norm[s..k]
-    if area == AREA_WWW {
+    if area == AREA_WWW || area == AREA_ETC {
         if rel.len() == 0 {
-            return match new_handle(Handle { kind: H_WWWDIR, owner: badge, off: 0, len: 0, ino: 0, write: false }) {
+            // ディレクトリのハンドルの off は領域（ReadDir で接頭辞を選ぶ）
+            return match new_handle(Handle { kind: H_WWWDIR, owner: badge, off: area, len: 0, ino: 0, write: false }) {
                 Some(x) => [kura_abi.OK, x, 0, kfs.T_DIR]
                 None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
             }
         }
         if flags & kura_abi.FS_O_DIR != 0 { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
-        let pre = WWW_PREFIX.as_bytes()
+        let pre = prefix(area).as_bytes()
         if pre.len() + rel.len() > 47 { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
         let mut name: [64]u8 = [0; 64]
         let mut j: usize = 0
@@ -210,7 +224,7 @@ fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
 
 @export
 extern "C" fn _start(info: u64) -> ! {
-    io.puts("fs: started (/srv/www read-only from the signed initrd, /data read-write through the block server)\n")
+    io.puts("fs: started (/srv/www and /srv/etc read-only from the signed initrd, /data read-write through the block server)\n")
     if server.info().policy_caps == 0 || server.info().shm_pages < kura_abi.BLKDRV_DMA_PAGES || !kfs.mount() {
         io.puts("fs: /data is not available (no block device)\n")
     }
@@ -271,10 +285,11 @@ extern "C" fn _start(info: u64) -> ! {
                 let idx = r.mr(0)
                 let x = r.mr(1)
                 if !owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if h(x).kind == H_WWWDIR {
-                    // initrd の www/ の idx 番目のファイル
+                    // initrd の www/（または etc/）の idx 番目のファイル
                     let img = initrd()
                     let cnt = boot.initrd_count(img)
-                    let pre = WWW_PREFIX.as_bytes()
+                    let pfx = prefix(h(x).off)
+                    let pre = pfx.as_bytes()
                     let mut seen: u64 = 0
                     let mut res: [4]u64 = [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
                     let mut i: usize = 0
@@ -282,7 +297,7 @@ extern "C" fn _start(info: u64) -> ! {
                         match boot.initrd_entry(img, i) {
                             Some((nl, _, flen)) => {
                                 let e = 16 + i * 64
-                                if nl > pre.len() && starts_with(&img[e..e + nl], WWW_PREFIX) {
+                                if nl > pre.len() && starts_with(&img[e..e + nl], pfx) {
                                     if seen == idx {
                                         sys.put_bytes(&img[e + pre.len()..e + nl])
                                         len = sys.words_for((nl - pre.len()) as u64)

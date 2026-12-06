@@ -469,16 +469,34 @@ extern "C" fn _start(info: u64) -> ! {
     fs_tests()
     net_tests()
 
-    // T-12（HTTP）：Linux の HTTP サーバが、ホストからの要求（TCP/IP スタック経由）に答えて終了する（最大 300 秒）
+    // T-12（HTTP）：Linux の HTTP サーバが、ホストからの要求（TCP/IP スタック経由）に答えて終了する（最大 300 秒）。
+    // nginx（tools/kura.py test-nginx）は自分では終わらないため、/data のアクセスログに "GET /quit" が現れたら SIGTERM で止める
     let th = sys.time_ns()
     let mut hs: [4]u64 = [0; 4]
+    let mut term = false
+    let mut log: (u64, bool) = (0, false)
     while sys.time_ns() - th < 300_000_000_000 {
         let q = sys.call_timeout(CAP_HTTPD, kura_abi.LINUX_STATUS, 1, [0; 4], 1_000_000_000)
         hs = [q.err(), q.mr(0), q.mr(1), q.mr(2)]
         if hs[0] == kura_abi.OK && hs[2] == 1 { break }
+        if !term {
+            log = nginx_log()
+            if log.1 {
+                let k = sys.call_timeout(CAP_HTTPD, kura_abi.LINUX_SIGNAL, 1, [15, 0, 0, 0], 1_000_000_000)
+                term = true
+                io.puts("KTEST: T-12 nginx served ")
+                io.dec(log.0)
+                io.puts(" request(s) (access log in /data/nginx-access.log); sent SIGTERM: ")
+                io.hex(k.mr(0))
+                io.puts("\n")
+            }
+        }
         busy_ns(100_000_000)
     }
     result("T-12-HTTP", hs[0] == kura_abi.OK && hs[2] == 1 && hs[3] == 0, "Linux HTTP server answered host requests over TCP/IP (virtio-net) and exited")
+    if term {
+        result("T-12-NGINX", hs[2] == 1 && hs[3] == 0 && log.0 >= 8, "nginx served the host's requests, logged them to /data and exited cleanly on SIGTERM")
+    }
 
     tpm_tests()
 
@@ -577,6 +595,32 @@ fn fs_verify(h: u64, total: u64, mul: u64) -> bool {
         pos += r.mr(1)
     }
     pos == total
+}
+
+/// nginx のアクセスログ（/data/nginx-access.log）：行の数と、"GET /quit" があるか。ないなら (0, false)
+fn nginx_log() -> (u64, bool) {
+    let o = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/nginx-access.log", 0)
+    if o.mr(0) != kura_abi.OK { return (0, false) }
+    let h = o.mr(1)
+    let pat = "GET /quit ".as_bytes()
+    let mut lines: u64 = 0
+    let mut m: usize = 0
+    let mut quit = false
+    let mut pos: u64 = 0
+    loop {
+        let r = sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h, pos, 0, 900])
+        if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { break }
+        let mut k: u64 = 0
+        while k < r.mr(1) {
+            let b = sys.get_byte(k)
+            if b == 10 { lines += 1 }
+            if b == pat[m] { m += 1; if m == pat.len() { quit = true; m = 0 } } else { m = if b == pat[0] { 1 } else { 0 } }
+            k += 1
+        }
+        pos += r.mr(1)
+    }
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [h, 0, 0, 0]);
+    (lines, quit)
 }
 
 /// 書き込めるファイルシステムの試験（FR-24：/data、virtio-blk の上の KuraFS）
@@ -976,8 +1020,9 @@ fn smp_tests() {
     io.puts(" -> ")
     io.dec(r2)
     io.puts("\n")
-    // Unmap の時点で途中だった 1 回だけは終わりうる（そのスレッドが別のコアで横取りされていると、10 ms の後に終わることもある）
-    result("S-5", e == kura_abi.OK && r0 > 0 && r2 <= r0 + 1 && r1 <= r2 && rd(out + 8) == 77, "unmap is visible on the other core at once (TLB shootdown)")
+    // r0 は Unmap を呼ぶ前の値で、Unmap（別のコアへのシュートダウンを含む）が終わるまでの読みは正当に数えられる。
+    // 確かめるのは Unmap が戻った後に数が増えないこと：途中だった 1 回だけは終わりうる（横取りされていると 10 ms の後に終わることもある）
+    result("S-5", e == kura_abi.OK && r0 > 0 && r1 >= r0 && r2 <= r1 + 1 && rd(out + 8) == 77, "unmap is visible on the other core at once (TLB shootdown)")
 
     // S-6：別のコアで動いている最中のスレッドを、その Untyped ごと消す → メモリを再利用しても書き込まれない
     let u = slot()

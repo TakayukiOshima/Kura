@@ -231,12 +231,23 @@ fn continue_loop(now: u64) {
 }
 
 fn service_queries() {
-    // ktest などからのアプリの状態の問い合わせ（待たずに確かめる）
+    // ktest などからのアプリの状態の問い合わせ（待たずに確かめる）と、アプリへのシグナルの依頼
     let q = sys.nbrecv(server.S_SERVICE, server.S_REPLY)
-    if q.err() == kura_abi.OK {
+    if q.err() == kura_abi.OK && q.label() == kura_abi.LINUX_SIGNAL {
+        let s = q.mr(0)
+        // SAFETY: 互換レイヤは単一スレッド
+        let x = unsafe { st.EXITED }
+        if s == 0 || s > 64 { sys.reply(server.S_REPLY, 0, 1, [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0]); }
+        else if x { sys.reply(server.S_REPLY, 0, 1, [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]); }
+        else {
+            // SAFETY: 同上
+            unsafe { st.PROC_PENDING |= sig.bit(s) }
+            sys.reply(server.S_REPLY, 0, 1, [kura_abi.OK, 0, 0, 0]);
+        }
+    } else if q.err() == kura_abi.OK {
         // SAFETY: 互換レイヤは単一スレッド
         let (x, c) = unsafe { (st.EXITED, st.EXIT_CODE) }
-        sys.reply(server.S_REPLY, 0, 3, [kura_abi.OK, if x { 1 } else { 0 }, c, 0])
+        sys.reply(server.S_REPLY, 0, 3, [kura_abi.OK, if x { 1 } else { 0 }, c, 0]);
     }
 }
 
