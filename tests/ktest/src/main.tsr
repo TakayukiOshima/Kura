@@ -1020,8 +1020,9 @@ fn smp_tests() {
     io.puts(" -> ")
     io.dec(r2)
     io.puts("\n")
-    // Unmap の時点で途中だった 1 回だけは終わりうる（そのスレッドが別のコアで横取りされていると、10 ms の後に終わることもある）
-    result("S-5", e == kura_abi.OK && r0 > 0 && r2 <= r0 + 1 && r1 <= r2 && rd(out + 8) == 77, "unmap is visible on the other core at once (TLB shootdown)")
+    // r0 は Unmap を呼ぶ前の値で、Unmap（別のコアへのシュートダウンを含む）が終わるまでの読みは正当に数えられる。
+    // 確かめるのは Unmap が戻った後に数が増えないこと：途中だった 1 回だけは終わりうる（横取りされていると 10 ms の後に終わることもある）
+    result("S-5", e == kura_abi.OK && r0 > 0 && r1 >= r0 && r2 <= r1 + 1 && rd(out + 8) == 77, "unmap is visible on the other core at once (TLB shootdown)")
 
     // S-6：別のコアで動いている最中のスレッドを、その Untyped ごと消す → メモリを再利用しても書き込まれない
     let u = slot()
