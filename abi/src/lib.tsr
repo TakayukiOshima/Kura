@@ -360,6 +360,8 @@ pub const RING_TX_TAIL: u64 = 16
 pub const RING_TX_HEAD: u64 = 24
 /// 状態：相手が閉じた（読み終えたら EOF）・接続が壊れた・確立した
 pub const RING_FLAGS: u64 = 32
+/// ネットワークサーバが最後に書いたときのソケットの状態（NET_POLL の戻り値と同じビット）
+pub const RING_POLL: u64 = 40
 pub const RING_F_EOF: u64 = 1
 pub const RING_F_ERR: u64 = 2
 pub const RING_F_EST: u64 = 4

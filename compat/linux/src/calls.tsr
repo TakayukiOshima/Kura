@@ -7,6 +7,7 @@ use kura_linux.mem
 use kura_linux.st
 use kura_linux.st.{Fd, fd, F_NONE, F_CONSOLE, F_FILE, F_DIR, F_SOCK, F_LISTEN, F_STREAM, F_EPOLL, F_URING, F_UDP, F_PIPE, F_EVENTFD}
 use kura_linux.sig
+use kura_linux.ring
 use kura_libos.{io, sys, inv, server}
 use kura_abi
 
@@ -384,6 +385,9 @@ fn net1(label: u64, a: u64) -> sys.Regs { sys.call(CAP_NET, label, 2, [a, 0, 0, 
 
 /// ストリームから最大 n バイトを受け取る。データがなければ Err(EAGAIN)
 fn stream_recv(id: u64, dst: u64, n: u64) -> i64 {
+    if ring.has(id) {
+        return match ring.recv(CAP_NET, id, dst, n) { Ok(g) => g as i64, Err(true) => -ECONNRESET, Err(false) => -EAGAIN }
+    }
     let want = if n > sys.BYTES_MAX { sys.BYTES_MAX } else { n }
     let r = sys.call(CAP_NET, kura_abi.NET_RECV, 2, [id, want, 0, 0])
     let e = r.mr(0)
@@ -398,6 +402,9 @@ fn stream_recv(id: u64, dst: u64, n: u64) -> i64 {
 
 /// ストリームへ送る（バッファが埋まったらそこまで）
 fn stream_send(id: u64, src: u64, n: u64) -> i64 {
+    if ring.has(id) {
+        return match ring.send(CAP_NET, id, src, n) { Ok(w) => if w == 0 && n > 0 { -EAGAIN } else { w as i64 }, Err(_) => -EPIPE }
+    }
     let mut done: u64 = 0
     while done < n {
         let chunk = if n - done > sys.BYTES_MAX { sys.BYTES_MAX } else { n - done }
@@ -436,7 +443,10 @@ pub fn close(i: i64) -> i64 {
             // SAFETY: 互換レイヤは単一スレッド
             F_EVENTFD => unsafe { st.EVF_USED[(f.id as usize) % st.NEVF] = false }
             F_FILE | F_DIR => { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [f.id, 0, 0, 0]); }
-            F_LISTEN | F_STREAM => { net1(kura_abi.NET_CLOSE, f.id); }
+            F_LISTEN | F_STREAM => {
+                if f.kind == F_STREAM { ring.release(f.id) }
+                net1(kura_abi.NET_CLOSE, f.id);
+            }
             F_EPOLL => { st.ep(f.id).used = false }
             F_URING => { st.ur(f.id).used = false }
             _ => {}
@@ -727,6 +737,7 @@ fn accept(i: i64, addr: u64, lenp: u64, flags: u64, nb_override: bool) -> i64 {
     let mut n = st.none_fd()
     n.kind = F_STREAM
     n.id = r.mr(1)
+    ring.attach(CAP_NET, n.id)
     n.nonblock = flags & 0x800 != 0
     n.port = f.port
     n.fam6 = f.fam6
@@ -747,8 +758,7 @@ fn readiness(i: i64) -> u32 {
         F_FILE | F_DIR => 1 | 4
         F_CONSOLE => 4
         F_LISTEN | F_STREAM => {
-            let r = net1(kura_abi.NET_POLL, f.id)
-            let b = r.mr(1)
+            let b = if f.kind == F_STREAM && ring.has(f.id) { ring.poll(f.id) } else { net1(kura_abi.NET_POLL, f.id).mr(1) }
             let mut e: u32 = 0
             if b & kura_abi.NET_POLL_IN != 0 { e |= 1 }
             if b & kura_abi.NET_POLL_OUT != 0 { e |= 4 }
@@ -1011,7 +1021,18 @@ pub fn exit_group(code: u64) {
     io.puts(" (")
     // SAFETY: 同上
     io.dec(unsafe { st.UNSUPPORTED })
-    io.puts(" unsupported syscall(s) logged to audit)\n")
+    io.puts(" unsupported syscall(s) logged to audit; shared ring: ")
+    // SAFETY: 同上
+    unsafe {
+        io.dec(ring.ATTACHED)
+        io.puts(" connection(s), ")
+        io.dec(ring.BYTES_IN)
+        io.puts(" bytes in, ")
+        io.dec(ring.BYTES_OUT)
+        io.puts(" bytes out, ")
+        io.dec(ring.KICKS)
+    }
+    io.puts(" notification(s))\n")
 }
 
 /// アプリに見せる uid・gid（root ではない）
@@ -1237,7 +1258,27 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 let mut tmp: [928]u8 = [0; 928]
                 // 送信バッファが一杯で 1 バイトも送れなかった（0 を返すと nginx などはファイルが短くなったとみなす）
                 let mut full = false
-                while left > 0 {
+                let rid = fd(a[0]).id
+                let ringed = fd(a[0]).kind == F_STREAM && ring.has(rid)
+                while left > 0 && ringed {
+                    // 共有リング：ファイルサーバから読んだものをリングの送信領域に直接書き、最後に 1 回だけ知らせる
+                    let space = ring.writable(rid)
+                    if space == 0 { full = total == 0; break }
+                    let mut want = if left > sys.BYTES_MAX { sys.BYTES_MAX } else { left }
+                    if want > space { want = space }
+                    let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [fd(a[1]).id, pos, 0, want])
+                    let got = r.mr(1)
+                    if r.mr(0) != kura_abi.OK || got == 0 { break }
+                    let mut q: u64 = 0
+                    while q < got { tmp[q as usize] = sys.get_byte(q); q += 1 }
+                    let sent = ring.put(rid, &tmp as *const [928]u8 as u64, got)
+                    total += sent as i64
+                    pos += sent
+                    left -= sent
+                    if sent < got { break }
+                }
+                if ringed && total > 0 { ring.flush(CAP_NET, rid) }
+                while left > 0 && !ringed {
                     let want = if left > sys.BYTES_MAX { sys.BYTES_MAX } else { left }
                     let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [fd(a[1]).id, pos, 0, want])
                     let got = r.mr(1)
@@ -1311,6 +1352,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                             let f = fd(a[0])
                             f.kind = F_STREAM
                             f.id = r.mr(1)
+                            // ループバックの接続は TCP ではないのでリングは使えない
+                            if !lo { ring.attach(CAP_NET, f.id) }
                             set_peer(f, sa)
                             // TCP（ループバック以外）は確立を待つ（非ブロッキングなら EINPROGRESS）
                             if lo { 0 } else if f.nonblock { -EINPROGRESS } else { return Res.Defer(st.P_CONNECT, 0, a) }

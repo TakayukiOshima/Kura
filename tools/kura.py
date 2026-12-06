@@ -222,6 +222,14 @@ def indirect_branches(elf):
     return [l.strip() for l in out.splitlines() if re.search(r"\b(call|jmp)q?\s+\*", l)]
 
 
+def ring_check(out, app):
+    """Linux 互換レイヤの TCP の接続が共有リング（ゼロコピー）で運ばれたか（終了時の統計を見る）"""
+    m = re.search(app + r" exited with status \d+ \(.*shared ring: (\d+) connection\(s\), (\d+) bytes in, (\d+) bytes out, (\d+) notification", out)
+    ok = m is not None and int(m.group(1)) > 0 and int(m.group(2)) > 0 and int(m.group(3)) > 0
+    print("RING-CHECK:", "PASS" if ok else "FAIL", app, ("%s connection(s), %s bytes in, %s bytes out, %s notification(s) through the shared ring" % m.groups()) if m else "no statistics")
+    return ok
+
+
 def check_indirect(elf):
     found = indirect_branches(elf)
     if found:
@@ -953,7 +961,7 @@ def main():
         ok = ("KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
-              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]))
+              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux"))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "check-indirect":
@@ -1117,7 +1125,7 @@ def main():
         new_disk()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         ok = ("KTEST: ALL PASSED" in out and "HOST-HTTP: PASS" in out and "KTEST: T-12-NGINX PASS" in out
-              and "compat layer started for nginx-linux" in out)
+              and "compat layer started for nginx-linux" in out and ring_check(out, "nginx-linux"))
         print("\nkura: T-12 (nginx)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
