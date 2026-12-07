@@ -887,8 +887,11 @@ fn fsd(cap: u64, label: u64, path: &str, mr1: u64) -> sys.Regs {
 }
 
 /// ファイルに pattern(pos) を total バイト書く（1 回 900 バイト）。書けた数
-fn fs_fill(h: u64, total: u64, mul: u64) -> u64 {
-    let mut pos: u64 = 0
+fn fs_fill(h: u64, total: u64, mul: u64) -> u64 { fs_fill_at(h, 0, total, mul) }
+
+/// ファイルの start から total（末尾の位置）まで pattern(pos) を書く（1 回 900 バイト）。書けた位置の末尾
+fn fs_fill_at(h: u64, start: u64, total: u64, mul: u64) -> u64 {
+    let mut pos: u64 = start
     while pos < total {
         let n = if total - pos > 900 { 900 } else { total - pos }
         let mut buf: [900]u8 = [0; 900]
@@ -903,10 +906,14 @@ fn fs_fill(h: u64, total: u64, mul: u64) -> u64 {
 }
 
 /// ファイルの内容が pattern と同じか
-fn fs_verify(h: u64, total: u64, mul: u64) -> bool {
-    let mut pos: u64 = 0
+fn fs_verify(h: u64, total: u64, mul: u64) -> bool { fs_verify_at(h, 0, total, mul) }
+
+/// ファイルの start から total（末尾の位置）までが pattern と同じか
+fn fs_verify_at(h: u64, start: u64, total: u64, mul: u64) -> bool {
+    let mut pos: u64 = start
     while pos < total {
-        let r = sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h, pos, 0, 900])
+        let want = if total - pos > 900 { 900 } else { total - pos }
+        let r = sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h, pos, 0, want])
         if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { return false }
         let mut k: u64 = 0
         while k < r.mr(1) { let x = pos + k; if sys.get_byte(k) != ((x * mul + (x >> 8)) % 256) as u8 { return false }; k += 1 }
@@ -914,6 +921,18 @@ fn fs_verify(h: u64, total: u64, mul: u64) -> bool {
     }
     pos == total
 }
+
+/// ファイルの pos から n（900 以下）バイトが全部 0 で読めるか
+fn fs_zero(h: u64, pos: u64, n: u64) -> bool {
+    let r = sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h, pos, 0, n])
+    if r.mr(0) != kura_abi.OK || r.mr(1) != n { return false }
+    let mut k: u64 = 0
+    while k < n { if sys.get_byte(k) != 0 { return false }; k += 1 }
+    true
+}
+
+/// ファイルの大きさ
+fn fs_size(h: u64) -> u64 { sys.call(CAP_FS_DATA, kura_abi.FS_STAT, 1, [h, 0, 0, 0]).mr(1) }
 
 /// nginx のアクセスログ（/data/nginx-access.log）：行の数と、"GET /quit" があるか。ないなら (0, false)
 fn nginx_log() -> (u64, bool) {
@@ -939,6 +958,45 @@ fn nginx_log() -> (u64, bool) {
     }
     sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [h, 0, 0, 0]);
     (lines, quit)
+}
+
+/// F-7：二重間接ブロックを使う大きなファイル（FR-24）。穴を空けて書くので、割り当てるブロックは少ない。
+/// 最後に /data/large.bin を残し、QEMU の終了後にホストが内容とブロックの漏れのなさを確かめる（tools/kura.py の LARGE_AT）
+fn fs_large() {
+    // 間接ブロックと二重間接ブロックの境目（(20 + 1024) × 4096）、3 GiB の先、最大の大きさ（servers/fs の kfs.MAX_FILE）
+    let p1: u64 = (20 + 1024) * 4096 - 450
+    let p2: u64 = 3 * 1024 * 1024 * 1024 + 12345
+    let max: u64 = (20 + 1024 + 1024 * 1024) * 4096
+    let o = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/large.bin", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE | kura_abi.FS_O_TRUNC)
+    let h = o.mr(1)
+    let mut ok = o.mr(0) == kura_abi.OK
+    // 境目をまたぐ書込み、3 GiB の先、最後の 100 バイト。最大の大きさの先へは書けない
+    ok = ok && fs_fill_at(h, p1, p1 + 900, 11) == p1 + 900 && fs_fill_at(h, p2, p2 + 900, 11) == p2 + 900
+    ok = ok && fs_fill_at(h, max - 100, max, 11) == max && fs_size(h) == max
+    sys.put_bytes("Z".as_bytes())
+    let over = sys.call(CAP_FS_DATA, kura_abi.FS_WRITE, sys.words_for(1), [h, max, 1, 0]).mr(0)
+    let over_big = sys.call(CAP_FS_DATA, kura_abi.FS_TRUNCATE, 2, [h, max + 1, 0, 0]).mr(0)
+    ok = ok && over != kura_abi.OK && over_big == kura_abi.E_RANGE && fs_size(h) == max
+    // 読み返し：書いた所は内容どおり、穴は 0
+    ok = ok && fs_verify_at(h, p1, p1 + 900, 11) && fs_verify_at(h, p2, p2 + 900, 11) && fs_verify_at(h, max - 100, max, 11)
+    ok = ok && fs_zero(h, p1 - 200, 200) && fs_zero(h, 2 * 1024 * 1024 * 1024, 900) && fs_zero(h, max - 1000, 900)
+    // 二重間接の範囲の途中まで切り詰め → 先は読めない。伸ばし直すと解放した所は 0
+    let t1 = sys.call(CAP_FS_DATA, kura_abi.FS_TRUNCATE, 2, [h, p1 + 600, 0, 0]).mr(0)
+    ok = ok && t1 == kura_abi.OK && fs_size(h) == p1 + 600 && fs_verify_at(h, p1, p1 + 600, 11)
+    ok = ok && sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h, p2, 0, 100]).mr(1) == 0
+    let t2 = sys.call(CAP_FS_DATA, kura_abi.FS_TRUNCATE, 2, [h, p2 + 900, 0, 0]).mr(0)
+    ok = ok && t2 == kura_abi.OK && fs_zero(h, p1 + 600, 300) && fs_zero(h, p2, 900)
+    // 全部切り詰めてから（番号の表も解放される。漏れはホストが確かめる）、残すファイルを書き直す
+    let t3 = sys.call(CAP_FS_DATA, kura_abi.FS_TRUNCATE, 2, [h, 0, 0, 0]).mr(0)
+    ok = ok && t3 == kura_abi.OK && fs_size(h) == 0
+    ok = ok && fs_fill_at(h, p1, p1 + 900, 11) == p1 + 900 && fs_fill_at(h, p2, p2 + 900, 11) == p2 + 900 && fs_size(h) == p2 + 900
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [h, 0, 0, 0]);
+    // 二重間接ブロックを使うファイルを消す（ブロックはすべて解放される）
+    let o2 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/large2.bin", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE | kura_abi.FS_O_TRUNC)
+    ok = ok && o2.mr(0) == kura_abi.OK && fs_fill_at(o2.mr(1), 1024 * 1024 * 1024, 1024 * 1024 * 1024 + 900, 5) == 1024 * 1024 * 1024 + 900
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [o2.mr(1), 0, 0, 0]);
+    ok = ok && fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/large2.bin", 0).mr(0) == kura_abi.OK
+    result("F-7", ok, "sparse 4 GiB file through the double indirect block: boundary, 3 GiB offset, size limit, truncate, unlink")
 }
 
 /// 書き込めるファイルシステムの試験（FR-24：/data、virtio-blk の上の KuraFS）
@@ -1047,6 +1105,7 @@ fn fs_tests() {
     let d6 = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/zero6.bin", 0).mr(0)
     result("F-6", m6 == kura_abi.OK && c6.mr(0) == kura_abi.OK && u6 == kura_abi.OK && r6 == kura_abi.OK && d6 == kura_abi.OK && zero6,
            "a block freed from a removed directory and reused by a new file (and its indirect block) reads as zeros")
+    fs_large()
 
     // J-1（ジャーナル）：ファイルを作っておき、ブロックサーバに「次のコミットでジャーナルを書いた直後に異常終了」を合図してから書く。
     // root task が再起動し、ブロックサーバは起動時に確定済みのトランザクションを書き直す（内容は QEMU の終了後にホストが確かめる）

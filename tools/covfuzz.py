@@ -434,6 +434,14 @@ def fs_seeds():
     S["corrupt_pointer"] = (disk_patch(2, 128 * 2 + 24, struct.pack("<I", 0)) + disk_patch(2, 128 * 4 + 104, struct.pack("<I", 3)) +
                             fs_req(0, 0x200, (0, O_W), b"hello.txt") + fs_req(0, 0x202, (1, 0, 8, 0), b"KURAFS00") +
                             fs_req(0, 0x200, (0, O_W), b"dir/big.bin") + fs_req(0, 0x202, (2, 1, 16, 0), b"y" * 16, flags=0x20))
+    # 二重間接ブロック（FR-24）：境目の先（66 << 16）と 3 GiB に書き、読み、間接の範囲まで切り詰め、全部切り詰めて消す
+    S["double_indirect"] = (fs_req(0, 0x200, (0, O_W | O_C | O_T), b"huge.bin") + fs_req(0, 0x202, (1, 66, 8, 0), b"dindirec", flags=0x20) +
+                            fs_req(0, 0x202, (1, 0xC000, 8, 0), b"3gibyte!", flags=0x20) + fs_req(0, 0x201, (1, 66, 0, 64), flags=0x20) +
+                            fs_req(0, 0x203, (1,)) + fs_req(0, 0x207, (1, 65), flags=0x20) + fs_req(0, 0x201, (1, 0xC000, 0, 8), flags=0x20) +
+                            fs_req(0, 0x207, (1, 0)) + fs_req(0, 0x204, (1,)) + fs_req(0, 0x208, (0,), b"huge.bin"))
+    # / （inode 1）の種別がファイルで大きさが 2^40：ディレクトリとしての走査は MAX_DIR まで（MAX_FILE まで走査して止まった）
+    S["corrupt_dir_type"] = (disk_patch(2, 128 * 1, struct.pack("<I", 1)) + disk_patch(2, 128 * 1 + 8, struct.pack("<Q", 1 << 40)) +
+                             fs_req(0, 0x200, (0, 0), b"missing") + fs_req(0, 0x208, (0,), b"hello.txt"))
     S["damaged_superblock"] = disk_patch(0, 48, struct.pack("<Q", 1 << 62)) + S["read_hello"]
     S["unformatted"] = disk_patch(0, 0, b"\0" * 8) + S["create_write"]
     return S

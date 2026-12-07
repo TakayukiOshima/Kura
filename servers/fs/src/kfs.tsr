@@ -4,7 +4,11 @@
 //!   その後            inode 表（128 バイト × 32 個 / ブロック）。inode 1 が /data
 //!   その後            データ
 //! inode：0 種別（0 空き・1 ファイル・2 ディレクトリ）u32、4 リンク数 u32、8 大きさ u64、16 更新時刻（ns）u64、
-//!        24 直接ブロック × 20（u32）、104 間接ブロック（u32、1024 個のブロック番号）。最大 4,177,920 バイト。
+//!        24 直接ブロック × 20（u32）、104 間接ブロック（u32、1024 個のブロック番号）、
+//!        108 二重間接ブロック（u32、1024 個の間接ブロックの番号。それぞれ 1024 個のブロック番号）。
+//!        ファイルは最大 (20 + 1024 + 1024 × 1024) × 4096 = 4,299,243,520 バイト（約 4 GiB）。
+//!        ディレクトリは直接と間接だけ（最大 4,276,224 バイト、66,816 項目）。
+//!        二重間接ブロックの欄は以前の版では常に 0 なので、以前の版のディスクはそのまま読み書きできる。
 //! ディレクトリの項目は 64 バイト：0 inode 番号 u32（0 は空き）、4 名前の長さ u8、5 種別 u8、8 名前（最大 56 バイト）。
 //! 書込みはライトスルー：操作ごとに、汚れたブロックを汚した順（データ → inode → ディレクトリ）にディスクへ書く。
 //! ジャーナルはない：途中で止まっても、使用中のブロックを二重に使うことはない（ビットマップを先に書く）が、
@@ -29,7 +33,13 @@ pub const NAME_MAX: u64 = 56
 pub const ROOT: u64 = 1
 pub const T_FILE: u64 = 1
 pub const T_DIR: u64 = 2
-pub const MAX_FILE: u64 = (NDIRECT + PER_IND) * BS
+/// 二重間接ブロックの欄（inode の中の位置）と、そこから先のファイルのブロックの番号の始まり
+const IND_OFF: u64 = 104
+const DIND_OFF: u64 = 108
+const DIND_FIRST: u64 = NDIRECT + PER_IND
+pub const MAX_FILE: u64 = (NDIRECT + PER_IND + PER_IND * PER_IND) * BS
+/// ディレクトリの最大の大きさ（項目は先頭から順に走査するので、直接と間接のブロックまでに抑える）
+pub const MAX_DIR: u64 = (NDIRECT + PER_IND) * BS
 
 /// ブロックドライバへの送信権（policy の caps の 0 番）
 const BLK: u64 = server.S_POLICY_CAPS
@@ -403,11 +413,16 @@ fn ino_off(i: u64) -> u64 { (i * ISIZE) % BS }
 
 // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
 pub fn itype(i: u64) -> u64 { if i == 0 || i >= unsafe { NINODES } { 0 } else { rd32(ino_blk(i), ino_off(i)) } }
-/// 大きさ。壊れたディスクの MAX_FILE を超える値は MAX_FILE とみなす（ディレクトリを 2^64 バイト走査し続けないように。covfuzz で見つけた）
+/// 大きさ。壊れたディスクの上限を超える値は上限（ファイルは MAX_FILE、ディレクトリは MAX_DIR）とみなす
+/// （ディレクトリを 2^64 バイト走査し続けないように。covfuzz で見つけた）
 pub fn isize(i: u64) -> u64 {
     let s = rd64(ino_blk(i), ino_off(i) + 8)
-    if s > MAX_FILE { MAX_FILE } else { s }
+    let max = if itype(i) == T_DIR { MAX_DIR } else { MAX_FILE }
+    if s > max { max } else { s }
 }
+/// ディレクトリとして走査する大きさ。種別の欄が壊れていても（ディレクトリの中の inode がファイルになっていても）
+/// MAX_DIR を超えて走査しない（covfuzz で見つけた：MAX_FILE（約 4 GiB）まで 6,700 万項目を走査して止まった）
+fn dsize(d: u64) -> u64 { let s = isize(d); if s > MAX_DIR { MAX_DIR } else { s } }
 pub fn imtime(i: u64) -> u64 { rd64(ino_blk(i), ino_off(i) + 16) }
 fn set_size(i: u64, s: u64) {
     wr64(ino_blk(i), ino_off(i) + 8, s)
@@ -442,58 +457,97 @@ fn data_block(x: u64) -> u64 {
     if x >= unsafe { DATA_START } && x < unsafe { NBLOCKS } { x } else { 0 }
 }
 
-/// ファイルの idx 番目のブロック（alloc なら必要に応じて作る。なければ 0）
-fn bmap(i: u64, idx: u64, alloc: bool) -> u64 {
-    let b = ino_blk(i)
-    let o = ino_off(i)
-    if idx < NDIRECT {
-        let mut x = data_block(rd32(b, o + 24 + idx * 4))
-        if x == 0 && alloc {
-            x = alloc_block()
-            if x != 0 { wr32(b, o + 24 + idx * 4, x) }
-        }
-        return x
-    }
-    let k = idx - NDIRECT
-    if k >= PER_IND { return 0 }
-    let mut ind = data_block(rd32(b, o + 104))
-    if ind == 0 {
-        if !alloc { return 0 }
-        ind = alloc_block()
-        if ind == 0 { return 0 }
-        wr32(b, o + 104, ind)
-    }
-    let mut x = data_block(rd32(ind, k * 4))
+/// 番号の表（間接ブロック）t の k 番目。alloc なら必要に応じて作る（なければ 0）
+fn slot_of(t: u64, k: u64, alloc: bool) -> u64 {
+    let mut x = data_block(rd32(t, k * 4))
     if x == 0 && alloc {
         x = alloc_block()
-        if x != 0 { wr32(ind, k * 4, x) }
+        if x != 0 { wr32(t, k * 4, x) }
     }
     x
 }
 
+/// inode の欄 off（直接・間接・二重間接のブロックの番号）。alloc なら必要に応じて作る（なければ 0）
+fn field_of(i: u64, off: u64, alloc: bool) -> u64 {
+    let b = ino_blk(i)
+    let o = ino_off(i)
+    let mut x = data_block(rd32(b, o + off))
+    if x == 0 && alloc {
+        x = alloc_block()
+        if x != 0 { wr32(b, o + off, x) }
+    }
+    x
+}
+
+/// ファイルの idx 番目のブロック（alloc なら必要に応じて作る。なければ 0）。
+/// 0〜19 は直接、20〜1043 は間接ブロック、その先は二重間接ブロック → 間接ブロック → データ
+fn bmap(i: u64, idx: u64, alloc: bool) -> u64 {
+    if idx < NDIRECT { return field_of(i, 24 + idx * 4, alloc) }
+    if idx < DIND_FIRST {
+        let ind = field_of(i, IND_OFF, alloc)
+        if ind == 0 { return 0 }
+        return slot_of(ind, idx - NDIRECT, alloc)
+    }
+    let k = idx - DIND_FIRST
+    if k >= PER_IND * PER_IND { return 0 }
+    let dind = field_of(i, DIND_OFF, alloc)
+    if dind == 0 { return 0 }
+    let ind = slot_of(dind, k / PER_IND, alloc)
+    if ind == 0 { return 0 }
+    slot_of(ind, k % PER_IND, alloc)
+}
+
+/// 番号の表 t の、k 番目から後ろのブロックを解放して 0 にする。表が全部空になったら true
+fn free_from(t: u64, from: u64) -> bool {
+    let mut k = from
+    while k < PER_IND {
+        let x = data_block(rd32(t, k * 4))
+        if x != 0 { free_block(x); wr32(t, k * 4, 0) }
+        k += 1
+    }
+    from == 0
+}
+
+/// ファイルのブロックのうち、番号 keep から後ろを全部解放する（番号の表は、空になれば表も解放する）。
+/// 大きさではなく表の中身を辿るので、穴の多い大きなファイルでも、使っているブロックの分の手間で済む
+fn free_blocks_from(i: u64, keep: u64) {
+    let b = ino_blk(i)
+    let o = ino_off(i)
+    let mut idx = keep
+    while idx < NDIRECT {
+        let x = data_block(rd32(b, o + 24 + idx * 4))
+        if x != 0 { free_block(x); wr32(b, o + 24 + idx * 4, 0) }
+        idx += 1
+    }
+    let ind = data_block(rd32(b, o + IND_OFF))
+    if ind != 0 {
+        let from = if keep > NDIRECT { keep - NDIRECT } else { 0 }
+        if from < PER_IND && free_from(ind, from) { free_block(ind); wr32(b, o + IND_OFF, 0) }
+    }
+    let dind = data_block(rd32(b, o + DIND_OFF))
+    if dind != 0 {
+        let from = if keep > DIND_FIRST { keep - DIND_FIRST } else { 0 }
+        let mut j = from / PER_IND
+        while j < PER_IND {
+            let t = data_block(rd32(dind, j * 4))
+            if t != 0 {
+                let f = if j == from / PER_IND { from % PER_IND } else { 0 }
+                if free_from(t, f) { free_block(t); wr32(dind, j * 4, 0) }
+            }
+            j += 1
+        }
+        if from == 0 { free_block(dind); wr32(b, o + DIND_OFF, 0) }
+    }
+}
+
 /// 大きさを size にする（縮めるときは後ろのブロックを解放する）
 pub fn truncate(i: u64, size: u64) -> u64 {
-    if size > MAX_FILE { return kura_abi.E_RANGE }
+    if size > MAX_FILE || (itype(i) == T_DIR && size > MAX_DIR) { return kura_abi.E_RANGE }
     let old = isize(i)
+    // 新しい末尾より後ろのブロックは、伸ばすときも含めて常に解放する（大きな位置への書込みが途中で
+    // 空き不足になると、番号の表だけが作られて大きさは変わらないことがある。それも削除時に回収する）
+    free_blocks_from(i, (size + BS - 1) / BS)
     if size < old {
-        let keep = (size + BS - 1) / BS
-        let mut idx = keep
-        let last = (old + BS - 1) / BS
-        while idx < last {
-            let x = bmap(i, idx, false)
-            if x != 0 {
-                free_block(x)
-                if idx < NDIRECT { wr32(ino_blk(i), ino_off(i) + 24 + idx * 4, 0) } else {
-                    let ind = data_block(rd32(ino_blk(i), ino_off(i) + 104))
-                    if ind != 0 { wr32(ind, (idx - NDIRECT) * 4, 0) }
-                }
-            }
-            idx += 1
-        }
-        if keep <= NDIRECT {
-            let ind = rd32(ino_blk(i), ino_off(i) + 104)
-            if ind != 0 { free_block(data_block(ind)); wr32(ino_blk(i), ino_off(i) + 104, 0) }
-        }
         // 残る最後のブロックの、新しい末尾より後ろを 0 にする（後で伸ばしたときに古いデータが見えないように）
         if size % BS != 0 {
             let x = bmap(i, size / BS, false)
@@ -523,9 +577,11 @@ pub fn read_at(i: u64, pos: u64, n: u64, out: &mut [928]u8) -> u64 {
     let mut m = if size - pos < n { size - pos } else { n }
     if m > 928 { m = 928 }
     let mut k: u64 = 0
+    let mut cur: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let mut x: u64 = 0
     while k < m {
         let p = pos + k
-        let x = bmap(i, p / BS, false)
+        if p / BS != cur { x = bmap(i, p / BS, false); cur = p / BS }
         out[k as usize] = if x == 0 { 0 } else { rd8(x, p % BS) as u8 }
         k += 1
     }
@@ -536,10 +592,16 @@ pub fn read_at(i: u64, pos: u64, n: u64, out: &mut [928]u8) -> u64 {
 pub fn write_at(i: u64, pos: u64, n: u64) -> (u64, u64) {
     if pos > MAX_FILE { return (kura_abi.E_RANGE, 0) }
     let mut k: u64 = 0
+    // ブロックの番号は、ブロックが変わるときだけ引く（二重間接では表を 3 段辿るので）
+    let mut cur: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let mut x: u64 = 0
     while k < n && pos + k < MAX_FILE {
         let p = pos + k
-        let x = bmap(i, p / BS, true)
-        if x == 0 { break }
+        if p / BS != cur {
+            x = bmap(i, p / BS, true)
+            if x == 0 { break }
+            cur = p / BS
+        }
         wr8(x, p % BS, sys.get_byte(k) as u64)
         k += 1
     }
@@ -560,7 +622,7 @@ fn name_eq(blk: u64, off: u64, name: &[]u8) -> bool {
 
 /// ディレクトリ d の中の name（なければ 0）。見つかれば（inode、ブロック、位置）
 fn dir_find(d: u64, name: &[]u8) -> (u64, u64, u64) {
-    let size = isize(d)
+    let size = dsize(d)
     let mut pos: u64 = 0
     while pos < size {
         let x = bmap(d, pos / BS, false)
@@ -576,7 +638,7 @@ fn dir_find(d: u64, name: &[]u8) -> (u64, u64, u64) {
 
 fn dir_add(d: u64, name: &[]u8, ino: u64, t: u64) -> u64 {
     if name.len() == 0 || name.len() as u64 > NAME_MAX { return kura_abi.E_INVALID_ARGUMENT }
-    let size = isize(d)
+    let size = dsize(d)
     let mut pos: u64 = 0
     // 空いた項目を探し、なければ末尾に足す
     while pos < size {
@@ -584,7 +646,7 @@ fn dir_add(d: u64, name: &[]u8, ino: u64, t: u64) -> u64 {
         if x != 0 && rd32(x, pos % BS) == 0 { break }
         pos += DESIZE
     }
-    if pos + DESIZE > MAX_FILE { return kura_abi.E_NOT_ENOUGH_MEMORY }
+    if pos + DESIZE > MAX_DIR { return kura_abi.E_NOT_ENOUGH_MEMORY }
     let x = bmap(d, pos / BS, true)
     if x == 0 { return kura_abi.E_NOT_ENOUGH_MEMORY }
     let o = pos % BS
@@ -599,7 +661,7 @@ fn dir_add(d: u64, name: &[]u8, ino: u64, t: u64) -> u64 {
 }
 
 fn dir_empty(d: u64) -> bool {
-    let size = isize(d)
+    let size = dsize(d)
     let mut pos: u64 = 0
     while pos < size {
         let x = bmap(d, pos / BS, false)
@@ -611,7 +673,7 @@ fn dir_empty(d: u64) -> bool {
 
 /// ディレクトリ d の idx 番目の使用中の項目：（inode、名前の長さ）。名前は name に入る
 pub fn dir_entry(d: u64, idx: u64, name: &mut [64]u8) -> Option[(u64, u64)] {
-    let size = isize(d)
+    let size = dsize(d)
     let mut pos: u64 = 0
     let mut seen: u64 = 0
     while pos < size {
