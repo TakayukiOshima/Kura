@@ -784,12 +784,17 @@ HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
 
 
 def net_args():
-    """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する"""
+    """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する。
+    デバイスはバス 0 の外に置く（SR-03）：virtio-blk は PCIe のルートポートの下、virtio-net はルートポート → スイッチ（上流・下流ポート）の下"""
     return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % HTTP_PORT,
             "-device", "intel-iommu,intremap=on,eim=off",
-            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on",
+            "-device", "pcie-root-port,id=rp1,chassis=1,bus=pcie.0,addr=0x10",
+            "-device", "pcie-root-port,id=rp2,chassis=2,bus=pcie.0,addr=0x11",
+            "-device", "x3130-upstream,id=up0,bus=rp2",
+            "-device", "xio3130-downstream,id=dn0,bus=up0,chassis=3,slot=0",
+            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,bus=dn0",
             "-drive", "file=%s,if=none,format=raw,id=d0" % DISK,
-            "-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on"]
+            "-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on,bus=rp1"]
 
 
 ECHO_TCP, ECHO_UDP = 17007, 17008

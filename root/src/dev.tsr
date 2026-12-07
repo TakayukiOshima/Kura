@@ -15,8 +15,10 @@ const ROOT_VS: u64 = kura_abi.SLOT_VSPACE
 /// デバイス関係のケイパビリティに使う root のスロット（サーバ用の範囲の後ろ）
 pub const SLOT_START: u64 = 13400
 pub const SLOT_END: u64 = 16384
-/// ECAM（バス 0 と 1）を root の空間にマップする位置
+/// ECAM（バス b の構成空間は ECAM_VA + b × 1 MiB）を root の空間にマップする位置。バスは 2 本ずつ（2 MiB の Frame）、使うときにマップする
 const ECAM_VA: u64 = 0x0000_5100_0000_0000
+/// 探すバスの数（0〜MAX_BUS - 1。カーネルの IOMMU がコンテキスト表を持てるバスは 16 本）
+const MAX_BUS: u64 = 32
 
 static mut NEXT: u64 = SLOT_START
 
@@ -150,8 +152,10 @@ fn carve(pa: u64, fbits: u64) -> u64 {
 // ---------------- PCI の構成空間 ----------------
 
 static mut ECAM_ON: bool = false
+/// マップ済みのバスの組（ビット k = バス 2k・2k + 1）
+static mut ECAM_PAIRS: u64 = 0
 
-fn cfg(dev: u64, func: u64) -> u64 { ECAM_VA + (dev << 15) + (func << 12) }
+fn cfg(bus: u64, dev: u64, func: u64) -> u64 { ECAM_VA + (bus << 20) + (dev << 15) + (func << 12) }
 fn r32(a: u64) -> u64 {
     // SAFETY: ECAM_VA 以下に構成空間をキャッシュ無効でマップしている
     unsafe { std.intrinsics.volatile_load(a as *const u32) as u64 }
@@ -170,15 +174,60 @@ fn w16(a: u64, v: u64) {
 fn ecam_on() -> bool {
     // SAFETY: root task は単一スレッド
     if unsafe { ECAM_ON } { return true }
-    let e = bi().pci_ecam
-    if e == 0 { return false }
-    // バス 0・1 の 2 MiB を 1 枚の Frame で切り出す
-    let f = carve(e, 21)
-    if f == 0 { return false }
-    root_map(f, ECAM_VA)
+    if !ecam_bus(0) { return false }
     // SAFETY: 同上
     unsafe { ECAM_ON = true }
     true
+}
+
+/// バス bus の構成空間をマップする（2 MiB の Frame でバス 2 本ずつ）。ECAM の範囲（MCFG のバス番号の終わり）の外なら false
+fn ecam_bus(bus: u64) -> bool {
+    let e = bi().pci_ecam
+    if e == 0 || bus >= MAX_BUS || bus > bi().pci_bus_end { return false }
+    let pair = bus / 2
+    // SAFETY: root task は単一スレッド
+    if unsafe { ECAM_PAIRS } & (1u64 << pair) != 0 { return true }
+    let f = carve(e + pair * 0x20_0000, 21)
+    if f == 0 { return false }
+    root_map(f, ECAM_VA + pair * 0x20_0000)
+    // SAFETY: 同上
+    unsafe { ECAM_PAIRS |= 1u64 << pair }
+    true
+}
+
+/// ブリッジ（構成空間 c）が下流のデバイスの送信元の番号（requester ID）をそのまま通すか。
+/// PCIe のルートポート（種類 4）・スイッチの上流・下流ポート（5・6）は通す。PCIe-to-PCI ブリッジ（7）・
+/// 従来の PCI-PCI ブリッジ（PCIe の能力がない）は、下流のデバイスの DMA を自分の番号などで出す（別名になる）ため、
+/// IOMMU でデバイスごとに閉じ込められない
+fn keeps_requester_id(c: u64) -> bool {
+    let mut p = r32(c + 0x34) & 0xFC
+    let mut guard = 0
+    while p != 0 && guard < 48 {
+        let h = r32(c + p)
+        if h & 0xFF == 0x10 {
+            let kind = (h >> 20) & 0xF
+            return kind == 4 || kind == 5 || kind == 6
+        }
+        p = (h >> 8) & 0xFC
+        guard += 1
+    }
+    false
+}
+
+fn hex2(v: u64) {
+    let h = (v >> 4) & 15
+    let l = v & 15
+    io.putc(if h < 10 { 48 + h as u8 } else { 87 + h as u8 })
+    io.putc(if l < 10 { 48 + l as u8 } else { 87 + l as u8 })
+}
+
+/// バス:デバイス.機能 を bb:dd.f の形で出す
+fn show_bdf(bus: u64, dev: u64, func: u64) {
+    hex2(bus)
+    io.puts(":")
+    hex2(dev)
+    io.puts(".")
+    io.dec(func)
 }
 
 // ---------------- サーバへの割当て ----------------
@@ -188,6 +237,7 @@ pub const MAX_DEV_PAGES: usize = 64
 @derive(Clone, Copy)
 pub struct Grant {
     pub found: bool
+    pub bus: u64
     pub dev: u64
     pub func: u64
     pub vector: u64
@@ -212,7 +262,7 @@ pub struct Grant {
 }
 
 pub fn empty_grant() -> Grant {
-    Grant { found: false, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 64], page_va: [0; 64], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], iommu: false, mmio: false, ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64], ios: 0, irq_slot: 0, msi_addr: 0, msi_data: 0 }
+    Grant { found: false, bus: 0, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 64], page_va: [0; 64], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], iommu: false, mmio: false, ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64], ios: 0, irq_slot: 0, msi_addr: 0, msi_data: 0 }
 }
 
 /// TPM の locality 0 のレジスタ（4 KiB）を切り出して g に記録する（SR-07）。locality 1〜4 は渡さない
@@ -234,31 +284,65 @@ pub fn grant_tpm(g: &mut Grant) -> bool {
 /// BAR を渡す仮想アドレス（BAR ごとに 1 MiB）
 pub const DEV_VA: u64 = server.DEV_VA
 
-/// vendor:device のデバイス（バス 0）を探し、BAR を切り出して g に記録する。vector はこのデバイスの MSI-X に使うベクタ
+/// vendor:device のデバイスを探し、BAR を切り出して g に記録する。vector はこのデバイスの MSI-X に使うベクタ。
+/// バス 0 から、ブリッジの下のバス（ファームウェアが決めた二次バスの番号）をたどって探す（SR-03）。
+/// 送信元の番号をそのまま通さないブリッジ（PCIe-to-PCI・従来の PCI-PCI）の下のデバイスは渡さない（DMA を閉じ込められないため）
 pub fn grant(vendor: u64, device: u64, vector: u64, g: &mut Grant) -> bool {
     // SAFETY: 同上
     if unsafe { P_N } == 0 { init_pieces() }
     if !ecam_on() { return false }
-    let mut dev: u64 = 0
-    while dev < 32 {
-        let mut func: u64 = 0
-        while func < 8 {
-            let c = cfg(dev, func)
-            let id = r32(c)
-            if id & 0xFFFF == vendor && id >> 16 == device {
-                return take_device(dev, func, vector, g)
+    // 探すバスの列（幅優先）：バスの番号と、そこまでのブリッジがすべて送信元の番号を通すか
+    let mut q_bus: [32]u64 = [0; 32]
+    let mut q_ok: [32]bool = [false; 32]
+    let mut seen: u64 = 1
+    q_ok[0] = true
+    let mut head: usize = 0
+    let mut tail: usize = 1
+    while head < tail {
+        let bus = q_bus[head]
+        let path_ok = q_ok[head]
+        head += 1
+        if !ecam_bus(bus) { continue }
+        let mut dev: u64 = 0
+        while dev < 32 {
+            let mut func: u64 = 0
+            while func < 8 {
+                let c = cfg(bus, dev, func)
+                let id = r32(c)
+                if id & 0xFFFF != 0xFFFF {
+                    if id & 0xFFFF == vendor && id >> 16 == device {
+                        if !path_ok {
+                            io.puts("root: PCI ")
+                            show_bdf(bus, dev, func)
+                            io.puts(" is behind a bridge that hides its requester ID (PCIe-to-PCI or PCI-PCI); not granted (its DMA cannot be confined)\n")
+                            return false
+                        }
+                        return take_device(bus, dev, func, vector, g)
+                    }
+                    // ブリッジ（ヘッダの種類 1）：二次バスを列に加える
+                    if (r32(c + 0xC) >> 16) & 0x7F == 1 {
+                        let sec = (r32(c + 0x18) >> 8) & 0xFF
+                        if sec > bus && sec < MAX_BUS && seen & (1u64 << sec) == 0 && tail < 32 {
+                            seen |= 1u64 << sec
+                            q_bus[tail] = sec
+                            q_ok[tail] = path_ok && keeps_requester_id(c)
+                            tail += 1
+                        }
+                    }
+                }
+                // 単機能のデバイスは機能 0 だけを見る
+                if func == 0 && (id & 0xFFFF == 0xFFFF || (r32(c + 0xC) >> 16) & 0x80 == 0) { func = 8 } else { func += 1 }
             }
-            // 単機能のデバイスは機能 0 だけを見る
-            if func == 0 && (id & 0xFFFF == 0xFFFF || (r32(c + 0xC) >> 16) & 0x80 == 0) { func = 8 } else { func += 1 }
+            dev += 1
         }
-        dev += 1
     }
     false
 }
 
-fn take_device(dev: u64, func: u64, vector: u64, g: &mut Grant) -> bool {
-    let c = cfg(dev, func)
+fn take_device(bus: u64, dev: u64, func: u64, vector: u64, g: &mut Grant) -> bool {
+    let c = cfg(bus, dev, func)
     g.found = true
+    g.bus = bus
     g.dev = dev
     g.func = func
     g.vector = vector
@@ -302,10 +386,8 @@ fn take_device(dev: u64, func: u64, vector: u64, g: &mut Grant) -> bool {
             }
             g.bar_va[bar as usize] = va
             g.bar_size[bar as usize] = k * 4096
-            io.puts("root: PCI 00:")
-            io.hex(dev)
-            io.puts(".")
-            io.dec(func)
+            io.puts("root: PCI ")
+            show_bdf(bus, dev, func)
             io.puts(" BAR")
             io.dec(bar)
             io.puts(" ")
@@ -350,7 +432,8 @@ pub fn confine(g: &mut Grant) -> bool {
     if !g.found || g.ndma == 0 { return false }
     let ios = take()
     if alloc_normal(kura_abi.OBJ_IO_SPACE, 0, ios) != kura_abi.OK { return false }
-    if inv.io_assign(kura_abi.SLOT_IO_SPACE, ios, g.dev * 8 + g.func) != kura_abi.OK {
+    // 送信元の番号（requester ID）：バス << 8 | デバイス << 3 | 機能
+    if inv.io_assign(kura_abi.SLOT_IO_SPACE, ios, (g.bus << 8) | (g.dev << 3) | g.func) != kura_abi.OK {
         inv.delete(ROOT_CN, ios)
         return false
     }
@@ -388,7 +471,7 @@ pub fn bind_msi(g: &mut Grant, core: u64) -> bool {
 /// バスマスタの有効・無効（ドライバを止めている間は DMA を止める：解放したメモリにデバイスが書かないように）
 pub fn bus_master(g: &Grant, on: bool) {
     if !g.found || g.mmio || !ecam_on() { return }
-    let c = cfg(g.dev, g.func)
+    let c = cfg(g.bus, g.dev, g.func)
     let cmd = r16(c + 4)
     w16(c + 4, if on { cmd | 0x4 } else { cmd & !0x4 })
 }

@@ -99,7 +99,7 @@ fn finalize(slot: u64) {
         kura_abi.OBJ_IO_SPACE => {
             // 割り当てたデバイスのコンテキストを消す（以後そのデバイスの DMA は拒否される）
             let w = cte(slot).cap.w1
-            if w & kura_abi.IOS_BOUND != 0 { iommu.unassign((w >> 8) & 0xFF, w & 0xFF) }
+            if w & kura_abi.IOS_BOUND != 0 { iommu.unassign((w >> 16) & 0xFF, w & 0xFFFF) }
         }
         kura_abi.OBJ_NOTIFICATION => {
             ipc.cancel_all(obj, now())
