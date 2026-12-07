@@ -3,7 +3,7 @@
 
 /// Handoff.magic（"KURAHAND"）
 pub const HANDOFF_MAGIC: u64 = 0x444E_4148_4152_554B
-pub const HANDOFF_VERSION: u64 = 1
+pub const HANDOFF_VERSION: u64 = 2
 pub const MAX_MEM_REGIONS: usize = 128
 
 /// 物理メモリ領域の種別
@@ -57,7 +57,15 @@ pub struct Handoff {
     pub machine_key: [32]u8
     /// TPM の状態（TPM_* の旗）
     pub tpm: u64
+    /// UEFI Secure Boot の状態（SB_* の旗、FR-01）
+    pub secure_boot: u64
 }
+
+// ---------------- UEFI Secure Boot の状態（Handoff.secure_boot・BootInfo.secure_boot・ServerInfo.secure_boot、FR-01） ----------------
+/// Secure Boot が有効（変数 SecureBoot = 1）：ファームウェアがこのブートローダの署名（Authenticode）を db の鍵で確かめた
+pub const SB_ENABLED: u64 = 1
+/// セットアップモード（変数 SetupMode = 1、プラットフォーム鍵（PK）がない）：署名は確かめられていない
+pub const SB_SETUP_MODE: u64 = 2
 
 // ---------------- TPM の状態（Handoff.tpm・BootInfo.tpm・ServerInfo.tpm） ----------------
 /// TPM 2.0 がある（UEFI の TCG2 プロトコルで使えた）

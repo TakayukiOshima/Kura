@@ -10,10 +10,13 @@
   python3 tools/kura.py test-nginx       # 本物の nginx（musl で静的リンク）を Linux 互換レイヤで動かし、ホストから HTTP で確かめる（T-12）
   python3 tools/kura.py test-loader-update  # ブートローダの更新：古いブートローダが鍵を封印し直して入れ替え、新しいブートローダが読めること
   python3 tools/kura.py test-rollback    # ディスク全体を古い写しに戻すと検知すること、古い版のイメージを拒むこと（TPM）
+  python3 tools/kura.py test-secureboot  # UEFI Secure Boot：未署名・改ざん・db にない鍵で署名したブートローダをファームウェアが拒むこと（FR-01）
 
 QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
 
 署名鍵（開発用）は keys/dev_ed25519.pem に作る（リポジトリには入れない）。公開鍵はブートローダに埋め込む。
+UEFI Secure Boot の鍵（PK・KEK・db、開発用）は keys/secureboot/ に作り、ブートローダを db の鍵で署名して、OVMF の変数ストアに
+登録する。KURA_SECUREBOOT=0 で Secure Boot なし（署名のないブートローダ・通常の OVMF）で起動する。
 """
 import hashlib, os, re, struct, subprocess, sys, shutil, time
 
@@ -37,6 +40,20 @@ BUILD = os.path.join(KURA, "build")
 KEY = os.path.join(KURA, "keys", "dev_ed25519.pem")
 # 機械の秘密（/data の暗号化の鍵の元。TPM の代わりに ESP に置く。リポジトリには入れない）
 MACHINE_KEY = os.path.join(KURA, "keys", "machine.key")
+SB_KEYS = os.path.join(KURA, "keys", "secureboot")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import secureboot  # noqa: E402
+
+
+def use_secureboot():
+    """UEFI Secure Boot で起動するか（FR-01）。KURA_SECUREBOOT=0 で外す"""
+    return os.environ.get("KURA_SECUREBOOT", "1") != "0"
+
+
+def sign_loader(pe):
+    """ブートローダを Secure Boot の db の鍵で署名する（Authenticode）"""
+    k = secureboot.keys(SB_KEYS)
+    return secureboot.sign(pe, k["db"][0], k["db"][1], authenticode)
 
 
 def machine_key():
@@ -353,7 +370,8 @@ def build(tamper=False, fuzz=False, nginx=False):
     shutil.rmtree(esp, ignore_errors=True)
     os.makedirs(os.path.join(esp, "EFI", "BOOT"))
     os.makedirs(os.path.join(esp, "kura"))
-    shutil.copy(loader, os.path.join(esp, "EFI", "BOOT", "BOOTX64.EFI"))
+    # ブートローダは常に Secure Boot の db の鍵で署名する（Secure Boot なしの OVMF でも署名は無視されて動く）
+    open(os.path.join(esp, "EFI", "BOOT", "BOOTX64.EFI"), "wb").write(sign_loader(open(loader, "rb").read()))
     shutil.copy(kernel, os.path.join(esp, "kura", "kernel.elf"))
     open(os.path.join(esp, "kura", "initrd.img"), "wb").write(initrd)
     open(os.path.join(esp, "kura", "boot.sig"), "wb").write(sig)
@@ -460,6 +478,8 @@ def clean_copy(dst):
         shutil.copy2(src, os.path.join(dst, rel))
     os.makedirs(os.path.join(dst, "keys"), exist_ok=True)
     shutil.copy(KEY, os.path.join(dst, "keys", "dev_ed25519.pem"))
+    # Secure Boot の db の鍵も写す：同じ鍵で署名したブートローダ（RSA PKCS#1 v1.5 は決定的）まで比べるため
+    shutil.copytree(SB_KEYS, os.path.join(dst, "keys", "secureboot"), dirs_exist_ok=True)
 
 
 def rebuild_elsewhere(dst, env_extra, umask):
@@ -944,12 +964,27 @@ def key_check(out):
     return ok
 
 
+OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
+
+
+def firmware_args(vars_fd, sb):
+    """OVMF の引数。sb なら Secure Boot 版（SMM が要る）と、PK・KEK・db を登録した変数ストア"""
+    if sb:
+        secureboot.enroll(OVMF_VARS, vars_fd, secureboot.keys(SB_KEYS))
+        return ["-global", "driver=cfi.pflash01,property=secure,value=on",
+                "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
+                "-drive", "if=pflash,format=raw,file=" + vars_fd]
+    shutil.copy(OVMF_VARS, vars_fd)
+    return ["-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "-drive", "if=pflash,format=raw,file=" + vars_fd]
+
+
 def qemu(timeout=120, extra=(), mem="512", smp=None):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
-    shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
-    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", mem, "-smp", smp or os.environ.get("KURA_SMP", "4"), "-nographic", "-no-reboot",
-           "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
-           "-drive", "if=pflash,format=raw,file=" + vars_fd,
+    sb = use_secureboot()
+    machine = "q35,smm=on" if sb else "q35"
+    cmd = ["qemu-system-x86_64", "-machine", machine, "-cpu", "max", "-m", mem, "-smp", smp or os.environ.get("KURA_SMP", "4"), "-nographic", "-no-reboot",
+           ] + firmware_args(vars_fd, sb) + [
            "-drive", "format=raw,file=" + (ESP_IMAGE if ESP_IMAGE else "fat:rw:" + os.path.join(BUILD, "esp")),
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + net_args() + list(extra)
     tpm_args, tpm_proc = start_swtpm()
@@ -962,7 +997,7 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
     dumped = False
     if os.path.exists("/dev/kvm"):
         # KVM では、割込みの再マップ（intel-iommu の intremap、SR-03）は IOAPIC を QEMU 側に置く split でないと動かない
-        cmd[cmd.index("q35")] = "q35,kernel-irqchip=split"
+        cmd[cmd.index(machine)] = machine + ",kernel-irqchip=split"
         cmd[1:1] = ["-enable-kvm"]
     start_echo_servers()
     start = time.time()
@@ -1039,7 +1074,8 @@ def patch_loader():
     i = b.find(b"Kura boot loader")
     assert i >= 0
     b[i + 15] = ord("R")
-    open(p, "wb").write(bytes(b))
+    # 別の（正しく署名された）ブートローダを模すので、署名し直す（Secure Boot で拒まれないように）
+    open(p, "wb").write(sign_loader(bytes(b)))
 
 
 def authenticode(pe):
@@ -1082,7 +1118,7 @@ def build_loader(version):
     import re
     try:
         open(VERSION_TSR, "w").write(re.sub(r"LOADER_VERSION: u64 = \d+", "LOADER_VERSION: u64 = %d" % version, orig))
-        data = open(os.path.join(build_pkg("boot"), "kura_boot.efi"), "rb").read()
+        data = sign_loader(open(os.path.join(build_pkg("boot"), "kura_boot.efi"), "rb").read())
     finally:
         open(VERSION_TSR, "w").write(orig)
         build_pkg("boot")
@@ -1249,6 +1285,43 @@ def stage_loader_update(files, efi, version, corrupt=False):
     return authenticode(efi)
 
 
+def sb_probe(name, loader, stage=None, timeout=90):
+    """Secure Boot の OVMF で、build/esp のブートローダを loader に替えて起動し、ブートローダが動き出したか・拒まれたかが分かるまでの出力を返す
+    （ネットワーク・TPM なし）。stage は ESP に足すファイル {相対パス: 中身}"""
+    d = os.path.join(BUILD, "sb", name)
+    shutil.rmtree(d, ignore_errors=True)
+    shutil.copytree(os.path.join(BUILD, "esp"), d)
+    open(os.path.join(d, "EFI", "BOOT", "BOOTX64.EFI"), "wb").write(loader)
+    for rel, data in (stage or {}).items():
+        os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+        open(os.path.join(d, rel), "wb").write(data)
+    cmd = (["qemu-system-x86_64", "-machine", "q35,smm=on", "-cpu", "max", "-m", "512", "-nographic", "-no-reboot", "-net", "none"]
+           + firmware_args(os.path.join(BUILD, "sb", name + "-vars.fd"), True)
+           + ["-drive", "format=raw,file=fat:rw:" + d, "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"])
+    if os.path.exists("/dev/kvm"):
+        cmd[1:1] = ["-enable-kvm"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    out = bytearray()
+    end = time.time() + timeout
+    import select
+    while time.time() < end:
+        r, _, _ = select.select([p.stdout], [], [], 1)
+        if r:
+            b = os.read(p.stdout.fileno(), 4096)
+            if not b:
+                break
+            out += b
+        # ファームウェアが拒んだ、またはブートローダが署名の検証（または更新の判断）まで進んだら止める
+        if b"Access Denied" in out or b"No bootable option" in out or b"signature OK (Ed25519)" in out and (stage is None or re.search(rb"boot loader update[^\n]*\n", out)):
+            break
+    p.kill()
+    p.wait()
+    text = out.decode("utf-8", "replace").replace("\x1b", "")
+    lines = [l.strip() for l in text.splitlines() if "BdsDxe:" in l or "KURA-BOOT" in l]
+    print("\n".join("  [%s] %s" % (name, l[l.find("BdsDxe:") if "BdsDxe:" in l else l.find("KURA-BOOT"):]) for l in lines), flush=True)
+    return text
+
+
 def main():
     global MEMDUMP
     cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
@@ -1281,7 +1354,8 @@ def main():
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
               and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux") and msi_check(out)
-              and key_check(out) and "AUDIT-CHECK: PASS" in dc)
+              and key_check(out) and "AUDIT-CHECK: PASS" in dc
+              and (not use_secureboot() or ("KURA-BOOT: UEFI Secure Boot: enabled" in out and "KTEST: SB-1 PASS" in out)))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "repro":
@@ -1489,6 +1563,42 @@ def main():
         ok = ("KTEST: ALL PASSED" in out and "HOST-HTTP: PASS" in out and "KTEST: T-12-NGINX PASS" in out
               and "compat layer started for nginx-linux" in out and ring_check(out, "nginx-linux"))
         print("\nkura: T-12 (nginx)", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-secureboot":
+        # FR-01：ファームウェア（OVMF、Secure Boot 有効、PK・KEK・db は keys/secureboot の鍵）が、db の鍵で署名したブートローダだけを動かすこと。
+        # 未署名・署名した後で 1 バイト変えたもの・db にない鍵（KEK）で署名したものは Access Denied。Secure Boot の下では、
+        # ブートローダは Secure Boot の署名のない新しいブートローダへの更新を拒む
+        build()
+        k = secureboot.keys(SB_KEYS)
+        raw = secureboot.strip(open(os.path.join(BUILD, "esp", "EFI", "BOOT", "BOOTX64.EFI"), "rb").read())
+        good = sign_loader(raw)
+        bad = bytearray(good)
+        i = bad.find(b"Kura boot loader")
+        bad[i + 15] = ord("R")
+        wrong = secureboot.sign(raw, k["KEK"][0], k["KEK"][1], authenticode)
+        o_good = sb_probe("signed", good)
+        o_unsigned = sb_probe("unsigned", raw)
+        o_tampered = sb_probe("tampered", bytes(bad))
+        o_wrong = sb_probe("wrong-key", wrong)
+        # 署名のない版 2 を、正しい更新の申込み（開発用の Ed25519 の鍵）と一緒に置く
+        v2 = secureboot.strip(build_loader(2))
+        body = struct.pack("<QQ", LOADER_UPDATE_MAGIC, 2) + hashlib.sha256(v2).digest() + authenticode(v2)
+        o_update = sb_probe("unsigned-update", good, {"kura/update/BOOTX64.EFI": v2, "kura/update/loader.sig": body + key().sign(body)})
+        def refused(o):
+            return "Access Denied" in o and "KURA-BOOT" not in o
+        checks = [
+            ("signed with the db key: the boot loader runs and sees Secure Boot enabled",
+             "UEFI Secure Boot: enabled" in o_good and "signature OK (Ed25519)" in o_good),
+            ("unsigned boot loader: refused by the firmware", refused(o_unsigned)),
+            ("signed, then one byte changed: refused by the firmware", refused(o_tampered)),
+            ("signed with a key that is not in db (KEK): refused by the firmware", refused(o_wrong)),
+            ("staged update without a Secure Boot signature: refused by the boot loader",
+             "update refused: the new boot loader has no Secure Boot signature" in o_update),
+        ]
+        for what, ok in checks:
+            print("SB-CHECK: %s %s" % ("PASS" if ok else "FAIL", what))
+        ok = all(c[1] for c in checks)
+        print("\nkura: UEFI Secure Boot", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)

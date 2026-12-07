@@ -224,6 +224,7 @@ pub fn init(h: &Handoff) {
     }
     bi.root_cnode_bits = ROOT_CNODE_BITS as u8
     bi.tpm = h.tpm
+    bi.secure_boot = h.secure_boot
     bi.cet = (if kura_kernel.arch.cet.ibt() { kura_abi.CET_IBT } else { 0 }) | (if kura_kernel.arch.cet.shstk() { kura_abi.CET_SHSTK } else { 0 })
     // 鍵用のメモリ領域（SR-10）：鍵用の Untyped として root に渡す。機械の秘密は、そこから作った鍵用の Frame の先頭に窓を通して写し、
     // Handoff の写しは消す（カーネルは使わない、SR-09。BootInfo にも書かない）

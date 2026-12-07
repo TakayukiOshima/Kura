@@ -89,8 +89,11 @@ fn write_slot(slot: usize) -> bool {
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     let b = unsafe { CTAG[slot] } - 1
     let ok = dev(kura_abi.BLK_WRITE, b, 1)
+    // 書けなかったブロック（ブロックサーバの再起動中など）は汚れたまま残し、次の sync で書き直す。
+    // 以前はここで汚れを消していたため、再起動中に書いたビットマップが失われ、後で書けた inode が
+    // ビットマップで空きのブロックを指すことがあった（test-persist の DISK-CHECK で見つけた）
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-    unsafe { CDIRTY[slot] = 0 }
+    if ok { unsafe { CDIRTY[slot] = 0 } }
     ok
 }
 
@@ -103,28 +106,46 @@ pub fn sync() -> bool {
     if !any { return true }
     let b = sys.call(BLK, kura_abi.BLK_TX_BEGIN, 0, [0; 4])
     let in_tx = b.err() == kura_abi.OK && b.mr(0) == kura_abi.OK
-    let ok = sync_blocks()
+    let (ok, written) = sync_blocks()
     if !in_tx { return ok }
     let c = sys.call(BLK, kura_abi.BLK_TX_COMMIT, 0, [0; 4])
-    // SAFETY: 同上
-    if c.err() != kura_abi.OK || c.mr(0) != kura_abi.OK { unsafe { IO_ERRORS += 1 }; return false }
+    if c.err() != kura_abi.OK || c.mr(0) != kura_abi.OK {
+        // トランザクションが確定しなかった（ブロックサーバの再起動など）：書いたブロックをまた汚れた状態に戻し、次の sync で
+        // 同じ内容をもう一度書く（確定していた場合も、同じ内容の書き直しなので害はない）
+        // SAFETY: 同上
+        unsafe {
+            IO_ERRORS += 1
+            let mut i: usize = 0
+            while i < NC {
+                if written & (1u64 << i as u64) != 0 && CTAG[i] != 0 && CDIRTY[i] == 0 { DSEQ += 1; CDIRTY[i] = DSEQ }
+                i += 1
+            }
+        }
+        return false
+    }
     ok
 }
 
-fn sync_blocks() -> bool {
+/// 汚れたブロックを書く：(すべて書けたか, 書けたスロットの集合（ビット i = スロット i）)
+fn sync_blocks() -> (bool, u64) {
     let mut ok = true
+    let mut written: u64 = 0
+    // 汚した順に 1 回ずつ書く（書けなかったものは汚れたまま残るので、順番の番号で進める）
+    let mut last: u64 = 0
     loop {
         let mut best: usize = NC
         let mut i: usize = 0
         while i < NC {
             // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-            unsafe { if CDIRTY[i] != 0 && (best == NC || CDIRTY[i] < CDIRTY[best]) { best = i } }
+            unsafe { if CDIRTY[i] > last && (best == NC || CDIRTY[i] < CDIRTY[best]) { best = i } }
             i += 1
         }
         if best == NC { break }
-        if !write_slot(best) { ok = false }
+        // SAFETY: 同上
+        last = unsafe { CDIRTY[best] }
+        if write_slot(best) { written |= 1u64 << best as u64 } else { ok = false }
     }
-    ok
+    (ok, written)
 }
 
 /// ブロック b のキャッシュの位置（なければ読み込む。読めなければ None）
@@ -137,15 +158,22 @@ fn get(b: u64, load: bool) -> Option[usize] {
             if CTAG[i] == b + 1 { CUSE[i] = CLOCK; return Some(i) }
             i += 1
         }
-        // 追い出す：きれいなブロックのうち最も古いもの（汚れたものしかなければ先に書く）
-        let mut v: usize = 0
+        // 追い出す：空き、なければきれいなブロックのうち最も古いもの。汚れたものしかなければ最も古いものを先に書く
+        // （操作の途中の汚れたブロックをトランザクションの外で書くと、その操作の一部だけがディスクに残るため避ける）。
+        // 書けなければ追い出さない（読み書きは失敗する）
+        let mut v: usize = NC
         let mut j: usize = 0
         while j < NC {
             if CTAG[j] == 0 { v = j; break }
-            if CUSE[j] < CUSE[v] { v = j }
+            if CDIRTY[j] == 0 && (v == NC || CUSE[j] < CUSE[v]) { v = j }
             j += 1
         }
-        if CDIRTY[v] != 0 { write_slot(v); }
+        if v == NC {
+            v = 0
+            j = 1
+            while j < NC { if CUSE[j] < CUSE[v] { v = j }; j += 1 }
+            if !write_slot(v) { return None }
+        }
         CTAG[v] = b + 1
         CUSE[v] = CLOCK
         CDIRTY[v] = 0

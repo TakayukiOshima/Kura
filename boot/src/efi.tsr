@@ -118,6 +118,20 @@ impl Efi {
 
     pub fn exit_boot_services(&self, key: u64) -> bool { call2(self.bsf(BS_EXIT_BOOT_SERVICES), self.image, key) == EFI_SUCCESS }
 
+    /// UEFI の変数（1 バイトのもの）を読む（ランタイムサービスの GetVariable）。なければ、または大きさが違えば None
+    pub fn var_u8(&self, name: &str, g: u64) -> Option[u8] {
+        let b = name.as_bytes()
+        let mut n: [32]u16 = [0; 32]
+        let mut i = 0
+        while i < b.len() && i < 31 { n[i] = b[i] as u16; i += 1 }
+        let mut size: u64 = 8
+        let mut data: u64 = 0
+        // EFI_SYSTEM_TABLE の RuntimeServices（+88）、EFI_RUNTIME_SERVICES の GetVariable（+72）
+        let gv = rd(rd(self.st + 88) + 72)
+        let r = call5(gv, &n as *const [32]u16 as u64, g, 0, &mut size as *mut u64 as u64, &mut data as *mut u64 as u64)
+        if r != EFI_SUCCESS || size != 1 { None } else { Some(data as u8) }
+    }
+
     /// 構成表から GUID の表を探す（ACPI の RSDP など）
     pub fn config_table(&self, g: u64) -> u64 {
         let n = rd(self.st + 104)
