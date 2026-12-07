@@ -305,6 +305,7 @@ SMP の試験（FR-10）：
 | F-3 | 名前の変更・一覧・空でないディレクトリの削除・削除 | 合格（空でなければ拒否） |
 | F-4 | badge による権限 | 合格（/srv/www の権限では /data に触れず、/data の権限では /srv/www に触れない。.. でも出られない。PermissionDenied は監査に記録） |
 | F-5 | 64 KiB を書いて fsync | 合格（QEMU の終了後、ホストがディスクから読んで一致を確認） |
+| F-6 | 消したディレクトリのブロック（キャッシュに残ったもの）を新しいファイルと間接ブロックが再利用 | 合格（どのブロックも 0 から始まる。以前は古いディレクトリ項目がブロック番号として読まれ、test-persist の DISK-CHECK がまれに失敗した） |
 | LINUX-TEST udp・udp6・signal・pipe | Linux の実行ファイルから UDP（ループバックで sendto・recvfrom・connect・poll。AF_INET6 の ::1 で sockaddr_in6 と 3,000 バイトのデータグラム）、シグナル（ハンドラと siginfo・マスクと保留・SIG_IGN・SIGSEGV のハンドラでページを直して再実行・alarm と pause の EINTR）、pipe2・eventfd・socketpair・poll・select・statx・chdir/getcwd | 合格（同じ実行ファイルが Linux でも同じ結果。IPv6 のないホストでは udp6 を飛ばす） |
 | LINUX-TEST disk | Linux の実行ファイルから mkdir・open（O_CREAT・O_TRUNC・O_APPEND）・write・pwrite64・fsync・read・fstat・ftruncate・rename・getdents64・unlink・rmdir | 合格（/srv/www への書込みは EROFS） |
 | J-1 | ブロックサーバをジャーナルのコミットの記録を書いた直後に異常終了させる | 合格（root task が再起動し、ブロックサーバが確定済みのトランザクションを書き直す。書いた内容はホストの検査で確認） |

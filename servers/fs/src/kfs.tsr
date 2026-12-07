@@ -220,9 +220,23 @@ pub fn wr8(b: u64, off: u64, v: u64) {
 pub fn wr32(b: u64, off: u64, v: u64) { let mut k: u64 = 0; while k < 4 { wr8(b, off + k, v >> (8 * k)); k += 1 } }
 pub fn wr64(b: u64, off: u64, v: u64) { wr32(b, off, v & 0xFFFF_FFFF); wr32(b, off + 4, v >> 32) }
 
-/// 新しいブロックを 0 で埋めた状態でキャッシュに置く（ディスクから読まない）
-fn fresh(b: u64) {
-    match get(b, false) { Some(s) => dirty(s), None => {} }
+/// 新しいブロックを 0 で埋めた状態でキャッシュに置く（ディスクから読まない）。
+/// 解放したばかりのブロックはまだキャッシュに残っていることがあるので、見つかった場合も必ず 0 で埋める
+/// （以前は読み込まないときだけ埋めていたため、消したディレクトリのブロックを間接ブロックに再利用すると、古い
+/// ディレクトリ項目の名前の長さや文字がブロック番号として読まれた。test-persist の DISK-CHECK で見つけた）
+fn fresh(b: u64) -> bool {
+    match get(b, false) {
+        Some(s) => {
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+            unsafe {
+                let mut k: usize = 0
+                while k < 4096 { CDATA[s * 4096 + k] = 0; k += 1 }
+            }
+            dirty(s)
+            true
+        }
+        None => false
+    }
 }
 
 /// キャッシュを捨てる（ファイルサーバの再起動・試験用）
@@ -366,8 +380,9 @@ fn alloc_block() -> u64 {
             if rd8(blk, (b % 32768) / 8) == 0xFF { b += 8; continue }
         }
         if !bit(b) {
+            // キャッシュに 0 で埋めた形で置けなければ割り当てない（ディスクの古い中身が見えてしまうため）
+            if !fresh(b) { return 0 }
             set_bit(b, true)
-            fresh(b)
             return b
         }
         b += 1

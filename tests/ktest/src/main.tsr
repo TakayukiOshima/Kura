@@ -1018,6 +1018,35 @@ fn fs_tests() {
     let fs5 = sys.call(CAP_FS_DATA, kura_abi.FS_FSYNC, 1, [o5.mr(1), 0, 0, 0]).mr(0)
     sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [o5.mr(1), 0, 0, 0]);
     result("F-5", w5 == 65536 && fs5 == kura_abi.OK, "64 KiB file written and flushed (checked on the host after shutdown)")
+    // F-6：消したディレクトリのブロック（まだファイルサーバのキャッシュに残っている）を新しいファイルが再利用しても、0 から始まる。
+    // 以前は古いディレクトリ項目が残り、間接ブロックに再利用されるとその文字がブロック番号として読まれた
+    let m6 = fsd(CAP_FS_DATA, kura_abi.FS_MKDIR, "/data/z6", 0).mr(0)
+    let c6 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/z6/abcdefghi", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE)
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [c6.mr(1), 0, 0, 0]);
+    let u6 = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/z6/abcdefghi", 0).mr(0)
+    let r6 = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/z6", 1).mr(0)
+    let o6 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/zero6.bin", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE | kura_abi.FS_O_TRUNC)
+    let h6 = o6.mr(1)
+    // 40 ブロック（間接ブロックも作る）の各末尾に 1 バイトずつ書き、各ブロックの先頭 128 バイトが 0 であることを確かめる
+    let mut zero6 = o6.mr(0) == kura_abi.OK
+    let mut q: u64 = 0
+    while q < 40 && zero6 {
+        sys.put_bytes("Z".as_bytes())
+        if sys.call(CAP_FS_DATA, kura_abi.FS_WRITE, sys.words_for(1), [h6, q * 4096 + 4095, 1, 0]).mr(0) != kura_abi.OK { zero6 = false }
+        q += 1
+    }
+    q = 0
+    while q < 40 && zero6 {
+        let r = sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h6, q * 4096, 0, 128])
+        if r.mr(0) != kura_abi.OK || r.mr(1) != 128 { zero6 = false }
+        let mut k: u64 = 0
+        while k < 128 && zero6 { if sys.get_byte(k) != 0 { zero6 = false }; k += 1 }
+        q += 1
+    }
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [h6, 0, 0, 0]);
+    let d6 = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/zero6.bin", 0).mr(0)
+    result("F-6", m6 == kura_abi.OK && c6.mr(0) == kura_abi.OK && u6 == kura_abi.OK && r6 == kura_abi.OK && d6 == kura_abi.OK && zero6,
+           "a block freed from a removed directory and reused by a new file (and its indirect block) reads as zeros")
 
     // J-1（ジャーナル）：ファイルを作っておき、ブロックサーバに「次のコミットでジャーナルを書いた直後に異常終了」を合図してから書く。
     // root task が再起動し、ブロックサーバは起動時に確定済みのトランザクションを書き直す（内容は QEMU の終了後にホストが確かめる）
