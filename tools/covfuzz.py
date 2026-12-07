@@ -439,6 +439,9 @@ def fs_seeds():
                             fs_req(0, 0x202, (1, 0xC000, 8, 0), b"3gibyte!", flags=0x20) + fs_req(0, 0x201, (1, 66, 0, 64), flags=0x20) +
                             fs_req(0, 0x203, (1,)) + fs_req(0, 0x207, (1, 65), flags=0x20) + fs_req(0, 0x201, (1, 0xC000, 0, 8), flags=0x20) +
                             fs_req(0, 0x207, (1, 0)) + fs_req(0, 0x204, (1,)) + fs_req(0, 0x208, (0,), b"huge.bin"))
+    # / （inode 1）の種別がファイルで大きさが 2^40：ディレクトリとしての走査は MAX_DIR まで（MAX_FILE まで走査して止まった）
+    S["corrupt_dir_type"] = (disk_patch(2, 128 * 1, struct.pack("<I", 1)) + disk_patch(2, 128 * 1 + 8, struct.pack("<Q", 1 << 40)) +
+                             fs_req(0, 0x200, (0, 0), b"missing") + fs_req(0, 0x208, (0,), b"hello.txt"))
     S["damaged_superblock"] = disk_patch(0, 48, struct.pack("<Q", 1 << 62)) + S["read_hello"]
     S["unformatted"] = disk_patch(0, 0, b"\0" * 8) + S["create_write"]
     return S

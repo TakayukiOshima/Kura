@@ -420,6 +420,9 @@ pub fn isize(i: u64) -> u64 {
     let max = if itype(i) == T_DIR { MAX_DIR } else { MAX_FILE }
     if s > max { max } else { s }
 }
+/// ディレクトリとして走査する大きさ。種別の欄が壊れていても（ディレクトリの中の inode がファイルになっていても）
+/// MAX_DIR を超えて走査しない（covfuzz で見つけた：MAX_FILE（約 4 GiB）まで 6,700 万項目を走査して止まった）
+fn dsize(d: u64) -> u64 { let s = isize(d); if s > MAX_DIR { MAX_DIR } else { s } }
 pub fn imtime(i: u64) -> u64 { rd64(ino_blk(i), ino_off(i) + 16) }
 fn set_size(i: u64, s: u64) {
     wr64(ino_blk(i), ino_off(i) + 8, s)
@@ -619,7 +622,7 @@ fn name_eq(blk: u64, off: u64, name: &[]u8) -> bool {
 
 /// ディレクトリ d の中の name（なければ 0）。見つかれば（inode、ブロック、位置）
 fn dir_find(d: u64, name: &[]u8) -> (u64, u64, u64) {
-    let size = isize(d)
+    let size = dsize(d)
     let mut pos: u64 = 0
     while pos < size {
         let x = bmap(d, pos / BS, false)
@@ -635,7 +638,7 @@ fn dir_find(d: u64, name: &[]u8) -> (u64, u64, u64) {
 
 fn dir_add(d: u64, name: &[]u8, ino: u64, t: u64) -> u64 {
     if name.len() == 0 || name.len() as u64 > NAME_MAX { return kura_abi.E_INVALID_ARGUMENT }
-    let size = isize(d)
+    let size = dsize(d)
     let mut pos: u64 = 0
     // 空いた項目を探し、なければ末尾に足す
     while pos < size {
@@ -658,7 +661,7 @@ fn dir_add(d: u64, name: &[]u8, ino: u64, t: u64) -> u64 {
 }
 
 fn dir_empty(d: u64) -> bool {
-    let size = isize(d)
+    let size = dsize(d)
     let mut pos: u64 = 0
     while pos < size {
         let x = bmap(d, pos / BS, false)
@@ -670,7 +673,7 @@ fn dir_empty(d: u64) -> bool {
 
 /// ディレクトリ d の idx 番目の使用中の項目：（inode、名前の長さ）。名前は name に入る
 pub fn dir_entry(d: u64, idx: u64, name: &mut [64]u8) -> Option[(u64, u64)] {
-    let size = isize(d)
+    let size = dsize(d)
     let mut pos: u64 = 0
     let mut seen: u64 = 0
     while pos < size {
