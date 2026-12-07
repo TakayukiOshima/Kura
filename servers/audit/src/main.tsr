@@ -22,7 +22,7 @@ const CAP_FS: u64 = server.S_POLICY_CAPS
 /// ディスクに書く前の記録を置く輪（通し番号 % CAP で引く。最近の CAP 件は Read にもここから答える）
 const CAP: u64 = 256
 /// ディスクを使えるか分かる前に届いた出来事（時刻・送り手・種別・内容 2 つ）
-const EARLY: u64 = 128
+const EARLY: u64 = 1024
 /// 1 回の書込みの記録の数（IPC バッファの 928 バイトに 7 件）
 const BATCH: u64 = 7
 /// ファイルサーバがまだ受け付けていないかを確かめる Call のタイムアウトと、ふつうの Call のタイムアウト
@@ -43,14 +43,14 @@ const ST_DISK: u64 = 1
 const ST_MEM: u64 = 2
 
 static mut BUF: [32768]u8 = [0; 32768]
-static mut EV: [640]u64 = [0; 640]
+static mut EV: [5120]u64 = [0; 5120]
 
 fn buf() -> &'static mut [32768]u8 {
     // SAFETY: 監査サーバは単一スレッド
     unsafe { &mut BUF }
 }
 
-fn ev() -> &'static mut [640]u64 {
+fn ev() -> &'static mut [5120]u64 {
     // SAFETY: 同上
     unsafe { &mut EV }
 }
@@ -278,6 +278,8 @@ impl Log {
         let mut i: u64 = 0
         while i < self.nearly {
             let o = (i * 5) as usize
+            // 輪が一杯になりそうならディスクへ書いてから続ける
+            if self.next - self.flushed + 8 > CAP { self.flush(true) }
             self.commit(ev()[o], ev()[o + 1], ev()[o + 2], ev()[o + 3], ev()[o + 4])
             i += 1
         }
