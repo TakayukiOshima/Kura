@@ -137,6 +137,24 @@ memory_mib = 2
 restart = "always"
 caps = []
 
+# NTP サーバ（FR-26）：実時間の時計を合わせる権限（clock）を持つ唯一のサーバ。ほかに持つのは外への UDP（一時ポートだけ、
+# NET_BADGE_CONNECT）・/srv/etc の読取（設定 ntp.conf、FS_DIR_ETC | 読取）・乱数（問い合わせごとの nonce）だけ
+[[server]]
+name = "ntp"
+core = 3
+image = "ntp.elf"
+clock = true
+priority = 130
+budget_us = 1000
+period_us = 10000
+memory_mib = 1
+restart = "always"
+caps = [
+  { to = "net",  kind = "endpoint", rights = "W", badge = 0x20000 },
+  { to = "fs",   kind = "endpoint", rights = "W", badge = 0x1004 },
+  { to = "keys", kind = "endpoint", rights = "W", badge = 2 },
+]
+
 # Linux 互換レイヤ（基本設計書 7.4）：Linux の静的な実行ファイル hello-linux を動かす。
 # アプリに渡すのは /srv/www の読取権・/data の読み書きの権限・8080 番の待受権（TCP と UDP、0x10000 | 8080）・乱数だけ
 [[server]]
@@ -215,4 +233,6 @@ caps = [
   # ネットワークサーバとの共有リング（ゼロコピー）：外への接続用の送信権の側に 1 つ、待受の側に 1 つ
   { to = "net",   kind = "ring", badge = 0x60000, slots = 1 },
   { to = "net",   kind = "ring", badge = 443, slots = 1 },
+  # NTP サーバ：同期の状態を問い合わせる（FR-26）
+  { to = "ntp",   kind = "endpoint", rights = "W" },
 ]

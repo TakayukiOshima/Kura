@@ -110,10 +110,10 @@ fn alloc_on_node(typ: u64, bits: u64, slot: u64, node: u64) -> (u64, u64) {
 fn core_of(p: &Server) -> u64 { if p.core < bi().core_count as u64 { p.core } else { 0 } }
 
 /// サーバのメモリを置いたノード
-static mut MEM_NODE: [12]u64 = [0; 12]
+static mut MEM_NODE: [16]u64 = [0; 16]
 
 /// サーバ i に鍵用の Untyped（slot_key(i)）を作れたか
-static mut KEY_OK: [12]bool = [false; 12]
+static mut KEY_OK: [16]bool = [false; 16]
 /// 機械の秘密の Frame をマップしたサーバ（番号 + 1、0 ならなし）
 static mut MK_MAPPED: u64 = 0
 
@@ -190,7 +190,7 @@ impl Builder {
 }
 
 /// サーバごとのデバイスの割当て
-static mut GRANTS: [12]dev.Grant = [dev.empty_grant(); 12]
+static mut GRANTS: [16]dev.Grant = [dev.empty_grant(); 16]
 
 // ---------------- アプリとネットワークサーバの共有リング（policy の kind = "ring"） ----------------
 
@@ -218,7 +218,7 @@ static mut RING_MAP_PEER: [256]u64 = [0; 256]
 static mut NRING_FRAMES: u64 = 0
 
 /// ポリシーの kind = "ring" からリングを作る（起動時に 1 回）
-fn make_rings(ps: &[12]Server, n: usize) {
+fn make_rings(ps: &[16]Server, n: usize) {
     let mut i = 0
     while i < n {
         let p = ps[i]
@@ -316,7 +316,7 @@ fn ring_map(b: &mut Builder, i: u64) {
 @align(4096)
 static mut INFO_PAGE: [4096]u8 = [0; 4096]
 
-fn find_server(ps: &[12]Server, n: usize, name: &[]u8) -> Option[u64] {
+fn find_server(ps: &[16]Server, n: usize, name: &[]u8) -> Option[u64] {
     let mut i = 0
     while i < n {
         let a = ps[i].name
@@ -332,7 +332,7 @@ fn find_server(ps: &[12]Server, n: usize, name: &[]u8) -> Option[u64] {
 }
 
 /// サーバ i を起動する（初回・再起動の両方）
-fn spawn(ps: &[12]Server, n: usize, i: u64) {
+fn spawn(ps: &[16]Server, n: usize, i: u64) {
     let p = ps[i as usize]
     let img_name = p.image
     let img = initrd()
@@ -533,6 +533,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         k3 += 1
     }
     ring_map(&mut b, i)
+    // 実時間の時計を合わせる権限（FR-26）：root は元を持ち続け、clock = true のサーバに複製を渡す
+    if p.clock { check(inv.copy(cn, server.S_CLOCK, ROOT_CN, kura_abi.SLOT_CLOCK_CONTROL, kura_abi.R_WRITE), "copy clock control") }
     match find_server(ps, n, "audit".as_bytes()) {
         Some(a) => if a != i { check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, i + 1), "mint audit cap") }
         None => {}
@@ -553,7 +555,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         }
         check(inv.copy(cn, server.S_SCHED_CONTROL, ROOT_CN, bi().sched_control_start, kura_abi.R_ALL), "sched control")
         let mut k: u64 = 0
-        while bi().sched_control_start + k < bi().sched_control_end {
+        while bi().sched_control_start + k < bi().sched_control_end && server.S_SCHED_CONTROLS + k < server.S_FREE {
             check(inv.copy(cn, server.S_SCHED_CONTROLS + k, ROOT_CN, bi().sched_control_start + k, kura_abi.R_ALL), "sched controls")
             k += 1
         }
@@ -689,7 +691,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     // ポリシー（initrd 内、ブートローダが署名を検証済み）
     let img = initrd()
     let (poff, plen) = match boot.initrd_find(img, "policy.toml") { Some(x) => x, None => panic("policy.toml not found in initrd") }
-    let mut ps: [12]Server = [policy.empty_server(); 12]
+    let mut ps: [16]Server = [policy.empty_server(); 16]
     let n = match policy.parse(&img[poff..poff + plen], &mut ps) {
         Ok(n) => n
         Err(line) => {
@@ -703,7 +705,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     make_rings(&ps, n)
     check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, SLOT_ROOT_EP), "root endpoint")
     check(alloc_general(kura_abi.OBJ_REPLY, 0, SLOT_ROOT_REPLY), "root reply")
-    let mut restarts: [12]u64 = [0; 12]
+    let mut restarts: [16]u64 = [0; 16]
     let mut i: u64 = 0
     while i < n as u64 {
         check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, slot_service(i)), "service endpoint")

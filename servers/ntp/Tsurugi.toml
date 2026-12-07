@@ -1,0 +1,17 @@
+[package]
+name = "kura_ntp"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+std = "core"
+
+[target]
+kind = "freestanding"
+linker-script = "../../libos/user.ld"
+entry = "_start"
+# Intel CET（SR-05）：関数の入口に endbr64（IBT）、シャドースタックに対応したコード
+cf-protection = "full"
+
+[dependencies]
+kura_abi = { path = "../../abi" }
+kura_libos = { path = "../../libos" }

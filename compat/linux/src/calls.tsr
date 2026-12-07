@@ -352,8 +352,9 @@ fn statx_into(i: u64, b: u64) -> i64 {
     mem.w64(b + 40, size)
     mem.w64(b + 48, (size + 511) / 512)
     if mt != 0 {
-        mem.w64(b + 112, EPOCH_BASE + mt / 1_000_000_000)
-        mem.w32(b + 120, (mt % 1_000_000_000) as u32)
+        let w = wall_of(mt)
+        mem.w64(b + 112, w / 1_000_000_000)
+        mem.w32(b + 120, (w % 1_000_000_000) as u32)
     }
     0
 }
@@ -601,10 +602,11 @@ fn stat_into(i: u64, sb: u64) -> i64 {
     mem.w64(sb + 48, size)
     mem.w64(sb + 56, 4096)
     mem.w64(sb + 64, (size + 511) / 512)
-    // 更新時刻（st_mtim）：起動からの時間に、CLOCK_REALTIME と同じ起点を足す
+    // 更新時刻（st_mtim）：ファイルサーバが書いた実時間（古い形の起動からの時間なら今の起点を足す）
     if mtime != 0 {
-        mem.w64(sb + 88, EPOCH_BASE + mtime / 1_000_000_000)
-        mem.w64(sb + 96, mtime % 1_000_000_000)
+        let w = wall_of(mtime)
+        mem.w64(sb + 88, w / 1_000_000_000)
+        mem.w64(sb + 96, w % 1_000_000_000)
     }
     0
 }
@@ -1065,8 +1067,22 @@ pub fn free_reply(r: u64) {
 }
 
 // ---------------- 時刻 ----------------
-/// CLOCK_REALTIME の起点（起動時刻を 2026-12-01 00:00:00 UTC とみなす。NTP 同期は今後の版）
+/// 実時間がまだない（RTC も NTP もない）ときの CLOCK_REALTIME の起点（起動時刻を 2026-12-01 00:00:00 UTC とみなす）
 const EPOCH_BASE: u64 = 1_796_083_200
+
+/// CLOCK_REALTIME（UNIX 時刻の ns）：カーネルの実時間の時計（起動時の RTC、NTP サーバが合わせる、FR-26）
+fn realtime() -> u64 {
+    let (rt, _) = sys.realtime_ns()
+    if rt != 0 { rt } else { EPOCH_BASE * 1_000_000_000 + sys.time_ns() }
+}
+
+/// ファイルの更新時刻（ファイルサーバが書いた値）を実時間に。CLOCK_FLOOR_SEC より小さければ実時間のなかった起動の
+/// 起動からの時間なので、今の起点（実時間 - 起動からの時間）を足す（その起動の起点は分からないため近似）
+fn wall_of(t: u64) -> u64 {
+    if t >= kura_abi.CLOCK_FLOOR_SEC * 1_000_000_000 { return t }
+    let base = realtime() - sys.time_ns()
+    base + t
+}
 
 fn write_ts(addr: u64, ns: u64) -> i64 {
     if !mem.ok(addr, 16, true) { return -EFAULT }
@@ -1877,7 +1893,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             0
         }
         201 => {
-            let s = EPOCH_BASE + sys.time_ns() / 1_000_000_000
+            let s = realtime() / 1_000_000_000
             if a[0] != 0 && mem.ok(a[0], 8, true) { mem.w64(a[0], s) }
             s as i64
         }
@@ -1896,8 +1912,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         89 | 267 => -ENOENT
         96 => {
             if a[0] != 0 && mem.ok(a[0], 16, true) {
-                let ns = sys.time_ns()
-                mem.w64(a[0], EPOCH_BASE + ns / 1_000_000_000)
+                let ns = realtime()
+                mem.w64(a[0], ns / 1_000_000_000)
                 mem.w64(a[0] + 8, (ns % 1_000_000_000) / 1000)
             }
             0
@@ -1949,7 +1965,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         }
         228 => {
             let ns = sys.time_ns()
-            write_ts(a[1], if a[0] == 0 { ns + EPOCH_BASE * 1_000_000_000 } else { ns })
+            write_ts(a[1], if a[0] == 0 { realtime() } else { ns })
         }
         229 => write_ts(a[1], 1)
         217 => getdents(i0, a[1], a[2])

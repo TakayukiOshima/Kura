@@ -249,6 +249,7 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `servers/fs` | ファイルサーバ：/srv/www と /srv/etc（署名済み initrd、読取専用）と /data（KuraFS：スーパーブロック・ビットマップ・inode・ディレクトリ、操作ごとにブロックサーバのトランザクション） | 993 |
 | `servers/blk` | ブロックサーバ：ブロックごとの ChaCha20 と HMAC-SHA256、メタデータのハッシュの一覧と HMAC 付きのヘッダ、ジャーナル（コミットの記録・起動時の書き直し） | 662 |
 | `servers/tpm` | TPM サーバ：TIS のドライバ、PCR の読取り、/data の単調カウンタ、封印した鍵が閉じていることの確認 | 228 |
+| `servers/ntp` | NTP サーバ：SNTP のクライアント（問い合わせごとの nonce、最小遅延の測定、大きな差の拒否）、`/srv/etc/ntp.conf` の読込み、カーネルの実時間の時計を合わせる唯一のサーバ（FR-26） | 412（うちテスト 41） |
 | `servers/` の他 | audit・keys・drv | 208 |
 | `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む。TCP のソケットはネットワークサーバとの共有リングで運ぶ `compat/linux/src/ring.tsr`） | 3,135 |
 | `tests/ktest` | 結合テスト | 1,019 |
@@ -275,6 +276,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`） |
+| C-1〜C-3 | RTC を 2026-01-02 にして起動し、ホストの NTP サーバ（問い合わせごとにまず originate の違う 2030 年の偽の応答、次に正しい応答）に合わせさせる（FR-26） | 合格（NTP サーバがカーネルの時計を合わせ（出どころ CLOCK_SRC_SET）、ゲストの実時間がホストの時刻の ±5 秒に入る（`CLOCK-CHECK`）。ClockControl を持たない ktest は合わせられず、偽の応答はすべて拒まれる） |
 | SB-1 | UEFI Secure Boot（PK・KEK・db を登録した OVMF）で起動（FR-01） | 合格（ブートローダは SecureBoot = 1・SetupMode = 0 を読み、root task・ktest まで状態が届く。`test-secureboot`：未署名・改ざん・db にない鍵のブートローダはファームウェアが Access Denied、署名のない更新はブートローダが拒否） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
@@ -374,7 +376,7 @@ SMP の試験（FR-10）：
 | FR-23 | ○ | TCP/IP スタック（`servers/net`、Tsurugi で新規に実装）：Ethernet・ARP・IPv4・IPv6（近隣探索・SLAAC・拡張ヘッダ）・ICMP・ICMPv6・UDP・TCP・DHCP・IP の断片化と組立て（IPv4・IPv6、16 KiB まで、重なる断片は捨てる）。TCP はウィンドウスケール・タイムスタンプ・SACK（送受信）・順序の乱れたデータの保持・NewReno の輻輳制御（スロースタート・高速再送と高速回復）・RFC 6298 の RTT 推定と再送タイマ・ゼロウィンドウの探査。自分のアドレス宛ては IP 層で折り返す。ソケットは badge に結び付け、待受ポート・外への接続・UDP はポリシーで許可したものだけ。パケットフィルタは既定で全拒否。Linux 互換レイヤは AF_INET6 を扱う。NIC のマルチキュー（RSS）は試験の環境（QEMU の slirp）で使えないため未実装。ゼロコピーはドライバとスタックの間が共有 DMA メモリ、アプリとスタックの間が共有リング（ポリシーの `kind = "ring"`、1 つ 68 KiB：制御ページと受信・送信の 32 KiB ずつ。TCP のソケットの送受信バッファそのものとして使い、IPC は知らせるだけ） |
 | FR-24 | △ | 改ざん検知付きの読取専用 FS（/srv/www と /srv/etc（アプリの設定、公開しない）、署名済み initrd）と、書き込める FS（/data、KuraFS：ファイル・ディレクトリ・作成・書込み・切り詰め・名前の変更・削除・fsync）。/data はブロックサーバが暗号化・改ざん検知し、操作ごとにジャーナルで原子的に書く。どのディレクトリに触れるか・書けるかは badge で決まる。tmpfs、パーミッション・所有者・ハードリンク・シンボリックリンクはない。ファイルは最大 約 4 MiB（直接 20 ＋ 間接 1,024 ブロック） |
 | FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 160 の syscall 番号を扱う（ファイル・ディレクトリ・TCP と UDP のソケット・sendmsg/recvmsg・epoll・poll/select・io_uring のサブセット・パイプ・socketpair・eventfd・mmap/brk/mprotect・clone（スレッド）・futex・シグナル（sigaction・sigprocmask・kill/tgkill・ハンドラとフレーム・rt_sigreturn・例外の SIGSEGV/SIGILL/SIGFPE・alarm/setitimer・pause/sigsuspend）・statx・chdir/getcwd・時刻・乱数・資格情報など。うち約 20 は権限・所有者の変更など受け付けて無視するもの）。TCP のソケットはポリシーで渡された共有リングでネットワークサーバとデータを受け渡す（ゼロコピー）。対象外の syscall は ENOSYS を返して監査に記録。fork・execve・ptrace は提供しない。musl で静的リンクした nginx 1.24.0 が動く（`test-nginx`。nginx のために、待受中のソケットへの listen（backlog の変更）・送信バッファが一杯のときの sendfile の EAGAIN・root でない uid を直した）。glibc / musl の動的リンクは未確認 |
-| FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
+| FR-26 | ○ | RDRAND による乱数（鍵管理サーバ）。実時間の時計（`kernel/src/clock.tsr`）：カーネルは起動からの時間に足す差だけを持ち、起動時に CMOS の RTC で決め、NTP サーバ（`servers/ntp`）が SNTP で合わせ直す。合わせられるのは新しいケイパビリティ ClockControl（`L_CLOCK_SET`）を持つサーバだけで、root task がポリシーの `clock = true` のサーバ（NTP サーバ）にだけ複製を渡す。カーネルは 2026-01-01 より前・2100 年より後・未来や 10 秒より古い測定を拒み、合わせるたびに監査に記録する（`AUD_CLOCK_SET`）。誰でも読める（`SYS_DEBUG_TIME` の R9 が実時間、R10 が出どころ）。NTP サーバは問い合わせごとに 64 ビットの乱数を送信時刻の欄に入れ、応答の originate がそれと一致し送信元が問い合わせた相手のものだけを受け付け（偽の応答を拒む）、4 回の測定のうち往復の遅延が最小のものを使い、2 回目からは 1000 秒を超える差を拒む。Linux 互換レイヤの `CLOCK_REALTIME`・`time`・`gettimeofday` とファイルの更新時刻も実時間になった。結合テストでは RTC を古い日付にして起動し、ホストの NTP サーバ（毎回まず偽の応答を返す）で今の時刻に合うことを確かめる（C-1〜C-3、`CLOCK-CHECK`）。NTS（認証付きの NTP）・時計の速さの調整（slew）・IPv6 の NTP サーバは未対応 |
 | FR-27 | ○ | 監査サーバが記録（通し番号・起動の番号・時刻・送り手・種別・内容）を SHA-256 のハッシュ鎖でつなぎ、ファイルサーバの /data/audit に追記する（ディスクは暗号化と改ざん検知の上）。起動するとディスクの最後の記録からハッシュ鎖と通し番号を継ぐ。/data/audit は監査サーバ（FS_DIR_AUDIT）だけが使え、ファイルサーバが追記専用にしている（末尾以外への書込み・切詰め・改名はできない）。2,048 件ごとにファイルを分け、8 個を超えたら古いものを消してそのことを記録する。カーネルのリングの追い越し・バッファのあふれは失った件数として記録。読む・検証する API（AUDIT_READ・AUDIT_VERIFY）は AUDIT_BADGE_READER を持つ相手だけ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
 | SR-02 | ○ | 各サーバは別アドレス空間・別 CSpace。ドライバの異常終了は他に波及しない（T-05） |

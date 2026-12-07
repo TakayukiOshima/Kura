@@ -66,8 +66,8 @@ def machine_key():
 IMAGE_VERSION = int(os.environ.get("KURA_IMAGE_VERSION", "1"))
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("tpm.elf", "servers/tpm"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
-EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
+            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("tpm.elf", "servers/tpm"), ("ntp.elf", "servers/ntp"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
+EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html"), ("etc/ntp.conf", "rootfs/etc/ntp.conf")]  # (initrd 内の名前, ファイル)
 
 
 def sh(cmd, cwd=None):
@@ -798,7 +798,51 @@ def net_args():
 
 
 ECHO_TCP, ECHO_UDP = 17007, 17008
+# ゲストの NTP サーバ（servers/ntp）が問い合わせるホストの NTP サーバ（rootfs/etc/ntp.conf の 10.0.2.2:17123）
+NTP_PORT = 17123
+NTP_UNIX = 2208988800
+QEMU_SPAN = (0.0, 0.0)
+NTP_STATS = {"requests": 0, "forged": 0}
 _echo_started = False
+
+
+def ntp_reply(req, now, originate=None, stratum=2):
+    """SNTP の応答（モード 4、版 4）。originate は問い合わせの transmit timestamp（偽の応答では別の値）"""
+    import struct
+
+    def ts(t):
+        sec = int(t) + NTP_UNIX
+        return struct.pack(">II", sec & 0xFFFFFFFF, int((t - int(t)) * (1 << 32)) & 0xFFFFFFFF)
+    orig = req[40:48] if originate is None else originate
+    return (bytes([0x24, stratum, 6, 0xEC]) + struct.pack(">II", 0, 0) + b"KURA" + ts(now) + orig + ts(now) + ts(now))
+
+
+def ntp_loop():
+    """問い合わせごとに、まず originate の違う偽の応答（2030 年）を送り、次に正しい応答（ホストの今の時刻）を送る"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", NTP_PORT))
+    while True:
+        d, a = s.recvfrom(512)
+        if len(d) < 48 or d[0] & 7 != 3:
+            continue
+        NTP_STATS["requests"] += 1
+        bogus = bytes(x ^ 0x5A for x in d[40:48])
+        s.sendto(ntp_reply(d, 1893456000.0 + 86400 * 30, originate=bogus), a)
+        NTP_STATS["forged"] += 1
+        s.sendto(ntp_reply(d, time.time()), a)
+
+
+def clock_check(out):
+    """FR-26：RTC（古い日付）で起動したゲストの実時間が、NTP でホストの時刻に合わせ直されたか"""
+    rtc = re.search(r"kura: wall clock: RTC (\d+)", out)
+    m = re.search(r"KTEST: C-1 realtime (\d+) source (\d+)", out)
+    lo, hi = QEMU_SPAN
+    ok = (rtc is not None and m is not None and m.group(2) == "2" and lo - 5 <= int(m.group(1)) <= hi + 5
+          and int(rtc.group(1)) < lo - 86400 and "KTEST: C-3 PASS" in out)
+    print("CLOCK-CHECK:", "PASS" if ok else "FAIL", "RTC %s, guest wall clock %s, host %d..%d, %d NTP request(s), %d forged reply(ies) sent"
+          % (rtc.group(1) if rtc else "?", m.group(1) if m else "?", lo, hi, NTP_STATS["requests"], NTP_STATS["forged"]))
+    return ok
 
 
 def start_echo_servers():
@@ -834,7 +878,7 @@ def start_echo_servers():
             d, a = s.recvfrom(65536)
             s.sendto(d, a)
 
-    for f in (tcp_loop, udp_loop):
+    for f in (tcp_loop, udp_loop, ntp_loop):
         threading.Thread(target=f, daemon=True).start()
 
 
@@ -991,7 +1035,9 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
     cmd = ["qemu-system-x86_64", "-machine", machine, "-cpu", "max", "-m", mem, "-smp", smp or os.environ.get("KURA_SMP", "4"), "-nographic", "-no-reboot",
            ] + firmware_args(vars_fd, sb) + [
            "-drive", "format=raw,file=" + (ESP_IMAGE if ESP_IMAGE else "fat:rw:" + os.path.join(BUILD, "esp")),
-           "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + net_args() + list(extra)
+           "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio",
+           # RTC はわざと古い日付にする：実時間はホストの NTP サーバ（start_echo_servers）で合わせ直されることを確かめる（FR-26）
+           "-rtc", "base=" + os.environ.get("KURA_RTC", "2026-01-02T00:00:00")] + net_args() + list(extra)
     tpm_args, tpm_proc = start_swtpm()
     cmd += tpm_args
     qmp_sock = os.path.join(BUILD, "qmp.sock")
@@ -1051,6 +1097,8 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
             except subprocess.TimeoutExpired:
                 tpm_proc.kill()
     # isa-debug-exit：書いた値 v に対して終了コード (v << 1) | 1
+    global QEMU_SPAN
+    QEMU_SPAN = (start, time.time())
     return p.returncode, out.decode("utf-8", "replace") + "\n" + "\n".join(host_lines)
 
 
@@ -1359,7 +1407,7 @@ def main():
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
               and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux") and msi_check(out)
-              and key_check(out) and "AUDIT-CHECK: PASS" in dc
+              and key_check(out) and "AUDIT-CHECK: PASS" in dc and clock_check(out)
               and (not use_secureboot() or ("KURA-BOOT: UEFI Secure Boot: enabled" in out and "KTEST: SB-1 PASS" in out)))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)

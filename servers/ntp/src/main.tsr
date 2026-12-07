@@ -1,0 +1,412 @@
+//! NTP サーバ（FR-26）。SNTP（RFC 4330、NTP v4 のクライアントの形）で時刻を問い合わせ、カーネルの実時間の時計を合わせる。
+//! 実時間の時計を合わせる権限（ClockControl）を持つ唯一のサーバで、ほかに持つのはネットワークサーバへの送信権（外への UDP、
+//! 一時ポートだけ）・/srv/etc の読取権（設定ファイル ntp.conf）・乱数（鍵管理サーバ）だけ。
+//!
+//! 認証のない NTP への対策：問い合わせの送信時刻の欄（transmit timestamp）に毎回 64 ビットの乱数を入れ、応答の originate
+//! timestamp がそれと一致し、送信元のアドレスとポートが問い合わせた相手と同じものだけを受け付ける（経路の外からの偽の応答を拒む）。
+//! 応答はモード 4（サーバ）・LI ≠ 3（同期していない）・層（stratum）1〜15（0 は Kiss-o'-Death）のものだけ。
+//! 1 回の同期で SAMPLES 回問い合わせ、往復の遅延がいちばん小さい測定を使う（NTP のクロックフィルタと同じ考え）。
+//! 最初の同期では時計を合わせる（RTC との差がいくらでも）。2 回目からは差が STEP_LIMIT_SEC を超える応答を拒む（相手が壊れた・
+//! 乗っ取られたとき一気に大きく動かさない）。カーネルも CLOCK_FLOOR_SEC より前には戻させない。経路上の攻撃者（応答を書き換えられる
+//! 相手）には対処できない（NTS は未対応）
+//!
+//! 設定（/srv/etc/ntp.conf、署名済み initrd）：
+//!   server a.b.c.d [port]   問い合わせる相手（IPv4、既定のポート 123）
+//!   poll 秒                 同期の間隔（既定 64、16〜1024）
+
+use kura_libos.{io, sys, server, rt, inv}
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
+
+const CAP_NET: u64 = server.S_POLICY_CAPS
+const CAP_FS: u64 = server.S_POLICY_CAPS + 1
+const CAP_KEYS: u64 = server.S_POLICY_CAPS + 2
+
+/// 1 回の同期で問い合わせる回数
+const SAMPLES: u64 = 4
+/// 1 つの問い合わせの応答を待つ時間
+const REPLY_WAIT_NS: u64 = 1_000_000_000
+/// 往復の遅延がこれを超える測定は使わない
+const MAX_DELAY_NS: u64 = 2_000_000_000
+/// 2 回目からの同期で受け付ける差の上限（秒）
+const STEP_LIMIT_SEC: u64 = 1000
+/// 1900-01-01 から 1970-01-01 までの秒数
+const NTP_UNIX: u64 = 2_208_988_800
+
+static mut SERVER_IP: u64 = 0
+static mut SERVER_PORT: u64 = 123
+static mut POLL_SEC: u64 = 64
+/// 状態：同期した回数、最後に合わせた差（ns、符号付き）、拒んだ応答の数、最後の層、最後の往復の遅延（ns）
+static mut SYNCS: u64 = 0
+static mut LAST_STEP: i64 = 0
+static mut REJECTS: u64 = 0
+static mut STRATUM: u64 = 0
+static mut LAST_DELAY: u64 = 0
+
+fn be64(off: u64) -> u64 {
+    let mut v: u64 = 0
+    let mut i: u64 = 0
+    while i < 8 { v = (v << 8) | sys.get_byte(off + i) as u64; i += 1 }
+    v
+}
+
+/// NTP の時刻（32 ビットの秒 + 32 ビットの端数）を UNIX 時刻の ns に。0 なら 0。
+/// 秒が 2^31 より小さければ次の周期（2036-02-07 以降）とみなす
+pub fn ntp_to_unix_ns(ts: u64) -> u64 {
+    if ts == 0 { return 0 }
+    let mut sec = ts >> 32
+    if sec < 0x8000_0000 { sec += 1u64 << 32 }
+    if sec < NTP_UNIX { return 0 }
+    let frac = ts & 0xFFFF_FFFF
+    (sec - NTP_UNIX) * 1_000_000_000 + ((frac * 1_000_000_000) >> 32)
+}
+
+/// 1 つの測定の結果（往復の遅延 ns と、t4（受け取ったときの起動からの時間）の実時間）を出す。
+/// t1・t4 は起動からの時間、t2・t3 は相手の受信・送信の時刻（UNIX の ns）
+pub fn measure(t1: u64, t2: u64, t3: u64, t4: u64) -> Option[(u64, u64)] {
+    if t4 < t1 || t3 < t2 { return None }
+    let rtt = t4 - t1
+    let inside = t3 - t2
+    if inside > rtt { return None }
+    let delay = rtt - inside
+    Some((delay, t3 + delay / 2))
+}
+
+fn random64() -> u64 {
+    let r = sys.call(CAP_KEYS, kura_abi.KEYS_RANDOM, 1, [8, 0, 0, 0])
+    let mut v: u64 = 0
+    if r.mr(0) == kura_abi.OK {
+        let mut i: u64 = 0
+        while i < 8 { v = (v << 8) | sys.get_byte(i) as u64; i += 1 }
+    }
+    // 乱数が得られなければ TSC で（予測されにくさは落ちる）
+    if v == 0 { v = sys.rdtsc() ^ (sys.time_ns() << 17) }
+    v
+}
+
+/// 1 回問い合わせる → (往復の遅延, t4 の実時間, t4, 層)。拒んだ応答は数える
+fn query(sock: u64) -> Option[(u64, u64, u64, u64)] {
+    // SAFETY: 単一スレッド
+    let (ip, port) = unsafe { (SERVER_IP, SERVER_PORT) }
+    let nonce = random64()
+    let mut pkt: [48]u8 = [0; 48]
+    // LI 0、版 4、モード 3（クライアント）
+    pkt[0] = 0x23
+    let mut i: usize = 0
+    while i < 8 { pkt[40 + i] = (nonce >> (56 - 8 * i as u64)) as u8; i += 1 }
+    sys.put_bytes(&pkt)
+    let t1 = sys.time_ns()
+    let w = sys.call(CAP_NET, kura_abi.NET_SENDTO, sys.words_for(48), [sock, 48, ip, port])
+    if w.mr(0) != kura_abi.OK { return None }
+    loop {
+        let r = sys.call(CAP_NET, kura_abi.NET_RECVFROM, 2, [sock, 64, 0, 0])
+        let t4 = sys.time_ns()
+        if r.mr(0) == kura_abi.OK {
+            let len = r.mr(1) & 0xFFFF
+            let b0 = sys.get_byte(0) as u64
+            let stratum = sys.get_byte(1) as u64
+            let ok = r.mr(2) == ip && r.mr(3) == port && len >= 48 && b0 & 7 == 4 && (b0 >> 3) & 7 >= 3 && b0 >> 6 != 3 &&
+                stratum >= 1 && stratum <= 15 && be64(24) == nonce
+            if ok {
+                let t2 = ntp_to_unix_ns(be64(32))
+                let t3 = ntp_to_unix_ns(be64(40))
+                match measure(t1, t2, t3, t4) {
+                    Some((d, now)) => if t2 != 0 && t3 != 0 && d <= MAX_DELAY_NS { return Some((d, now, t4, stratum)) }
+                    None => {}
+                }
+            }
+            // SAFETY: 単一スレッド
+            unsafe { REJECTS += 1 }
+            continue
+        }
+        if t4 - t1 > REPLY_WAIT_NS { return None }
+        sys.yield_now()
+    }
+}
+
+/// 1 回の同期：SAMPLES 回問い合わせ、遅延が最小の測定で時計を合わせる
+fn sync_once() -> bool {
+    let u = sys.call(CAP_NET, kura_abi.NET_UDP_BIND, 1, [0, 0, 0, 0])
+    if u.mr(0) != kura_abi.OK { return false }
+    let sock = u.mr(1)
+    let mut best: Option[(u64, u64, u64, u64)] = None
+    let mut k: u64 = 0
+    while k < SAMPLES {
+        match query(sock) {
+            Some(m) => {
+                let better = match best { Some(b) => m.0 < b.0, None => true }
+                if better { best = Some(m) }
+            }
+            None => {}
+        }
+        k += 1
+    }
+    sys.call(CAP_NET, kura_abi.NET_CLOSE, 1, [sock, 0, 0, 0]);
+    let (delay, unix_ns, at, stratum) = match best { Some(b) => b, None => return false }
+    // 2 回目からは大きな差を拒む
+    // SAFETY: 単一スレッド
+    if unsafe { SYNCS } > 0 {
+        // 今の実時間と、測定（at の時点）に今までの経過を足したものを比べる
+        let (cur, _) = sys.realtime_ns()
+        let expect = unix_ns + (sys.time_ns() - at)
+        let d2 = if cur > expect { cur - expect } else { expect - cur }
+        if d2 > STEP_LIMIT_SEC * 1_000_000_000 {
+            io.puts("ntp: refused a step of more than ")
+            io.dec(STEP_LIMIT_SEC)
+            io.puts(" s from the server\n")
+            // SAFETY: 単一スレッド
+            unsafe { REJECTS += 1 }
+            return false
+        }
+    }
+    let (rc, step) = inv.clock_set(server.S_CLOCK, unix_ns, at)
+    if rc != kura_abi.OK {
+        io.puts("ntp: the kernel refused the time: ")
+        io.puts(kura_abi.error_name(rc))
+        io.puts("\n")
+        return false
+    }
+    // SAFETY: 単一スレッド
+    let first = unsafe { SYNCS } == 0
+    // SAFETY: 単一スレッド
+    unsafe {
+        SYNCS += 1
+        LAST_STEP = step
+        STRATUM = stratum
+        LAST_DELAY = delay
+    }
+    if first {
+        io.puts("ntp: clock set from ")
+        show_ip()
+        io.puts(" (stratum ")
+        io.dec(stratum)
+        io.puts(", delay ")
+        io.dec(delay / 1000)
+        io.puts(" us): UNIX time ")
+        io.dec(unix_ns / 1_000_000_000)
+        io.puts(", step ")
+        if step < 0 { io.puts("-"); io.dec((-step) as u64 / 1_000_000) } else { io.dec(step as u64 / 1_000_000) }
+        io.puts(" ms\n")
+    }
+    true
+}
+
+fn show_ip() {
+    // SAFETY: 単一スレッド
+    let ip = unsafe { SERVER_IP }
+    io.dec((ip >> 24) & 0xFF); io.puts(".")
+    io.dec((ip >> 16) & 0xFF); io.puts(".")
+    io.dec((ip >> 8) & 0xFF); io.puts(".")
+    io.dec(ip & 0xFF)
+    io.puts(":")
+    // SAFETY: 単一スレッド
+    io.dec(unsafe { SERVER_PORT })
+}
+
+// ---------------- 設定 ----------------
+
+fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+/// a.b.c.d を読む → (アドレス, 読んだ長さ)
+pub fn parse_ipv4(s: &[]u8) -> Option[(u64, usize)] {
+    let mut v: u64 = 0
+    let mut i: usize = 0
+    let mut part = 0
+    while part < 4 {
+        let mut x: u64 = 0
+        let st = i
+        while i < s.len() && is_digit(s[i]) && i - st < 3 { x = x * 10 + (s[i] - 48) as u64; i += 1 }
+        if i == st || x > 255 { return None }
+        v = (v << 8) | x
+        part += 1
+        if part < 4 {
+            if i >= s.len() || s[i] != 46 { return None }
+            i += 1
+        }
+    }
+    Some((v, i))
+}
+
+fn parse_num(s: &[]u8) -> Option[u64] {
+    let mut x: u64 = 0
+    let mut i: usize = 0
+    while i < s.len() && is_digit(s[i]) && i < 10 { x = x * 10 + (s[i] - 48) as u64; i += 1 }
+    if i == 0 { None } else { Some(x) }
+}
+
+fn skip_sp(s: &[]u8, i: usize) -> usize {
+    let mut j = i
+    while j < s.len() && (s[j] == 32 || s[j] == 9) { j += 1 }
+    j
+}
+
+fn starts(s: &[]u8, w: &str) -> bool {
+    let b = w.as_bytes()
+    if s.len() < b.len() { return false }
+    let mut i = 0
+    while i < b.len() { if s[i] != b[i] { return false }; i += 1 }
+    true
+}
+
+/// 設定の 1 行を読む（コメントは #）→ (server のアドレス, ポート) か poll の秒を書き換える。分からない行は false
+pub fn parse_line(l: &[]u8, ip: &mut u64, port: &mut u64, poll: &mut u64) -> bool {
+    let i = skip_sp(l, 0)
+    if i >= l.len() || l[i] == 35 { return true }
+    let s = &l[i..l.len()]
+    if starts(s, "server ") {
+        let j = skip_sp(s, 7)
+        match parse_ipv4(&s[j..s.len()]) {
+            Some((a, n)) => {
+                *ip = a
+                let k = skip_sp(s, j + n)
+                if k < s.len() {
+                    match parse_num(&s[k..s.len()]) {
+                        Some(p) => if p > 0 && p < 65536 { *port = p } else { return false }
+                        None => return false
+                    }
+                }
+                return true
+            }
+            None => return false
+        }
+    }
+    if starts(s, "poll ") {
+        match parse_num(&s[skip_sp(s, 5)..s.len()]) {
+            Some(p) => if p >= 16 && p <= 1024 { *poll = p; return true } else { return false }
+            None => return false
+        }
+    }
+    false
+}
+
+/// /srv/etc/ntp.conf を読む
+fn load_config() -> bool {
+    let path = "/srv/etc/ntp.conf".as_bytes()
+    let n = sys.put_bytes(path)
+    let o = sys.call(CAP_FS, kura_abi.FS_OPEN, sys.words_for(n), [n, 0, 0, 0])
+    if o.mr(0) != kura_abi.OK { return false }
+    let h = o.mr(1)
+    let size = o.mr(2)
+    let mut buf: [1024]u8 = [0; 1024]
+    let mut got: u64 = 0
+    while got < size && got < 1024 {
+        let want = if 1024 - got > 512 { 512 } else { 1024 - got }
+        let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [h, got, 0, want])
+        if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { break }
+        let mut i: u64 = 0
+        while i < r.mr(1) { buf[(got + i) as usize] = sys.get_byte(i); i += 1 }
+        got += r.mr(1)
+    }
+    sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [h, 0, 0, 0]);
+    let mut ip: u64 = 0
+    let mut port: u64 = 123
+    let mut poll: u64 = 64
+    let mut st: usize = 0
+    let mut i: usize = 0
+    let mut ok = true
+    while i <= got as usize {
+        if i == got as usize || buf[i] == 10 {
+            if !parse_line(&buf[st..i], &mut ip, &mut port, &mut poll) { ok = false }
+            st = i + 1
+        }
+        i += 1
+    }
+    if !ok || ip == 0 { return false }
+    // SAFETY: 起動時（単一スレッド）
+    unsafe {
+        SERVER_IP = ip
+        SERVER_PORT = port
+        POLL_SEC = poll
+    }
+    true
+}
+
+// ---------------- 本体 ----------------
+
+fn status() -> [4]u64 {
+    // SAFETY: 単一スレッド
+    unsafe { [kura_abi.OK, SYNCS | (STRATUM << 32), LAST_STEP as u64, REJECTS | (LAST_DELAY / 1000) << 32] }
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let configured = load_config()
+    if configured {
+        io.puts("ntp: server ")
+        show_ip()
+        io.puts(", poll ")
+        // SAFETY: 単一スレッド
+        io.dec(unsafe { POLL_SEC })
+        io.puts(" s\n")
+    } else {
+        io.puts("ntp: no usable /srv/etc/ntp.conf; the clock stays on the RTC\n")
+    }
+    // 次に同期する時刻（起動からの時間）。失敗したら 2 秒から倍々に、poll まで間を空ける
+    let mut next = sys.time_ns()
+    let mut backoff: u64 = 2
+    loop {
+        let now = sys.time_ns()
+        if configured && now >= next {
+            // インタフェースに IPv4 アドレスが付くまでは問い合わせない
+            let st = sys.call(CAP_NET, kura_abi.NET_STATUS, 0, [0, 0, 0, 0])
+            let up = st.mr(0) == kura_abi.OK && st.mr(1) != 0
+            // SAFETY: 単一スレッド
+            let poll = unsafe { POLL_SEC }
+            if up && sync_once() {
+                backoff = 2
+                next = sys.time_ns() + poll * 1_000_000_000
+            } else {
+                next = sys.time_ns() + backoff * 1_000_000_000
+                backoff = if backoff * 2 > poll { poll } else { backoff * 2 }
+            }
+        }
+        // 問い合わせ（状態）を待つ。次の同期の時刻で戻る
+        let wait = if configured { let n2 = sys.time_ns(); if next > n2 { next - n2 } else { 1 } } else { 3_600_000_000_000 }
+        let r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, wait)
+        if r.rax == kura_abi.OK {
+            let out = if r.label() == kura_abi.NTP_STATUS { status() } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+            sys.reply(server.S_REPLY, 0, 4, out);
+        }
+    }
+}
+
+@test
+fn ntp_timestamps() {
+    // 2026-12-01 00:00:00 UTC = NTP 秒 1796083200 + 2208988800、端数 0.5
+    let ts = ((1_796_083_200u64 + NTP_UNIX) << 32) | 0x8000_0000
+    assert(ntp_to_unix_ns(ts) == 1_796_083_200 * 1_000_000_000 + 500_000_000)
+    assert(ntp_to_unix_ns(0) == 0)
+    // 2036 年の周期の後（秒が小さい）
+    assert(ntp_to_unix_ns(10u64 << 32) == ((1u64 << 32) + 10 - NTP_UNIX) * 1_000_000_000)
+}
+
+@test
+fn measure_uses_half_the_delay() {
+    // 往復 10 ms、相手の中で 2 ms：遅延 8 ms、t4 の実時間 = t3 + 4 ms
+    match measure(1_000_000, 50_000_000_000, 50_002_000_000, 11_000_000) {
+        Some((d, now)) => assert(d == 8_000_000 && now == 50_006_000_000)
+        None => assert(false)
+    }
+    // 相手の中の時間が往復より長い・時刻が逆はおかしい
+    assert(measure(0, 10, 100, 50).is_none())
+    assert(measure(0, 100, 10, 50).is_none())
+}
+
+@test
+fn config_lines() {
+    let mut ip: u64 = 0
+    let mut port: u64 = 123
+    let mut poll: u64 = 64
+    assert(parse_line("# comment".as_bytes(), &mut ip, &mut port, &mut poll))
+    assert(parse_line("".as_bytes(), &mut ip, &mut port, &mut poll))
+    assert(parse_line("server 10.0.2.2 17123".as_bytes(), &mut ip, &mut port, &mut poll))
+    assert(ip == 0x0A00_0202 && port == 17123)
+    assert(parse_line("  server 192.168.1.1".as_bytes(), &mut ip, &mut port, &mut poll) && ip == 0xC0A8_0101)
+    assert(parse_line("poll 32".as_bytes(), &mut ip, &mut port, &mut poll) && poll == 32)
+    assert(!parse_line("poll 5".as_bytes(), &mut ip, &mut port, &mut poll))
+    assert(!parse_line("server 10.0.2".as_bytes(), &mut ip, &mut port, &mut poll))
+    assert(!parse_line("server 300.0.0.1".as_bytes(), &mut ip, &mut port, &mut poll))
+    assert(!parse_line("pool x".as_bytes(), &mut ip, &mut port, &mut poll))
+}

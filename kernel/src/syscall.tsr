@@ -188,8 +188,12 @@ extern "C" fn kura_syscall() {
             }
         }
         kura_abi.SYS_DEBUG_TIME => {
-            t.ctx[ipc.RDX] = sched.ticks_to_ns(now)
+            let ns = sched.ticks_to_ns(now)
+            t.ctx[ipc.RDX] = ns
             t.ctx[ipc.R8] = cpu.rdtsc()
+            // 実時間（UNIX 時刻の ns、未設定なら 0）とその出どころ（FR-26）
+            t.ctx[ipc.R9] = kura_kernel.clock.realtime(ns)
+            t.ctx[ipc.R10] = kura_kernel.clock.source()
             t.ctx[ipc.RAX] = kura_abi.OK
         }
         kura_abi.SYS_DEBUG_HALT => {

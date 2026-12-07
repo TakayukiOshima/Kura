@@ -19,7 +19,7 @@ fi
 export TSR
 
 PACKAGES="abi boot compat/linux crypto kernel libos root servers/audit servers/blk servers/drv servers/fs servers/keys
-servers/net servers/tpm servers/vblk servers/vnet tests/fuzz tests/ktest"
+servers/net servers/ntp servers/tpm servers/vblk servers/vnet tests/fuzz tests/ktest"
 
 unit() {
     for p in kernel abi crypto; do

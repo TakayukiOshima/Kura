@@ -13,8 +13,8 @@ pub const S_TCB: u64 = 5
 pub const S_VSPACE: u64 = 6
 pub const S_UNTYPED: u64 = 7
 pub const S_SCHED_CONTROL: u64 = 9
-/// test_privileges のサーバだけ：コア k の SchedControl（S_SCHED_CONTROLS + k）
-pub const S_SCHED_CONTROLS: u64 = 32
+/// test_privileges のサーバだけ：コア k の SchedControl（S_SCHED_CONTROLS + k、16 コアまで）
+pub const S_SCHED_CONTROLS: u64 = 48
 /// ポリシーの caps に書いたケイパビリティが、ここから順に並ぶ
 pub const S_POLICY_CAPS: u64 = 16
 /// 空きスロットの先頭（サーバが自由に使う）
@@ -101,6 +101,8 @@ pub const SHSTK_VA: u64 = 0x0000_7FF7_0000_0000
 pub const SHSTK_PAGES: u64 = 4
 /// test_privileges のサーバだけ：鍵用の Untyped（16 KiB、結合テストで鍵用の Frame の規則を確かめる）
 pub const S_KEY_UNTYPED: u64 = 12
+/// policy の clock = true のサーバだけ：実時間の時計を合わせる権限（ClockControl、FR-26）
+pub const S_CLOCK: u64 = 13
 pub const S_IRQ: u64 = 10
 pub const S_NTFN: u64 = 11
 
