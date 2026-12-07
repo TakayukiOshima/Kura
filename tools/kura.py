@@ -556,6 +556,17 @@ def ktest_pattern():
     return bytes((i * 13 + (i >> 8)) % 256 for i in range(64 * 1024))
 
 
+# ktest（F-7）が残す /data/large.bin：間接ブロックと二重間接ブロックの境目（(20 + 1024) × 4096 = 4,276,224）をまたぐ 900 バイトと、
+# 3 GiB の先の 900 バイト。間は穴（ブロックを割り当てない）
+LARGE_AT = ((20 + 1024) * 4096 - 450, 3 * 1024 ** 3 + 12345)
+LARGE_END = LARGE_AT[1] + 900
+LARGE_HOLE = 2 * 1024 ** 3
+
+
+def large_pattern():
+    return [(p, bytes(((p + k) * 11 + ((p + k) >> 8)) % 256 for k in range(900))) for p in LARGE_AT]
+
+
 def decrypt_disk(raw):
     """ブロックサーバの形式（servers/blk）のディスクを、機械の秘密から導いた鍵で検証・復号して論理ブロックの並びにする。
     戻り値は（論理イメージ、メッセージ）。検証に失敗すれば論理イメージは None"""
@@ -711,22 +722,45 @@ def disk_check():
         o = ins * 4096 + i * 128
         t, nl, size, mt = struct.unpack_from("<IIQQ", img, o)
         direct = struct.unpack_from("<20I", img, o + 24)
-        ind = struct.unpack_from("<I", img, o + 104)[0]
-        return t, size, direct, ind
+        ind, dind = struct.unpack_from("<II", img, o + 104)
+        return t, size, direct, ind, dind
+
+    def table(b):
+        return struct.unpack_from("<1024I", blk(b))
 
     def blocks_of(i):
-        t, size, direct, ind = inode(i)
+        """ファイルのブロック：{ファイルの中の番号: ディスクのブロック}（穴は含まない）と、番号の表のブロック。
+        20 個の直接、間接ブロックの 1024 個、二重間接ブロック → 1024 個の間接ブロック → 各 1024 個"""
+        t, size, direct, ind, dind = inode(i)
         n = (size + 4095) // 4096
-        res = list(direct[:min(n, 20)])
-        if n > 20 and ind:
-            res += list(struct.unpack_from("<1024I", blk(ind)))[:n - 20]
-        meta = [ind] if ind else []
+        res = {k: b for k, b in enumerate(direct[:min(n, 20)]) if b}
+        meta = []
+        if ind:
+            meta.append(ind)
+            res.update({20 + k: b for k, b in enumerate(table(ind)[:max(0, n - 20)]) if b})
+        if dind:
+            meta.append(dind)
+            for j, t1 in enumerate(table(dind)):
+                first = 1044 + j * 1024
+                if t1 and first < n:
+                    meta.append(t1)
+                    res.update({first + k: b for k, b in enumerate(table(t1)[:n - first]) if b})
         return res, meta
 
-    def data_of(i):
-        t, size, _, _ = inode(i)
+    def read_at(i, pos, n):
+        size = inode(i)[1]
         bl, _ = blocks_of(i)
-        return b"".join(blk(b) if b else bytes(4096) for b in bl)[:size]
+        out = bytearray()
+        end = min(pos + n, size)
+        while pos < end:
+            k, o = divmod(pos, 4096)
+            m = min(4096 - o, end - pos)
+            out += blk(bl[k])[o:o + m] if k in bl else bytes(m)
+            pos += m
+        return bytes(out)
+
+    def data_of(i):
+        return read_at(i, 0, inode(i)[1])
 
     def entries(d):
         raw = data_of(d)
@@ -752,7 +786,18 @@ def disk_check():
         good = got == want
         ok &= good
         out.append("DISK-CHECK: /data%s %s (%s bytes)" % (p, "ok" if good else "MISMATCH", len(got) if got is not None else "missing"))
-    # 使用中のブロックはビットマップで使用中、二重に使われていない
+    # 大きなファイル（二重間接ブロック）：穴をはさんだ 2 か所の内容と大きさ
+    i = lookup("/large.bin")
+    if i:
+        size = inode(i)[1]
+        good = size == LARGE_END and all(read_at(i, p, len(want)) == want for p, want in large_pattern())
+        good &= read_at(i, LARGE_HOLE, 4096) == bytes(4096)
+        ok &= good
+        out.append("DISK-CHECK: /data/large.bin %s (%d bytes, %d blocks allocated)" % ("ok" if good else "MISMATCH", size, len(blocks_of(i)[0])))
+    else:
+        ok = False
+        out.append("DISK-CHECK: /data/large.bin missing")
+    # 使用中のブロックはビットマップで使用中、二重に使われていない。ビットマップで使用中なのに誰も使っていないブロック（漏れ）もない
     used = {}
     owner = {}
     stack = [1]
@@ -763,18 +808,20 @@ def disk_check():
             continue
         seen.add(d)
         bl, meta = blocks_of(d)
-        for k, b in enumerate(bl + meta):
-            if b:
-                used[b] = used.get(b, 0) + 1
-                owner.setdefault(b, (d, k if k < len(bl) else "indirect", inode(d)[1]))
+        for k, b in list(bl.items()) + [("index", b) for b in meta]:
+            used[b] = used.get(b, 0) + 1
+            owner.setdefault(b, (d, k, inode(d)[1]))
         if inode(d)[0] == 2:
             for _, ino in entries(d):
                 stack.append(ino)
     bitmap = img[bms * 4096:(bms + bmn) * 4096]
     bad = [b for b in used if not (bitmap[b // 8] >> (b % 8)) & 1]
     dup = [b for b, c in used.items() if c > 1]
-    ok &= not bad and not dup
-    out.append("DISK-CHECK: %d files/directories, %d data blocks in use, %s" % (len(seen), len(used), "bitmap consistent" if not bad and not dup else "INCONSISTENT %r %r" % (bad[:5], dup[:5])))
+    lost = [b for b in range(data, nb) if (bitmap[b // 8] >> (b % 8)) & 1 and b not in used]
+    ok &= not bad and not dup and not lost
+    out.append("DISK-CHECK: %d files/directories, %d data blocks in use, %s" % (
+        len(seen), len(used), "bitmap consistent, no leaked blocks" if not bad and not dup and not lost
+        else "INCONSISTENT unmarked %r duplicated %r leaked %d %r" % (bad[:5], dup[:5], len(lost), lost[:5])))
     for b in (bad + dup)[:5]:
         out.append("DISK-CHECK: block %d: inode %d, file block %s, file size %d" % ((b,) + owner[b]))
     audit_ok = audit_check(entries, data_of, lookup, out)
