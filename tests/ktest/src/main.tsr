@@ -313,9 +313,13 @@ extern "C" fn _start(info: u64) -> ! {
     let ro = slot()
     inv.mint(CN, ro, CN, ep, kura_abi.R_READ, 0)
     let e = sys.send(ro, 1, 0, [0; 4])
-    // 監査サーバはリングを 50 ms ごとに読む
-    busy_ns(120_000_000)
-    let after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    // 監査サーバはリングを 50 ms ごとに読む（ディスクへの書出しの最中は遅れるので、2 秒まで待つ）
+    let ta = sys.time_ns()
+    let mut after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    while after <= before && sys.time_ns() - ta < 2_000_000_000 {
+        busy_ns(50_000_000)
+        after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    }
     result("T-02", e == kura_abi.E_PERMISSION_DENIED && after > before, kura_abi.error_name(e))
 
     // T-03：同じ Frame を RW と RX の両方でマップ → 2 回目が IllegalOperation（W^X）

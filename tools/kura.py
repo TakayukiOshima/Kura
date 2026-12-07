@@ -754,6 +754,7 @@ def disk_check():
         out.append("DISK-CHECK: /data%s %s (%s bytes)" % (p, "ok" if good else "MISMATCH", len(got) if got is not None else "missing"))
     # 使用中のブロックはビットマップで使用中、二重に使われていない
     used = {}
+    owner = {}
     stack = [1]
     seen = set()
     while stack:
@@ -762,9 +763,10 @@ def disk_check():
             continue
         seen.add(d)
         bl, meta = blocks_of(d)
-        for b in bl + meta:
+        for k, b in enumerate(bl + meta):
             if b:
                 used[b] = used.get(b, 0) + 1
+                owner.setdefault(b, (d, k if k < len(bl) else "indirect", inode(d)[1]))
         if inode(d)[0] == 2:
             for _, ino in entries(d):
                 stack.append(ino)
@@ -773,6 +775,8 @@ def disk_check():
     dup = [b for b, c in used.items() if c > 1]
     ok &= not bad and not dup
     out.append("DISK-CHECK: %d files/directories, %d data blocks in use, %s" % (len(seen), len(used), "bitmap consistent" if not bad and not dup else "INCONSISTENT %r %r" % (bad[:5], dup[:5])))
+    for b in (bad + dup)[:5]:
+        out.append("DISK-CHECK: block %d: inode %d, file block %s, file size %d" % ((b,) + owner[b]))
     audit_ok = audit_check(entries, data_of, lookup, out)
     ok &= audit_ok
     out.append("DISK-CHECK: " + ("PASS" if ok else "FAIL"))
