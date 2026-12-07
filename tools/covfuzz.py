@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """カバレッジに導かれたファジング（ホストで、サーバの本物のプログラムを動かす）
 
-  python3 tools/covfuzz.py build  [net|fs ...]          被験物を作る（target/covfuzz/<名前>/kfuzz）
+  python3 tools/covfuzz.py build  [net|fs|blk|kernel|linux ...]   被験物を作る（target/covfuzz/<名前>/kfuzz）
   python3 tools/covfuzz.py seeds                        種のコーパスを作り直す（tests/corpus/<名前>）
   python3 tools/covfuzz.py run    <名前> [秒] [kfuzz の引数...]   ファジングする（見つけた入力は target/covfuzz/<名前>/crashes）
   python3 tools/covfuzz.py repro  <名前> <入力>          1 つの入力を動かし、サーバの出力を見せる（-v -v で要求と返事も）
@@ -15,6 +15,8 @@
   3. abi と libos の定数・ServerInfo の構造体から C のヘッダ（kura_gen.h）を作る。
   4. clang の -fsanitize-coverage=trace-pc-guard,trace-cmp で計測を入れ、kfuzz.c（ファザと Kura の IPC の再現）と
      被験物ごとの tools/fuzz/target_<名前>.c（入力の形）とつなぐ。
+  カーネル（kernel）は `tsr test --release` の IR（入口は kernel/tests/kfuzz.tsr）を使い、特権命令を何もしない関数に置き換える
+  （transform_kernel_ir）。
 """
 import os
 import re
@@ -28,7 +30,7 @@ TSR = os.environ.get("TSR", os.path.join(os.path.dirname(KURA), "tsurugi", "targ
 FUZZ = os.path.join(KURA, "tools", "fuzz")
 OUT = os.path.join(KURA, "target", "covfuzz")
 CORPUS = os.path.join(KURA, "tests", "corpus")
-TARGETS = {"net": "servers/net", "fs": "servers/fs"}
+TARGETS = {"net": "servers/net", "fs": "servers/fs", "blk": "servers/blk", "kernel": "kernel", "linux": "compat/linux"}
 
 
 def find_tool(names):
@@ -132,28 +134,86 @@ def transform_ir(ir):
     return ir
 
 
+def transform_kernel_ir(ir):
+    """カーネルの試験ビルド（tsr test --release）の IR を、ホストでファジングできる形にする。
+
+    入口は kernel/tests/kfuzz.tsr の kfuzz_entry（試験の関数なので内側だけの名前）で、入力は KF_INPUT と KF_LEN。
+    この 3 つを C から見える名前にし、インラインアセンブリを置き換える：rdtsc は kf_rdtsc、pause は何もしない、
+    止まる（cli; hlt）は trap、それ以外の特権命令（cr3・cr4・MSR・invlpg・clflush・ポート I/O・%gs）は
+    何もせず 0 を返す関数にする（ファジングの中ではコアは 1 つで、ページ表は使わない）。"""
+    ir = re.sub(r'target triple = "[^"]*"', 'target triple = "x86_64-pc-linux-gnu"', ir)
+    ir = re.sub(r'target datalayout = "[^"]*"\n', "", ir)
+    names = {}
+    for short, ext in (("kfuzz_entry", "kura_kernel_fuzz_entry"), ("KF_INPUT", "kfuzz_input"), ("KF_LEN", "kfuzz_len")):
+        m = re.search(r'@("_Tkura_kernel\.tests\.kfuzz\.%s\$[^"]*")' % short, ir)
+        if not m:
+            sys.exit("covfuzz: kernel/tests/kfuzz.tsr has no %s" % short)
+        names[m.group(1)] = ext
+    for old, ext in names.items():
+        ir = ir.replace("@" + old, "@" + ext)
+    ir = ir.replace("define internal void @kura_kernel_fuzz_entry(", "define void @kura_kernel_fuzz_entry(")
+    ir = re.sub(r"@(kfuzz_input|kfuzz_len) = internal global", r"@\1 = global", ir)
+
+    def repl(m):
+        assign, ty, body, _cons, args = m.groups()
+        assign = assign or ""
+        b = body.strip()
+        if b.startswith("rdtsc"):
+            return "%scall i64 @kf_rdtsc()" % assign
+        if b == "pause":
+            return "call void @kf_nop()"
+        if "hlt" in b:
+            return "call void @llvm.trap()"
+        if ty == "void":
+            return "call void (...) @kf_kasm(%s)" % args
+        return "%scall %s (...) @kf_kasm_val(%s)" % (assign, ty, args)
+
+    ir = ASM_CALL.sub(repl, ir)
+    if "asm sideeffect" in ir:
+        sys.exit("covfuzz: kernel inline asm left after rewriting")
+    ir += ("\ndeclare i64 @kf_rdtsc()\ndeclare void @kf_nop()\ndeclare void @llvm.trap()\n"
+           "declare void @kf_kasm(...)\ndeclare i64 @kf_kasm_val(...)\n")
+    return ir
+
+
+def build_kernel(out, clang, cov):
+    kdir = os.path.join(KURA, "kernel")
+    # 試験の名前に当たらない絞り込みでビルドだけする（IR と実行時の C は target/release/llvm に残る）
+    subprocess.run([TSR, "test", "--release", "kfuzz_entry"], cwd=kdir, check=True, stdout=subprocess.DEVNULL)
+    llvm = os.path.join(kdir, "target", "release", "llvm")
+    host_ll = os.path.join(out, "kernel_host.ll")
+    open(host_ll, "w").write(transform_kernel_ir(open(os.path.join(llvm, "main.ll"), encoding="utf-8").read()))
+    rt = os.path.join(out, "tsr_rt.c")
+    shutil.copy(os.path.join(llvm, "tsr_rt.c"), rt)
+    return [(host_ll, cov + ["-O1", "-fno-inline", "-Wno-override-module"]),
+            (rt, ["-O2", "-Dmain=tsr_rt_main", "-w"])]
+
+
 def build(name):
     d = TARGETS[name]
     out = os.path.join(OUT, name)
     os.makedirs(out, exist_ok=True)
-    ll = os.path.join(out, "server.ll")
-    subprocess.run([TSR, "build", "--release", "--emit-llvm", ll], cwd=os.path.join(KURA, d), check=True,
-                   stdout=subprocess.DEVNULL)
-    host_ll = os.path.join(out, "server_host.ll")
-    open(host_ll, "w").write(transform_ir(open(ll, encoding="utf-8").read()))
     gen_header(os.path.join(out, "kura_gen.h"))
     clang = find_tool(["clang-18", "clang"])
     cov = ["-fsanitize-coverage=trace-pc-guard,trace-cmp,pc-table"]
+    if name == "kernel":
+        units = build_kernel(out, clang, cov)
+    else:
+        ll = os.path.join(out, "server.ll")
+        subprocess.run([TSR, "build", "--release", "--emit-llvm", ll], cwd=os.path.join(KURA, d), check=True,
+                       stdout=subprocess.DEVNULL)
+        host_ll = os.path.join(out, "server_host.ll")
+        open(host_ll, "w").write(transform_ir(open(ll, encoding="utf-8").read()))
+        # 関数ごとのカバレッジが分かるよう、clang ではインライン展開しない（Tsurugi が -O2 で済ませた分はそのまま）
+        units = [(host_ll, cov + ["-O1", "-fno-inline", "-Wno-override-module"])]
     defs = []
     if name == "fs":
         img = os.path.join(out, "base.img")
         open(img, "wb").write(kurafs_image())
         defs = ['-DKF_DISK="%s"' % img]
     objs = []
-    # 関数ごとのカバレッジが分かるよう、clang ではインライン展開しない（Tsurugi が -O2 で済ませた分はそのまま）
-    for src, flags in ((host_ll, cov + ["-O1", "-fno-inline", "-Wno-override-module"]),
-                       (os.path.join(FUZZ, "kfuzz.c"), ["-O2"]),
-                       (os.path.join(FUZZ, "target_%s.c" % name), ["-O2"] + defs)):
+    for src, flags in units + [(os.path.join(FUZZ, "kfuzz.c"), ["-O2"]),
+                               (os.path.join(FUZZ, "target_%s.c" % name), ["-O2"] + defs)]:
         o = os.path.join(out, os.path.basename(src) + ".o")
         inc = ["-I", out, "-I", FUZZ] if src.endswith(".c") else []
         subprocess.run([clang, "-c", "-g", "-fno-pie", "-Wall", "-Wno-unused-function"] + inc + flags +
@@ -379,8 +439,183 @@ def fs_seeds():
     return S
 
 
+# ---------------- ブロックサーバ（tools/fuzz/target_blk.c の入力の形） ----------------
+def blk_w(l, n=1):
+    return bytes([((n - 1) << 4) | 0]) + struct.pack("<H", l)
+
+
+def blk_r(l, n=1):
+    return bytes([((n - 1) << 4) | 1]) + struct.pack("<H", l)
+
+
+BLK_BEGIN, BLK_COMMIT, BLK_FLUSH, BLK_STATUS = b"\x02", b"\x03", b"\x04", b"\x05"
+
+
+def blk_cut(after=0, mask=0):
+    return bytes([6, after]) + struct.pack("<Q", mask)
+
+
+def blk_seeds():
+    S = {}
+    S["write_read"] = blk_w(0) + blk_w(5, 3) + blk_r(0) + blk_r(5, 3) + blk_r(900) + BLK_STATUS
+    S["tx_commit"] = BLK_BEGIN + blk_w(10) + blk_w(11, 2) + blk_r(10) + BLK_COMMIT + blk_r(11, 2) + BLK_FLUSH
+    # 電源断：すぐ／確定の途中（何回目の書込みかを変える）／書込みキャッシュの一部を失う
+    S["cut_after_commit"] = blk_w(1) + BLK_BEGIN + blk_w(2) + blk_w(3) + BLK_COMMIT + blk_cut(0, 0) + blk_r(1) + blk_r(2, 2)
+    for k in (1, 2, 3, 4, 5, 6):
+        S["cut_in_commit_%d" % k] = (blk_w(1) + blk_w(2) + BLK_BEGIN + blk_w(1) + blk_w(2) + blk_w(40) + blk_cut(k, 0) + BLK_COMMIT +
+                                     blk_r(1, 2) + blk_r(40) + BLK_STATUS)
+    S["cut_lose_cache"] = blk_w(7) + blk_w(8) + blk_cut(0, 0xFFFFFFFFFFFFFFFF) + blk_r(7, 2) + blk_w(7) + blk_cut(3, 0x5555) + blk_w(9) + blk_r(7, 3)
+    S["big_tx"] = BLK_BEGIN + b"".join(blk_w(100 + 4 * i, 4) for i in range(12)) + BLK_COMMIT + blk_r(100, 4) + blk_cut(0, 0) + blk_r(140, 4)
+    S["io_errors"] = blk_w(3) + bytes([7, 3]) + blk_w(4) + blk_r(3, 2) + bytes([7, 9]) + BLK_BEGIN + blk_w(5) + BLK_COMMIT + blk_cut(0, 0) + blk_r(3, 3)
+    S["tamper"] = blk_w(20) + bytes([8]) + struct.pack("<HHB", 200, 17, 0x40) + blk_r(20) + blk_cut(0, 0) + blk_r(20) + BLK_STATUS
+    S["rollback"] = blk_w(30) + bytes([9]) + blk_w(30) + blk_cut(0, 0) + bytes([10]) + blk_r(30) + blk_cut(0, 0) + blk_r(30) + BLK_STATUS
+    S["rollback_no_tpm"] = bytes([11]) + blk_w(30) + bytes([9]) + blk_w(30) + bytes([10]) + blk_cut(0, 0) + blk_r(30)
+    # ヘッダの 1 バイトを変える：作り直して（データを消して）はいけない。読めないのはよい
+    S["tamper_header"] = blk_w(3) + blk_cut(0, 0) + bytes([8]) + struct.pack("<HHB", 0, 2, 0x10) + blk_cut(0, 0) + blk_r(3) + BLK_STATUS
+    S["tamper_journal"] = (blk_w(1) + BLK_BEGIN + blk_w(2) + blk_cut(3, 0) + BLK_COMMIT + bytes([8]) + struct.pack("<HHB", 1, 4070, 1) + blk_r(2))
+    return S
+
+
+# カーネル（kernel/tests/kfuzz.tsr）：20 バイトの記録。LABELS と NUMS は kfuzz.tsr の表の位置
+K_RETYPE, K_COPY, K_MINT, K_MOVE, K_DELETE, K_REVOKE = 0, 1, 2, 3, 4, 5
+K_SET_PRIO, K_RESUME_SUSPEND, K_BIND_NTFN, K_SC_CONFIGURE, K_SC_BIND = 7, 11, 12, 15, 16
+K_CALL, K_SEND, K_NBSEND, K_RECV, K_NBRECV, K_REPLY, K_REPLY_RECV, K_YIELD = 0, 4, 5, 6, 7, 8, 9, 10
+K_EP, K_NTFN, K_TCB, K_SC = 3, 4, 8, 11
+
+
+def ksys(num, cptr, label=0, length=0, caps=0, mrs=(0, 0, 0, 0), thread=0, reply=5, timeout=0,
+         b18=0, b19=0, raw_label=False, bufcaps=False, mr_fill=False):
+    kind = (7 if mr_fill else 0) | (0x40 if bufcaps else 0)
+    lab = struct.pack("<H", (label | 0x8000) if raw_label else label)
+    return (bytes([kind, thread, num, cptr]) + lab + bytes([length, caps]) + struct.pack("<4H", *mrs) +
+            bytes([reply, timeout, b18, b19]))
+
+
+def ktick(n=0, mul=0):
+    return bytes([6, n, mul]) + bytes(17)
+
+
+def kinv(cptr, label, mrs=(0, 0, 0, 0), length=4, caps=0, b18=0, b19=0, thread=0):
+    return ksys(K_CALL, cptr, label, length, caps, mrs, thread=thread, b18=b18, b19=b19, bufcaps=caps > 0)
+
+
+def kernel_seeds():
+    retype_ep = kinv(0, K_RETYPE, (5, 0, 20, 2), caps=1, b18=1)
+    call = ksys(K_CALL, K_EP, 7, 2, mrs=(11, 22, 0, 0), thread=1, raw_label=True)
+    recv = ksys(K_RECV, K_EP, thread=0, reply=5)
+    return {
+        "retype": retype_ep + kinv(0, K_RETYPE, (6, 0, 30, 1), caps=1, b18=1) + kinv(0, K_RETYPE, (10, 12, 40, 2), caps=1, b18=1),
+        "copy_mint_revoke": (kinv(1, K_COPY, (50, K_EP, 0xFF00, 0), length=3, caps=1, b18=1) +
+                             kinv(1, K_MINT, (51, 50, 0xFF00, 77), caps=1, b18=1) +
+                             kinv(1, K_MOVE, (52, 51, 0, 0), length=2, caps=1, b18=1) +
+                             kinv(1, K_REVOKE, (K_EP, 0, 0, 0), length=1) + kinv(1, K_DELETE, (52, 0, 0, 0), length=1)),
+        "ipc_call_reply": recv + call + ksys(K_REPLY_RECV, K_EP, 3, 1, mrs=(9, 0, 0, 0), raw_label=True, reply=5),
+        "ipc_send_nb": ksys(K_NBSEND, K_EP, 1, 1, raw_label=True) + recv + ksys(K_SEND, K_EP, 2, 1, thread=1, raw_label=True),
+        "ntfn": (ksys(K_SEND, K_NTFN, thread=1) + ksys(K_RECV, K_NTFN) + ksys(K_RECV, K_NTFN, thread=1) +
+                 ksys(K_SEND, K_NTFN, thread=0) + kinv(K_TCB + 2, K_BIND_NTFN, length=0, caps=1, b18=K_NTFN)),
+        "timeout": ksys(K_RECV, K_EP, timeout=2) + ktick(30, 1) + ksys(K_CALL, K_EP, 1, 0, thread=0, timeout=1, raw_label=True) + ktick(255, 3),
+        "suspend_resume": (kinv(K_TCB + 1, K_RESUME_SUSPEND, (0, 0, 0, 0), length=1) + kinv(K_TCB + 1, K_SET_PRIO, (200, 0, 0, 0), length=2) +
+                           kinv(K_TCB + 1, K_RESUME_SUSPEND, (1, 0, 0, 0), length=1) + ksys(K_YIELD, 0)),
+        "sc": (kinv(K_SC + 2, K_SC_CONFIGURE, (2000, 10000, 0, 0), length=3, caps=1, b18=2) + ktick(0, 0) +
+               kinv(K_SC + 1, K_SC_BIND, length=1, caps=1, b18=K_TCB + 1) + ktick(50, 2)),
+        "grant": (recv + ksys(K_CALL, K_EP, 1, 1, caps=1, thread=1, raw_label=True, bufcaps=True, b18=K_NTFN, b19=60)),
+        "delete_blocked": recv + call + kinv(1, K_DELETE, (K_TCB + 1, 0, 0, 0), length=1, thread=0) +
+                          kinv(1, K_DELETE, (K_EP, 0, 0, 0), length=1) + kinv(1, K_DELETE, (5, 0, 0, 0), length=1),
+        "revoke_untyped": retype_ep + recv + call + kinv(1, K_REVOKE, (0, 0, 0, 0), length=1),
+        # 返信していない Reply で受信し直す（前の呼出し元が戻れなくなり、その削除が次の返信待ちを壊していた）
+        "reply_reuse": (ksys(K_RECV, K_EP) + ksys(K_CALL, K_EP, thread=0, reply=0) + ksys(K_RECV, K_EP) +
+                        ksys(K_CALL, K_EP, thread=1, reply=0) + kinv(1, K_DELETE, (K_TCB + 1, 0, 0, 0), length=1, thread=0)),
+        "mr_fill": ksys(K_CALL, K_TCB, 9, 8, mrs=(1, 2, 3, 4), raw_label=True, mr_fill=True, b18=3, b19=5),
+    }
+
+
+# Linux 互換レイヤ（tools/fuzz/target_linux.c）：アプリの syscall・メモリの書込み・時間・例外・サーバの返事・問い合わせ
+LA_KIND = {"v": 0, "s": 1, "neg": 2, "big": 3, "m": 4, "e": 5, "pg": 6, "w": 7}
+
+
+def lsys(nr, *args, thread=0):
+    a = list(args) + [("v", 0)] * (6 - len(args))
+    return bytes([0, thread]) + struct.pack("<H", nr) + b"".join(bytes([LA_KIND[k]]) + struct.pack("<H", v & 0xFFFF) for k, v in a)
+
+
+def lpoke(off, data):
+    out = b""
+    while data:
+        out += bytes([3]) + struct.pack("<HB", off, min(len(data), 255)) + data[:255]
+        off += 255
+        data = data[255:]
+    return out
+
+
+def ltime(ms=1):
+    return bytes([4, ms - 1])
+
+
+def lfault(kind, addr=("v", 0), err=0, thread=0):
+    return bytes([5, thread, kind, LA_KIND[addr[0]]]) + struct.pack("<H", addr[1]) + bytes([err])
+
+
+def lsrv(err_idx, val):
+    return bytes([6, err_idx]) + struct.pack("<H", val)
+
+
+def lsvc(signal=0):
+    return bytes([7, 1 if signal else 0, signal])
+
+
+def linux_seeds():
+    AT = ("neg", 100)
+    path = lpoke(0, b"/data/f\0") + lpoke(0x40, b"/data\0")
+    sin = struct.pack("<HH4s8x", 2, 0x5000, bytes([10, 0, 2, 2]))
+    sin6 = struct.pack("<HHI16sI", 10, 0x5000, 0, bytes(15) + b"\1", 0)
+    # sigaction：ハンドラ、旗（SA_RESTORER | SA_SIGINFO）、restorer、マスク
+    act = struct.pack("<QQQQ", 0x20000100, 0x04000004, 0x20000100, 0)
+    return {
+        "write_console": lsys(1, ("v", 1), ("e", 16), ("v", 5)) + lsys(20, ("v", 1), ("s", 0x100), ("v", 2)) + lsys(231, ("v", 0)),
+        "file_rw": (path + lsys(257, AT, ("s", 0), ("v", 0x42), ("v", 0o644)) + lsys(1, ("v", 3), ("e", 16), ("v", 5)) +
+                    lsys(8, ("v", 3), ("v", 0), ("v", 0)) + lsys(0, ("v", 3), ("s", 0x100), ("v", 64)) +
+                    lsys(5, ("v", 3), ("s", 0x200)) + lsys(17, ("v", 3), ("s", 0x300), ("v", 16), ("v", 2)) + lsys(3, ("v", 3))),
+        "dir": path + lsys(257, AT, ("s", 0x40), ("v", 0x10000)) + lsys(217, ("v", 3), ("s", 0x400), ("v", 512)) +
+               lsys(4, ("s", 0), ("s", 0x200)) + lsys(83, ("s", 0x40), ("v", 0o755)) + lsys(87, ("s", 0)) + lsys(82, ("s", 0), ("s", 0x40)),
+        "server_errors": path + lsrv(4, 0) + lsys(257, AT, ("s", 0), ("v", 0)) + lsrv(0, 3000) +
+                         lsys(257, AT, ("s", 0), ("v", 0)) + lsys(0, ("v", 3), ("s", 0x100), ("v", 4096)) + lsrv(6, 0) + lsys(0, ("v", 3), ("s", 0x100), ("v", 10)),
+        "memory": (lsys(9, ("v", 0), ("v", 8192), ("v", 3), ("v", 0x22), ("neg", 1)) + lsys(10, ("m", 0), ("v", 4096), ("v", 1)) +
+                   lsys(1, ("v", 1), ("m", 0), ("v", 4)) + lsys(11, ("m", 0), ("v", 8192)) + lsys(12, ("v", 0)) +
+                   lsys(12, ("e", 0x8000)) + lsys(10, ("e", 0), ("v", 4096), ("v", 7)) + lsys(9, ("v", 0), ("v", 4096), ("v", 7), ("v", 0x22), ("neg", 1))),
+        "tcp": (lpoke(0x100, sin) + lsys(41, ("v", 2), ("v", 1), ("v", 0)) + lsys(54, ("v", 3), ("v", 1), ("v", 2), ("s", 0x180), ("v", 4)) +
+                lsys(49, ("v", 3), ("s", 0x100), ("v", 16)) + lsys(50, ("v", 3), ("v", 5)) + lsys(43, ("v", 3), ("s", 0x200), ("s", 0x2f0)) +
+                lsys(41, ("v", 2), ("v", 1), ("v", 0)) + lsys(42, ("v", 4), ("s", 0x100), ("v", 16)) + lsys(44, ("v", 4), ("e", 16), ("v", 5)) +
+                lsys(45, ("v", 4), ("s", 0x300), ("v", 100)) + lsys(51, ("v", 4), ("s", 0x200), ("s", 0x2f0)) + lsys(48, ("v", 4), ("v", 2))),
+        "udp6": (lpoke(0x100, sin6) + lpoke(0x2f0, struct.pack("<I", 28)) + lsys(41, ("v", 10), ("v", 2), ("v", 0)) +
+                 lsys(44, ("v", 3), ("e", 16), ("v", 5), ("v", 0), ("s", 0x100), ("v", 28)) +
+                 lsys(45, ("v", 3), ("s", 0x300), ("v", 100), ("v", 0x40), ("s", 0x200), ("s", 0x2f0))),
+        "pipe_poll": (lsys(293, ("s", 0x100), ("v", 0)) + lsys(1, ("v", 4), ("e", 16), ("v", 5)) +
+                      lpoke(0x200, struct.pack("<iHH", 3, 1, 0)) + lsys(7, ("s", 0x200), ("v", 1), ("v", 10)) +
+                      lsys(0, ("v", 3), ("s", 0x300), ("v", 10)) + lsys(0, ("v", 3), ("s", 0x300), ("v", 10)) + ltime(20) + lsys(3, ("v", 4))),
+        "epoll": (lsys(290, ("v", 0), ("v", 0)) + lsys(291, ("v", 0)) + lpoke(0x200, struct.pack("<IQ", 1, 77)) +
+                  lsys(233, ("v", 4), ("v", 1), ("v", 3), ("s", 0x200)) + lsys(1, ("v", 3), ("s", 0x280), ("v", 8)) +
+                  lsys(232, ("v", 4), ("s", 0x300), ("v", 4), ("v", 0)) + lsys(232, ("v", 4), ("s", 0x300), ("v", 4), ("v", 5)) + ltime(10)),
+        "signal": (lpoke(0x100, act) + lsys(13, ("v", 10), ("s", 0x100), ("v", 0), ("v", 8)) + lsvc(10) + lsys(39) +
+                   lsys(15) + lsys(62, ("v", 1000), ("v", 10)) + lsys(14, ("v", 0), ("s", 0x180), ("s", 0x1c0), ("v", 8)) +
+                   lsys(37, ("v", 1)) + ltime(255) + ltime(255) + ltime(255) + ltime(255) + lsys(34)),
+        "faults": (lpoke(0x100, act) + lsys(13, ("v", 11), ("s", 0x100), ("v", 0), ("v", 8)) + lfault(0, ("m", 0x123), 6) +
+                   lsys(15) + lfault(2) + lsys(1, ("v", 1), ("e", 16), ("v", 5))),
+        "threads": (lsys(56, ("v", 0x50f00), ("s", 0x8000), ("s", 0x10), ("s", 0x20), ("e", 0x200)) +
+                    lsys(202, ("e", 0x40), ("v", 0), ("v", 0), ("v", 0), thread=1) + lsys(202, ("e", 0x40), ("v", 1), ("v", 1)) +
+                    lsys(186, thread=1) + lsys(60, ("v", 0), thread=1) + lsys(218, ("e", 0x80)) + lsys(158, ("v", 0x1002), ("e", 0x100))),
+        "time": (lpoke(0x100, struct.pack("<qq", 0, 5000000)) + lsys(35, ("s", 0x100), ("s", 0x110)) + ltime(10) +
+                 lsys(228, ("v", 0), ("s", 0x200)) + lsys(228, ("v", 1), ("s", 0x200)) + lsys(96, ("s", 0x200), ("v", 0)) +
+                 lsys(230, ("v", 1), ("v", 0), ("s", 0x100), ("v", 0)) + ltime(10) + lsys(201, ("s", 0x200))),
+        "misc": (lsys(63, ("s", 0x100)) + lsys(318, ("s", 0x200), ("v", 32), ("v", 0)) + lsys(102) + lsys(39) + lsys(110) +
+                 lsys(97, ("v", 7), ("s", 0x300)) + lsys(79, ("s", 0x300), ("v", 64)) + lsys(16, ("v", 1), ("v", 0x5401), ("s", 0x300)) +
+                 lsys(72, ("v", 1), ("v", 3)) + lsys(33, ("v", 1), ("v", 9)) + lsys(999) + lsvc(0) + lsys(1, ("v", 9), ("e", 16), ("v", 5))),
+        "uring": (lsys(425, ("v", 8), ("s", 0x100)) + lsys(426, ("v", 3), ("v", 1), ("v", 1), ("v", 1)) + lsys(3, ("v", 3))),
+        "exit": lsys(231, ("v", 3)) + lsvc(0) + lsvc(9) + lsys(1, ("v", 1), ("e", 16), ("v", 5)),
+    }
+
+
 def write_seeds():
-    for name, seeds in (("net", net_seeds()), ("fs", fs_seeds())):
+    for name, seeds in (("net", net_seeds()), ("fs", fs_seeds()), ("blk", blk_seeds()), ("kernel", kernel_seeds()), ("linux", linux_seeds())):
         d = os.path.join(CORPUS, name)
         if os.path.isdir(d):
             shutil.rmtree(d)

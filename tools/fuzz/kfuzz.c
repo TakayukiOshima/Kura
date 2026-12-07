@@ -43,6 +43,7 @@ typedef struct {
     CmpLog cmp;
     char console[4096];
     uint32_t console_n;
+    uint32_t resume_off;     /* 再起動（kf_reboot）のとき、入力のどこから続けるか */
 } Shared;
 static Shared *SH;
 static int in_child = 0;
@@ -89,6 +90,7 @@ static int verbose = 0;
 static int setup_step = 0;
 static int setup_done = 0, forked = 0;
 const uint8_t *kf_in_p, *kf_in_end;
+static const uint8_t *in_base;
 #define in_p kf_in_p
 #define in_end kf_in_end
 static void fuzz_loop(void);
@@ -100,6 +102,20 @@ void kf_fork_here(void) {
     fuzz_loop();
 }
 
+/* 被験物が用意しなくてもよいもの（既定は何もしない） */
+__attribute__((weak)) void target_run_begin(void) {}
+__attribute__((weak)) int target_syscall(Regs *r) { (void)r; return 0; }
+__attribute__((weak)) void target_reply(Regs *r) { (void)r; }
+
+/* 機械の再起動：この子を終え、親が同じ写し（起動の途中）から新しい子を作り、入力の続きを渡す（被験物の共有の状態は残る） */
+#define REBOOT_EXIT 77
+#define MAX_REBOOTS 8
+void kf_reboot(void) {
+    SH->resume_off = (uint32_t)(in_p - in_base);
+    fflush(stderr);
+    _exit(REBOOT_EXIT);
+}
+
 static void console_put(const char *s, size_t n) {
     if (verbose) fwrite(s, 1, n, stderr);
     if (!SH) return;
@@ -108,6 +124,7 @@ static void console_put(const char *s, size_t n) {
 
 uint64_t kf_rdtsc(void) { return kf_clock / 4 + steps; }
 uint64_t kf_apic(void) { return 0; }
+void kf_nop(void) {}
 
 /* -v のとき、渡した要求と返事を見せる（入力の作り方を確かめるため） */
 static void trace_reply(const Regs *r) {
@@ -157,6 +174,7 @@ static void do_recv(Regs *r, int nonblock) {
 void kf_syscall(uint64_t p) {
     Regs *r = (Regs *)p;
     if (++steps > 2000000) { console_put("kfuzz: too many syscalls\n", 25); abort(); }
+    if (target_syscall(r)) return;
     switch (r->rax) {
     case K_SYS_DEBUG_PUTC: { char c = (char)r->rdi; console_put(&c, 1); r->rax = K_OK; return; }
     case K_SYS_DEBUG_PUTS: {
@@ -168,10 +186,10 @@ void kf_syscall(uint64_t p) {
     case K_SYS_YIELD: r->rax = K_OK; return;
     case K_SYS_SEND: case K_SYS_NBSEND: r->rax = K_OK; return;
     case K_SYS_CALL: target_call(r); return;
-    case K_SYS_REPLY: trace_reply(r); r->rax = K_OK; return;
+    case K_SYS_REPLY: trace_reply(r); target_reply(r); r->rax = K_OK; return;
     case K_SYS_RECV: do_recv(r, 0); return;
     case K_SYS_NBRECV: do_recv(r, 1); return;
-    case K_SYS_REPLY_RECV: trace_reply(r); do_recv(r, 0); return;
+    case K_SYS_REPLY_RECV: trace_reply(r); target_reply(r); do_recv(r, 0); return;
     default: r->rax = K_E_ILLEGAL_OPERATION; return;
     }
 }
@@ -194,6 +212,7 @@ static uint64_t max_execs = 0;
 static const char *crash_dir = "crashes", *out_dir = NULL;
 static const uint8_t *cur_in; static uint32_t cur_n;
 static int child_secs = 1;
+static int last_status = 0;      /* 最後の子の終わり方（waitpid の値）。異常終了の報告に使う */
 static uint64_t pool_a[4096], pool_b[4096]; static uint8_t pool_sz[4096]; static uint32_t pool_n = 0;
 
 static uint64_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
@@ -235,21 +254,30 @@ static int run(const uint8_t *d, uint32_t n) {
     SH->cmp.n = 0;
     SH->console_n = 0;
     cur_in = d; cur_n = n;
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid < 0) { perror("fork"); exit(2); }
-    if (pid == 0) {
-        in_child = 1;
-        in_p = d; in_end = d + n;
-        struct itimerval it = { {0, 0}, {child_secs, 0} };
-        setitimer(ITIMER_REAL, &it, NULL);
-        return -1;   /* 呼び出し元（fuzz_loop の子の側）が戻る */
+    target_run_begin();
+    uint32_t off = 0;
+    for (int boot = 0; ; boot++) {
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork"); exit(2); }
+        if (pid == 0) {
+            in_child = 1;
+            in_base = d; in_p = d + off; in_end = d + n;
+            struct itimerval it = { {0, 0}, {child_secs, 0} };
+            setitimer(ITIMER_REAL, &it, NULL);
+            return -1;   /* 呼び出し元（fuzz_loop の子の側）が戻る */
+        }
+        int st;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        last_status = st;
+        if (WIFSIGNALED(st)) { execs++; return WTERMSIG(st) == SIGALRM ? 2 : 1; }
+        /* 再起動：同じ写しから次の子を作り、入力の続きから動かす */
+        if (WIFEXITED(st) && WEXITSTATUS(st) == REBOOT_EXIT && boot < MAX_REBOOTS && SH->resume_off <= n) { off = SH->resume_off; continue; }
+        execs++;
+        /* 0 以外で終わった（Tsurugi のホストの実行時のパニックは exit する）も異常終了 */
+        if (WIFEXITED(st) && WEXITSTATUS(st) != 0 && WEXITSTATUS(st) != REBOOT_EXIT) return 1;
+        return 0;
     }
-    int st;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    execs++;
-    if (WIFSIGNALED(st)) return WTERMSIG(st) == SIGALRM ? 2 : 1;
-    return 0;
 }
 
 static int has_new(void) {
@@ -283,7 +311,8 @@ static void add(const uint8_t *d, uint32_t n) {
 static void judge(int res, const uint8_t *d, uint32_t n, int seed) {
     if (res == 1) {
         crashes++;
-        fprintf(stderr, "kfuzz: CRASH (input of %u bytes)\n", n);
+        fprintf(stderr, "kfuzz: CRASH (input of %u bytes, %s %d)\n", n, WIFSIGNALED(last_status) ? "signal" : "exit status",
+                WIFSIGNALED(last_status) ? WTERMSIG(last_status) : WEXITSTATUS(last_status));
         print_console_tail();
         save(crash_dir, "crash", d, n);
         return;
@@ -412,7 +441,10 @@ static void fuzz_loop(void) {
         if (!verbose) verbose = 1;
         int r = run(buf, n);
         if (r < 0) return;
-        fprintf(stderr, "\nkfuzz: %s: %s\n", repro, r == 0 ? "ok" : r == 1 ? "CRASH" : "HANG");
+        fprintf(stderr, "\nkfuzz: %s: %s", repro, r == 0 ? "ok" : r == 1 ? "CRASH" : "HANG");
+        if (r == 1) fprintf(stderr, " (%s %d)", WIFSIGNALED(last_status) ? "signal" : "exit status",
+                            WIFSIGNALED(last_status) ? WTERMSIG(last_status) : WEXITSTATUS(last_status));
+        fprintf(stderr, "\n");
         if (r) print_console_tail();
         exit(r ? 1 : 0);
     }

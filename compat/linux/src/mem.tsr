@@ -107,6 +107,7 @@ pub fn free_page(va: u64) {
 /// [addr, addr+len) のページの権限を変える。W と X の同時指定は EACCES
 pub fn protect(addr: u64, len: u64, prot: u64) -> i64 {
     if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 { return -13 }
+    if addr & 0xFFF != 0 { return -22 }
     if bad_range(addr, len) { return -12 }
     let mut va = addr & !0xFFF
     while va < addr + len {
