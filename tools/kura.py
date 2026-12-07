@@ -293,7 +293,130 @@ def build(tamper=False, fuzz=False, nginx=False):
     open(os.path.join(esp, "kura", "initrd.img"), "wb").write(initrd)
     open(os.path.join(esp, "kura", "boot.sig"), "wb").write(sig)
     open(os.path.join(esp, "kura", "machine.key"), "wb").write(machine_key())
+    if not tamper:
+        # 起動イメージの各ファイルの SHA-256（配布するイメージと、ソースからビルドし直したものを比べるのに使う。LR-11）
+        write_manifest(esp, os.path.join(BUILD, "SHA256SUMS"))
     print("kura: image ready: kernel %d bytes, initrd %d bytes (%d files)" % (len(kimg), len(initrd), len(files)))
+
+
+# ---------------- 再現可能ビルドの検証（LR-11） ----------------
+# 起動イメージ（ESP）のうち、ソースから決まるもの。machine.key は機械ごとの秘密なので含めない
+ESP_FILES = ["EFI/BOOT/BOOTX64.EFI", "kura/kernel.elf", "kura/initrd.img", "kura/boot.sig"]
+SIG_BODY = 80  # boot.sig の署名される部分（magic・版・kernel.elf と initrd.img の SHA-256）。残り 64 バイトが Ed25519 の署名
+
+
+def initrd_entries(img):
+    """initrd の中身 [(名前, 内容)]（mkinitrd の逆）"""
+    magic, n, _ = struct.unpack_from("<QII", img, 0)
+    if magic != 0x44524E494152554B:
+        return []
+    out = []
+    for i in range(n):
+        e = img[16 + 64 * i:16 + 64 * (i + 1)]
+        off, ln = struct.unpack_from("<QQ", e, 48)
+        out.append((e[:48].rstrip(b"\0").decode(), img[off:off + ln]))
+    return out
+
+
+def image_manifest(esp):
+    """ESP の各ファイルと initrd の各ファイルの SHA-256（sha256sum の形式の行）"""
+    lines = []
+    for f in ESP_FILES:
+        lines.append("%s  %s" % (hashlib.sha256(open(os.path.join(esp, f), "rb").read()).hexdigest(), f))
+    for name, data in initrd_entries(open(os.path.join(esp, "kura", "initrd.img"), "rb").read()):
+        lines.append("%s  initrd:%s" % (hashlib.sha256(data).hexdigest(), name))
+    return lines
+
+
+def expected_pcr9(esp):
+    """起動イメージから予測される PCR 9（ブートローダが kernel.elf・initrd.img・boot.sig の SHA-256 を順に記録する。SR-08）。
+    再現できたイメージなら、動いている機械の PCR 9（TPM の Quote）と比べられる"""
+    pcr = bytes(32)
+    for f in ("kernel.elf", "initrd.img", "boot.sig"):
+        pcr = hashlib.sha256(pcr + hashlib.sha256(open(os.path.join(esp, "kura", f), "rb").read()).digest()).digest()
+    return pcr.hex()
+
+
+def write_manifest(esp, path):
+    open(path, "w").write("\n".join(image_manifest(esp)) + "\n")
+
+
+def compare_images(mine, theirs):
+    """2 つの ESP を比べる。戻り値は (一致したか, 結果の行)。boot.sig は署名される部分を比べ、署名は開発用の鍵の公開鍵で検証する
+    （署名の鍵を持たない第三者でも検証できる。Ed25519 の署名は決定的なので、同じ鍵なら署名も一致する）"""
+    ok = True
+    lines = []
+    for f in ESP_FILES:
+        a = open(os.path.join(mine, f), "rb").read()
+        tp = os.path.join(theirs, f)
+        if not os.path.exists(tp):
+            lines.append("REPRO: FAIL %s missing" % f)
+            ok = False
+            continue
+        b = open(tp, "rb").read()
+        if f == "kura/boot.sig":
+            same = a[:SIG_BODY] == b[:SIG_BODY]
+            sig_ok = False
+            try:
+                key().public_key().verify(b[SIG_BODY:], b[:SIG_BODY])
+                sig_ok = True
+            except Exception:
+                pass
+            lines.append("REPRO: %s %s (signed body %s, signature %s)" % ("same" if same and sig_ok else "DIFF", f,
+                         "identical" if same else "differs", "valid" if sig_ok else "INVALID"))
+            ok = ok and same and sig_ok
+            continue
+        if a == b:
+            lines.append("REPRO: same %s (%d bytes, sha256 %s)" % (f, len(a), hashlib.sha256(a).hexdigest()[:16]))
+            continue
+        ok = False
+        at = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
+        lines.append("REPRO: DIFF %s (%d vs %d bytes, first difference at offset %#x)" % (f, len(a), len(b), at))
+        if f == "kura/initrd.img":
+            ea, eb = dict(initrd_entries(a)), dict(initrd_entries(b))
+            for name in sorted(set(ea) | set(eb)):
+                if ea.get(name) != eb.get(name):
+                    lines.append("REPRO:   initrd:%s differs" % name)
+    return ok, lines
+
+
+def clean_copy(dst):
+    """作業ツリーの、git が追跡しているファイルだけを dst に写す（ビルドの結果・target・鍵は写さない）。
+    署名の鍵（keys/dev_ed25519.pem）だけは写す：同じ鍵で署名して boot.sig まで比べるため"""
+    files = subprocess.run(["git", "ls-files", "-z"], cwd=KURA, capture_output=True, check=True).stdout.split(b"\0")
+    for f in files:
+        if not f:
+            continue
+        rel = f.decode()
+        src = os.path.join(KURA, rel)
+        if not os.path.isfile(src):
+            continue
+        os.makedirs(os.path.dirname(os.path.join(dst, rel)), exist_ok=True)
+        shutil.copy2(src, os.path.join(dst, rel))
+    os.makedirs(os.path.join(dst, "keys"), exist_ok=True)
+    shutil.copy(KEY, os.path.join(dst, "keys", "dev_ed25519.pem"))
+
+
+def rebuild_elsewhere(dst, env_extra, umask):
+    """dst に写したソースから、別の環境（場所・時刻帯・言語・umask・SOURCE_DATE_EPOCH）でビルドし、ESP の場所を返す"""
+    shutil.rmtree(dst, ignore_errors=True)
+    clean_copy(dst)
+    env = dict(os.environ)
+    env.update(env_extra)
+    env["TSR"] = TSR
+    log = os.path.join(BUILD, "repro-%s.log" % os.path.basename(os.path.dirname(dst)))
+    with open(log, "w") as lf:
+        r = subprocess.run(["sh", "-c", "umask %s && exec python3 tools/kura.py build" % umask], cwd=dst, env=env, stdout=lf, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        sys.exit("kura: rebuild in %s failed (log: %s)" % (dst, log))
+    return os.path.join(dst, "build", "esp")
+
+
+# 2 回目以降のビルドで変える環境：ビルドの結果がこれらに依存しないこと
+REPRO_ENVS = [
+    ({"TZ": "UTC", "LC_ALL": "C", "SOURCE_DATE_EPOCH": "0"}, "022", "a/kura"),
+    ({"TZ": "Asia/Tokyo", "LC_ALL": "C.UTF-8", "SOURCE_DATE_EPOCH": "1700000000", "TMPDIR": "/tmp"}, "077", "bb/deeper/kura-copy"),
+]
 
 
 # NUMA の試験（T-13）：4 コア・2 ノード（各 512 MiB）
@@ -778,10 +901,7 @@ def pcr9_check(out):
     m = re.search(r"KTEST: TPM PCR9 ([0-9a-f]{64})", out)
     if not m:
         return ["TPM-CHECK: FAIL no PCR 9 value from the guest"]
-    pcr = bytes(32)
-    for f in ("kernel.elf", "initrd.img", "boot.sig"):
-        d = hashlib.sha256(open(os.path.join(BUILD, "esp", "kura", f), "rb").read()).digest()
-        pcr = hashlib.sha256(pcr + d).digest()
+    pcr = bytes.fromhex(expected_pcr9(os.path.join(BUILD, "esp")))
     if m.group(1) != pcr.hex():
         return ["TPM-CHECK: FAIL PCR 9 %s, expected %s" % (m.group(1), pcr.hex())]
     # PCR 4：ブートローダがイベントログから読んだ自分の計測値が、ホストで計算した Authenticode のハッシュと一致すること
@@ -1040,6 +1160,45 @@ def main():
               and key_check(out))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
+    elif cmd == "repro":
+        # LR-11：同じソースを、別の場所・別の環境で 2 回ビルドし直し、手元のビルドと 3 つとも 1 バイトも違わないことを確かめる
+        build()
+        mine = os.path.join(BUILD, "esp")
+        base = os.path.join(BUILD, "repro")
+        ok = True
+        for env, umask, sub in REPRO_ENVS:
+            t0 = time.time()
+            other = rebuild_elsewhere(os.path.join(base, sub), env, umask)
+            same, lines = compare_images(mine, other)
+            print("REPRO: rebuilt in .../%s (%s, umask %s) in %.0f s" % (sub, ", ".join("%s=%s" % kv for kv in env.items()), umask, time.time() - t0))
+            print("\n".join(lines))
+            ok = ok and same
+        # 比べ方そのものの確認：1 バイト変えたカーネルは違うと判定されること
+        bad = os.path.join(base, "tampered")
+        shutil.rmtree(bad, ignore_errors=True)
+        shutil.copytree(mine, bad)
+        kb = bytearray(open(os.path.join(bad, "kura", "kernel.elf"), "rb").read())
+        kb[len(kb) // 2] ^= 1
+        open(os.path.join(bad, "kura", "kernel.elf"), "wb").write(bytes(kb))
+        detected = not compare_images(mine, bad)[0]
+        print("REPRO: a kernel with one byte changed is", "detected" if detected else "NOT DETECTED")
+        print("REPRO: manifest of the image: build/SHA256SUMS (%d files), expected PCR 9 %s" % (len(image_manifest(mine)), expected_pcr9(mine)))
+        ok = ok and detected
+        if ok:
+            shutil.rmtree(base, ignore_errors=True)
+        print("\nkura: LR-11 (reproducible build)", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "verify-image":
+        # LR-11：配布された起動イメージ（ESP のディレクトリ）が、このソースからビルドしたものと同じか確かめる
+        if len(sys.argv) < 3:
+            sys.exit("usage: tools/kura.py verify-image <ESP directory>")
+        theirs = os.path.abspath(sys.argv[2])
+        other = rebuild_elsewhere(os.path.join(BUILD, "verify", "src", "kura"), {}, "022")
+        same, lines = compare_images(other, theirs)
+        print("\n".join(lines))
+        print("REPRO: expected PCR 9 of the image built from this source:", expected_pcr9(other))
+        print("\nkura: image", theirs, "IS" if same else "IS NOT", "reproduced from this source")
+        sys.exit(0 if same else 1)
     elif cmd == "check-indirect":
         elf = os.path.join(build_pkg("kernel"), "kura_kernel")
         r = check_indirect(elf)
