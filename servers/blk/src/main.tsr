@@ -216,11 +216,13 @@ fn meta_slot(m: u64) -> Option[usize] {
             j += 1
         }
         if v == NMC { return None }
-        if !pread(META_START + m, &mut WORK) { return None }
-        let h = sha256.hash(&WORK)
+        // WORK は使わない：commit() は暗号化したブロックを WORK に置いたまま meta_set を呼ぶ（キャッシュにないと上書きしてしまう）
+        let mut mb: [4096]u8 = [0; 4096]
+        if !pread(META_START + m, &mut mb) { return None }
+        let h = sha256.hash(&mb)
         if !same32(&h, hl_entry(m)) { integrity_error(m, "metadata block does not match the hash list"); return None }
         let mut k: usize = 0
-        while k < 4096 { MC[v * 4096 + k] = WORK[k]; k += 1 }
+        while k < 4096 { MC[v * 4096 + k] = mb[k]; k += 1 }
         MC_TAG[v] = m + 1
         MC_USE[v] = CLOCK
         MC_DIRTY[v] = false
