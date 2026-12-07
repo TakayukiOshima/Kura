@@ -128,16 +128,17 @@ impl Tpm {
     }
 
     /// 封印のポリシー（PCR 0・2・4・7・8 の今の値での PolicyPCR）の policyDigest
-    pub fn seal_policy(&mut self) -> Option[[32]u8] { self.seal_policy_with(None) }
+    pub fn seal_policy(&mut self) -> Option[[32]u8] { self.seal_policy_with(None, None) }
 
-    /// pcr4 を与えれば PCR 4 だけその値（新しいブートローダの予測値）にした policyDigest
-    pub fn seal_policy_with(&mut self, pcr4: Option[[32]u8]) -> Option[[32]u8] {
+    /// pcr4・pcr7 を与えれば、PCR 4（新しいブートローダ）・PCR 7（新しい dbx）だけその予測値にした policyDigest
+    pub fn seal_policy_with(&mut self, pcr4: Option[[32]u8], pcr7: Option[[32]u8]) -> Option[[32]u8] {
         let mut vals: [160]u8 = [0; 160]
         let mut k = 0
         while k < 5 {
             let mut v: [32]u8 = [0; 32]
             if !self.pcr(tpm.SEAL_PCRS[k], &mut v) { return None }
             if tpm.SEAL_PCRS[k] == 4 { match pcr4 { Some(p) => v = p, None => {} } }
+            if tpm.SEAL_PCRS[k] == 7 { match pcr7 { Some(p) => v = p, None => {} } }
             let mut j = 0
             while j < 32 { vals[k * 32 + j] = v[j]; j += 1 }
             k += 1
@@ -640,7 +641,7 @@ pub fn reseal_for_loader(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize,
     let mut same = true
     while i < 32 { if me[i] != app[i] { same = false }; i += 1 }
     if same { serial.puts("KURA-BOOT: TPM: the update is the boot loader that is running; nothing to reseal\n"); return None }
-    let policy = match t.seal_policy_with(Some(pred)) { Some(p) => p, None => return None }
+    let policy = match t.seal_policy_with(Some(pred), None) { Some(p) => p, None => return None }
     let ns = 1 - slot
     let rc = seal_into(t, owner, ns, &policy, key)
     if rc != 0 { serial.puts("KURA-BOOT: TPM: resealing failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
@@ -652,13 +653,33 @@ pub fn reseal_for_loader(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize,
     Some(ns)
 }
 
+/// dbx を更新した後の PCR 7（pcr7、イベントログの再生で予測した値）のために、もう一方の置き場へ機械の秘密を封印し直す。
+/// 封印した置き場（0・1）を返す
+pub fn reseal_for_pcr7(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, pcr7: &[32]u8) -> Option[usize] {
+    let policy = match t.seal_policy_with(None, Some(*pcr7)) { Some(p) => p, None => return None }
+    let ns = 1 - slot
+    let rc = seal_into(t, owner, ns, &policy, key)
+    if rc != 0 { serial.puts("KURA-BOOT: TPM: resealing failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
+    serial.puts("KURA-BOOT: TPM: machine key resealed in slot ")
+    serial.puts(slot_name(ns))
+    serial.puts(" for the new dbx (predicted PCR 7 ")
+    hex4(pcr7)
+    serial.puts(".. from the event log)\n")
+    Some(ns)
+}
+
+/// 置き場 s の封印を消す（dbx の更新をファームウェアが拒んだときの後始末）
+pub fn remove_seal(t: &mut Tpm, owner: &[32]u8, s: usize) {
+    if t.nv_attrs(tpm.NV_KEY_SLOTS[s]).is_some() { t.nv_undefine(owner, tpm.NV_KEY_SLOTS[s]); }
+}
+
 /// 取り出した置き場でない方の置き場（前のブートローダのための封印）を消す。消したら true
 pub fn remove_other_seal(t: &mut Tpm, owner: &[32]u8, slot: usize) -> bool {
     let o = tpm.NV_KEY_SLOTS[1 - slot]
     if t.nv_attrs(o).is_none() { return false }
     let rc = t.nv_undefine(owner, o)
     if rc != 0 { serial.puts("KURA-BOOT: TPM: cannot remove the other seal (rc "); serial.hex(rc); serial.puts(")\n"); return false }
-    serial.puts("KURA-BOOT: TPM: removed the machine key sealed for the previous boot loader (slot ")
+    serial.puts("KURA-BOOT: TPM: removed the previous seal of the machine key (slot ")
     serial.puts(slot_name(1 - slot))
     serial.puts("); it can no longer unseal\n")
     true

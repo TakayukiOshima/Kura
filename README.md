@@ -104,6 +104,34 @@ TPM が鍵を出さない（ESP にファイルがあっても使わない）こ
 (4) `\EFI\BOOT\BOOTX64.EFI` を同じディレクトリの項目のまま書き換えて申込みを消す。新しいブートローダが初めて鍵を取り出すと、前のブートローダのための
 置き場を消すので、古いブートローダに戻されても鍵は出ない。
 
+Secure Boot の失効リスト（dbx）の更新（FR-01 の運用）：`python3 tools/secureboot.py dbx --keys keys/secureboot --efi 失効させる.efi --out dbx.upd`
+（または `--hash` で Authenticode の SHA-256）で、KEK の鍵で署名した時刻付きの認証つき変数（EFI_VARIABLE_AUTHENTICATION_2：EFI_TIME と
+PKCS#7 SignedData、データは EFI_CERT_SHA256 の EFI_SIGNATURE_LIST）を作り、ESP の `\kura\dbx.upd` に置いて再起動する。ブートローダは、
+Secure Boot が有効なこと・中身が SHA-256 のハッシュだけなこと・動いているブートローダ（PCR 4 の計測値）と `\EFI\BOOT\BOOTX64.EFI` の
+Authenticode のハッシュを失効させないこと（自分を失効させると起動できなくなる）を確かめ、すでに全部 dbx にあれば何もしない。dbx は
+PCR 7 に計測されるため、TPM があれば (1) イベントログを再生した PCR 7 が今の値と一致し、ログの dbx の計測値が今の dbx から計算した
+UEFI_VARIABLE_DATA の SHA-256 と一致することを確かめ、(2) 追記後の dbx を予測してその計測値で PCR 7 を予測し、もう一方の置き場に
+封印し直してから、(3) SetVariable（追記、NV・BS・RT・時刻付きの認証）で dbx に足す。署名はファームウェアが確かめ、KEK の鍵の署名でなければ
+EFI_SECURITY_VIOLATION で拒む（ブートローダは新しい封印を消す）。書いた後で dbx を読み直し、予測と違えば実際の値で封印し直す。
+次の起動では新しい置き場から鍵が出て、前の置き場を消す。ブートローダの更新で封印し直した起動では、dbx の更新は次の起動に回す。
+`test-dbx` は OVMF の変数ストアを起動をまたいで残し、失効させる前は別の（正しく署名された）ブートローダが動くこと、更新の起動で封印し直して
+dbx に足し ktest・遠隔証明が通ること、次の起動で新しい置き場から鍵が出ること、失効させたブートローダをファームウェアが拒む（Access Denied）
+こと、KEK でない鍵（db）で署名した更新・自分を失効させる更新・すでに入っている更新を拒む（何もしない）ことを確かめる。
+
+TPM の遠隔証明（SR-07）：ブートローダはファームウェアのイベントログ（TCG2 の crypto agile の形式）を ExitBootServices の前に写し、
+その後で最終イベントの表（EFI_TCG2_FINAL_EVENTS_TABLE）に足された記録（ExitBootServices の PCR 5 の記録など）を後ろに足して、
+Handoff → カーネル（読取専用の Frame）→ root task → TPM サーバ（`TCGLOG_VA` に読取専用でマップ）へ渡す。TPM サーバは
+EK（TCG の EK プロファイルの RSA 2048 のテンプレート、保証階層の主鍵）と AK（ECC P-256 の制限付き署名鍵、保証階層の主鍵なので TPM ごとに決まる）を作り、
+イベントログの読出し（`TPM_EVENT_LOG`）・nonce を入れた Quote（`TPM_QUOTE`、AK の ECDSA 署名）・公開部分（`TPM_PUBLIC`）・
+ActivateCredential（`TPM_ACTIVATE`、EK の PolicySecret のセッション）を、遠隔証明の権限（`TPM_BADGE_ATTEST`）を持つ相手にだけ提供する。
+証明のエージェント（`servers/attest`）は TCP の 7700 番で検証者の要求（公開部分・ログ・Quote・ActivateCredential・判定の通知）を取り次ぐ。
+ホストの検証者（`tools/attest.py`、`tools/kura.py` は TPM を使う起動のたびにホストの 17700 番の転送で実行し `ATTEST-CHECK` を出す）は、
+(1) EK に宛てて AK の名前で MakeCredential した資格情報をエージェントが開けること（AK が EK と同じ TPM にある。別の名前の資格情報は開けない）、
+(2) Quote の署名が AK で正しく、毎回の乱数の nonce が入り、署名者が AK（qualified name）で PCR 0〜9 を対象とすること、改ざんした Quote は通らないこと、
+(3) イベントログを再生した PCR の SHA-256 が Quote の pcrDigest と一致すること（カーネルの計測を書き換えたログは一致しない）、
+(4) PCR 9 のカーネル・initrd・署名ファイル、PCR 4 のブートローダが ESP のファイルから計算した値と一致し、PCR 8 にブートローダの終わり、
+PCR 7 に Secure Boot の状態があることを確かめる。EK の公開鍵を信頼するか（EK 証明書・製造者の CA、または初回の登録）は検証者の運用の判断で、この道具は表示するだけ。
+
 TPM の所有者とロックアウトの認可は、初回の起動でブートローダが機械の秘密から導いた値（HMAC-SHA256）に設定する。封印した鍵の置き場・版の記録・
 ディスクのカウンタを作る・消す・書く（鍵の置き場と版の記録）のは所有者の認可が要り、機械の秘密を取り出せたブートローダだけができる
 （以前は所有者の認可が空で、別のブートローダや OS が NV を消して作り直せた：版の記録を戻す・鍵を消すことができた）。
@@ -275,7 +303,8 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `servers/vblk` | virtio-blk ドライバ（読み・書き・Flush、ファイルサーバとは DMA 用メモリの共有でデータを受け渡す） | 108 |
 | `servers/fs` | ファイルサーバ：/srv/www と /srv/etc（署名済み initrd、読取専用）と /data（KuraFS：スーパーブロック・ビットマップ・inode・ディレクトリ、操作ごとにブロックサーバのトランザクション） | 993 |
 | `servers/blk` | ブロックサーバ：ブロックごとの ChaCha20 と HMAC-SHA256、メタデータのハッシュの一覧と HMAC 付きのヘッダ、ジャーナル（コミットの記録・起動時の書き直し） | 662 |
-| `servers/tpm` | TPM サーバ：TIS のドライバ、PCR の読取り、/data の単調カウンタ、封印した鍵が閉じていることの確認 | 228 |
+| `servers/tpm` | TPM サーバ：TIS のドライバ、PCR の読取り、/data の単調カウンタ、封印した鍵が閉じていることの確認、遠隔証明（EK・AK、Quote、ActivateCredential、イベントログ） | 454 |
+| `servers/attest` | 証明のエージェント：TCP 7700 番で遠隔の検証者の要求を TPM サーバに取り次ぐ（秘密は持たない、SR-07） | 211 |
 | `servers/ntp` | NTP サーバ：SNTP のクライアント（問い合わせごとの nonce、最小遅延の測定、大きな差の拒否）、`/srv/etc/ntp.conf` の読込み、カーネルの実時間の時計を合わせる唯一のサーバ（FR-26） | 412（うちテスト 41） |
 | `servers/` の他 | audit・keys・drv | 208 |
 | `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む。TCP のソケットはネットワークサーバとの共有リングで運ぶ `compat/linux/src/ring.tsr`） | 3,135 |
@@ -283,6 +312,8 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `tests/linux` | 互換レイヤの試験用の Linux 実行ファイル（C、libc なし。Linux 上と Kura 上で同じ結果になる）：`hello.c`（機能の試験）、`httpd.c`（HTTP サーバ） | — |
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
 | `tools/kura.py` | ビルド・イメージ作成・署名・QEMU 実行・テスト判定 | — |
+| `tools/attest.py` | 遠隔証明の検証者（MakeCredential、Quote の署名と nonce、イベントログの再生、参照値の照合） | — |
+| `tools/secureboot.py` | Secure Boot の鍵・Authenticode 署名・OVMF の変数ストアへの登録・dbx の更新（KEK の署名） | — |
 | `tools/covfuzz.py`・`tools/fuzz` | カバレッジに導かれたファジング（サーバ・カーネル・Linux 互換レイヤの IR をホストで計測して動かすファザと、ネットワーク・ファイル・ブロックサーバ・カーネル・Linux 互換レイヤの入力の形）。種は `tests/corpus` | — |
 
 カーネルの特権コードは約 4,800 行（目標 15,000 行以下）。unsafe は 176 箇所すべてに `// SAFETY:` の根拠があり（`tsr audit`）、
@@ -342,6 +373,8 @@ SMP の試験（FR-10）：
 | TPM-1〜3 | TPM の状態・PCR 9・カウンタの権限 | 合格（計測・封印・版の確認・PCR 8 を閉じた後は封印した鍵を読めないこと・所有者とロックアウトの認可が設定済みなこと（TPM サーバが TPMA_PERMANENT で確かめる）。PCR 9 はホストの再計算と一致し、PCR 4 のブートローダの計測値はホストで計算した Authenticode のハッシュと一致（`TPM-CHECK: PASS`）。カウンタを進められるのはブロックサーバだけ） |
 | test-tpm-seal | 鍵の封印 | 合格（ESP に鍵がなくても 2 回目に /data を読める。ブートローダを 1 バイト変えると TPM が鍵を出さず、ストレージは使えない） |
 | test-rollback | ディスク全体の差戻し・古い版のイメージ | 合格（ブロックサーバが「ROLLBACK DETECTED」として拒む。版 2 の後の版 1 はブートローダが拒む） |
+| AT-1〜AT-4 | TPM の遠隔証明（SR-07） | 合格（AT-1：ブートローダが渡したイベントログ（約 13 KiB、40 件、ExitBootServices の記録を含む）を再生した PCR 0〜9 が TPM の値とすべて一致。AT-2：nonce を入れた Quote の extraData と pcrDigest が正しい。AT-3：遠隔証明の権限のない送信権では Quote もログも拒まれる。AT-4：ホストの検証者が TCP で AK と EK の結び付き（ActivateCredential）・Quote の署名と nonce・ログの再生・参照値を確かめ、合格と通知する（`ATTEST-CHECK: PASS`）） |
+| test-dbx | Secure Boot の dbx の更新 | 合格（KEK の署名の更新で、ブートローダが PCR 7 を予測して置き場 B に封印し直してから dbx に足し、次の起動は置き場 B から鍵が出て A を消す。失効させたブートローダはファームウェアが Access Denied。db の鍵の署名の更新はファームウェアが拒み、自分を失効させる更新はブートローダが拒み、同じ更新の再適用は何もしない） |
 | test-loader-update | ブートローダの更新 | 合格（版 1 が鍵を置き場 B に封印し直して版 2 を入れる。版 2 は ESP の鍵なしで /data を読み（F-0）、置き場 A を消す。署名済みの版 1 への差戻しと署名の壊れた申込みは拒む。版 1 に戻すと TPM が鍵を出さない） |
 | A-1 | 監査ログがディスクにあり、前の起動から続いている | 合格（起動の番号は 1 回目で 1、`test-persist` の 2 回目で 2） |
 | A-2 | 出来事を記録させて読み返し、ハッシュ鎖をすべて検証 | 合格（通し番号・起動の番号・送り手の badge が正しく、ディスクの全記録の鎖が一致し、最後の記録がメモリの鎖と一致） |
@@ -389,7 +422,7 @@ SMP の試験（FR-10）：
 
 | 要件 | 状態 | 内容 |
 |---|---|---|
-| FR-01 | ○ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 による計測ブートと鍵の封印に対応（SR-07）。UEFI Secure Boot：ブートローダは db の鍵で Authenticode 署名され（`tools/secureboot.py`）、ファームウェアが確かめてから動く。信頼の連鎖はファームウェア → ブートローダ（Authenticode、RSA 2048・SHA-256）→ カーネル・initrd（Ed25519）→ root task。ブートローダは変数 SecureBoot・SetupMode を読んで状態を Handoff・BootInfo・ServerInfo で渡し（SB-1）、Secure Boot の下では署名のない新しいブートローダへの更新を拒む。ファームウェアが未署名・改ざん・db にない鍵のブートローダを拒むことは `test-secureboot` で確かめる。鍵は開発用（`keys/secureboot/`）で、dbx（失効）の運用・Microsoft の鍵との共存（shim）はない |
+| FR-01 | ○ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 による計測ブートと鍵の封印に対応（SR-07）。UEFI Secure Boot：ブートローダは db の鍵で Authenticode 署名され（`tools/secureboot.py`）、ファームウェアが確かめてから動く。信頼の連鎖はファームウェア → ブートローダ（Authenticode、RSA 2048・SHA-256）→ カーネル・initrd（Ed25519）→ root task。ブートローダは変数 SecureBoot・SetupMode を読んで状態を Handoff・BootInfo・ServerInfo で渡し（SB-1）、Secure Boot の下では署名のない新しいブートローダへの更新を拒む。ファームウェアが未署名・改ざん・db にない鍵のブートローダを拒むことは `test-secureboot` で確かめる。鍵は開発用（`keys/secureboot/`）。dbx（失効）の更新：KEK の鍵で署名した更新（`tools/secureboot.py dbx`）をブートローダが確かめて（自分を失効させない、すでにあれば何もしない）SetVariable で追記し、TPM の封印は PCR 7 を予測して封印し直す（`test-dbx`）。Microsoft の鍵との共存（shim）・dbx 以外（db・KEK）の更新はない |
 | FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
 | FR-03 | ○ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）、CPU アフィニティの指定（policy.toml の core、TCB の SetAffinity） |
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
@@ -413,7 +446,7 @@ SMP の試験（FR-10）：
 | SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
 | SR-05 | △ | Intel CET（`kernel/src/arch/cet.tsr`）。Tsurugi の `cf-protection`（Tsurugi.toml の target）で、すべての関数の入口に ENDBR64 を置き、ELF に GNU property（IBT・SHSTK）を付ける（ユーザのプログラムは `full`、カーネルは `branch`）。カーネルは CPUID で CET を見つけたら CR4.CET を立て、カーネル自身に IBT（S_CET の ENDBR_EN。システムコール・割込みの入口に ENDBR64）を有効にする（カーネルのシャドースタックは使わない）。ユーザのスレッドは TCB ごと（`L_TCB_SET_CET`）に IBT とシャドースタックを有効にでき、一度有効にしたものは外せない。U_CET・PL3_SSP はカーネルに入るときに TCB に保存し、戻るときに読み込む（コアごとに今の値を覚えて書込みを省く）。シャドースタックのページは新しいマップの種類 `MAP_SHSTK`（R/W = 0・Dirty = 1、書込み権のある普通の Frame だけ）。root task は ELF の GNU property と BootInfo の `cet` を見て、サーバの最初の命令の前にシャドースタック（`SHSTK_VA` の下 16 KiB）と IBT を有効にする（Linux 互換レイヤは CET のない musl のプログラムを動かすので対象外）。#CP（ベクタ 21）は `L_FAULT_CONTROL` のフォールトとして送る。ktest（CET-1〜3）と `CET-CHECK`（全 ELF の property・入口の ENDBR64、カーネルの入口 257 個の ENDBR64）で確かめる。**ただし、手元（QEMU の TCG）にも GitHub Actions の KVM にも CET のある CPU がないため、実行時の強制（#CP・シャドースタックの動作、CET-3）は実機で未確認**（CET のない CPU では、仕組みは無効のまま起動する） |
 | SR-06 | ○ | KPTI（`kernel/src/arch/kpti.tsr`、Meltdown 対策）：ユーザのスレッドはカーネルを写さない表で動き、見えるカーネルのページは入口のコード（1 ページ）・CPU の入口の領域（コアごとに 2 ページ）・IDT だけ（起動時の自己検査と K-1 で確認）。グローバルページは使わない。ユーザへ戻る前の verw（MDS 対策）。Spectre v2（`kernel/src/arch/spec.tsr`）：カーネルは retpoline でビルドし（`-mretpoline-external-thunk`、ジャンプテーブルも作らない）、間接分岐が 1 つもないことを CI で確かめる（AP の起動のジャンプも push と ret にした）。拡張 IBRS があれば常に有効、IBRS だけの CPU ではカーネルに入るたびに立てて戻る前に下ろす。STIBP を立て、別のユーザのアドレス空間へ切り替えるたびに IBPB と RSB の埋め直し（SpectreRSB）。PCID（`kernel/src/arch/pcid.tsr`）：コアごとに 6 つの PCID を VSpace に貸し、カーネル用とユーザ用の表を別の PCID（n と n &#124; 0x800）にして、入口・出口の CR3 の切替えと VSpace の切替えで TLB を消さない。古い項目は VSpace ごとの世代で消す。QEMU の TCG は PCID・IBRS・IBPB を持たないため、手元の結合テストでは「なし」の経路を通り、PCID の判断は単体テストで確かめる（KVM のある GitHub Actions では `-cpu max` がホストの機能を見せる） |
-| SR-07 | ○ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。TPM 2.0（UEFI の TCG2）で、カーネル・initrd・署名ファイルを PCR 9 に計測し、ホストで再計算した値と一致することを確かめる（TPM-2）。機械の秘密は TPM の NV に封印し（PCR 0・2・4・7・8 の PolicyPCR、書込みは所有者の認可で一度だけ）、ブートローダを変えると TPM が出さない（`test-tpm-seal`）。署名済みのブートローダの更新では、動いているブートローダがイベントログから新しい PCR 4 を予測して封印し直し、前の封印を消す（`test-loader-update`）。所有者・ロックアウトの認可は機械の秘密から導いた値。起動した版の最大値を TPM に記録し、古い版を拒む（`test-rollback`） |
+| SR-07 | ○ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。TPM 2.0（UEFI の TCG2）で、カーネル・initrd・署名ファイルを PCR 9 に計測し、ホストで再計算した値と一致することを確かめる（TPM-2）。機械の秘密は TPM の NV に封印し（PCR 0・2・4・7・8 の PolicyPCR、書込みは所有者の認可で一度だけ）、ブートローダを変えると TPM が出さない（`test-tpm-seal`）。署名済みのブートローダの更新では、動いているブートローダがイベントログから新しい PCR 4 を予測して封印し直し、前の封印を消す（`test-loader-update`）。所有者・ロックアウトの認可は機械の秘密から導いた値。起動した版の最大値を TPM に記録し、古い版を拒む（`test-rollback`）。遠隔証明：ブートローダがイベントログ（ExitBootServices の記録を含む）をカーネル経由で TPM サーバに渡し、TPM サーバが EK・AK（保証階層の主鍵）で Quote・ActivateCredential を提供し、証明のエージェント（`servers/attest`、TCP 7700）を通してホストの検証者（`tools/attest.py`）が AK と EK の結び付き・Quote の署名と nonce・ログの再生・参照値を確かめる（AT-1〜AT-4、`ATTEST-CHECK`）。EK 証明書の検証は未対応 |
 | SR-08 | ○ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。initrd は全体のハッシュ（dm-verity 相当のハッシュ木はない）。/data はブロックごとの HMAC とハッシュの一覧で改ざんを検知し、ディスク全体を古い写しに戻す攻撃は TPM の単調カウンタ（コミットごとに進める）との照合で検知する（`test-rollback`） |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
 | SR-10 | ○ | 鍵用のメモリ領域（`kernel/src/mm/keymem.tsr`）。カーネルは起動時に 2 MiB（2 MiB 境界）を切り出して 0 で埋め、自分の物理メモリの写像から外す（写像の 2 MiB ページを 1 枚消す。自己検査で確認）。カーネル自身が触るのは 0 で埋めるときと機械の秘密を置くときだけで、カーネル用の表にだけある 1 ページの窓に一時的にマップし、外したら TLB を全部（全 PCID・グローバル）消す。領域は鍵用の Untyped（`SLOT_KEY_UNTYPED`）として root task に渡り、そこから作れるのは 4 KiB の Frame とより小さい鍵用の Untyped だけ（カーネルオブジェクトは置けない）。鍵用の Frame は複製（Copy・Mint・IPC）・DMA・物理アドレスの取得・実行可のマップ・IPC バッファへの使用ができず、移動だけができる。作るときと最後のケイパビリティが消えたとき（Delete・Revoke・サーバの再起動）に 0 で埋める（KM-1〜4）。機械の秘密はカーネルが鍵用の Frame（`SLOT_MACHINE_KEY`）に置き、BootInfo・root task のメモリには写さない。root task はポリシーの `key_kib` を持つサーバ（鍵管理サーバ）に、鍵用のページ（`KEY_VA`）とスタックを鍵用のメモリから与え、機械の秘密の Frame を読取専用でマップする。ブートローダは TPM のコマンド・応答の入れ物と手元の写しを 0 で埋め、カーネルはファームウェアが起動中に使ったメモリ（ファイルのキャッシュなど）を使う前に 0 で埋める。結合テストはゲストの物理メモリを QMP で書き出し、機械の秘密が鍵用の領域の外にないことを確かめる（`KEY-CHECK`）。ストレージの鍵を受け取ったブロックサーバ側の鍵は通常のメモリ、ファームウェアの実行時の領域・TPM の内部は対象外 |
@@ -466,7 +499,7 @@ SMP の試験（FR-10）：
 ## 今後の作業
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、IOMMU の AMD-Vi・x2APIC の割込みの再マップ、
-ファームウェアの更新（PCR 0）での再封印・TPM の測定ログ（イベントログ）を使った遠隔証明、Secure Boot の dbx（失効した署名）の更新と本番の鍵の管理、大きなファイル、NIC のマルチキュー（RSS）、UDP の共有リング、IPv6 の重複アドレス検出（DAD）と DHCPv6、
+ファームウェアの更新（PCR 0）での再封印・EK 証明書の検証、Secure Boot の本番の鍵の管理（db・KEK の更新、shim）、NIC のマルチキュー（RSS）、UDP の共有リング、IPv6 の重複アドレス検出（DAD）と DHCPv6、
 Linux 互換（nginx の master・worker の構成（fork）、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、Isabelle/HOL・Coq による証明、実機での性能測定。
 
 ## 履歴

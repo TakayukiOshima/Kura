@@ -216,3 +216,73 @@ def enroll(template, out, k):
     assert all(b == 0xFF for b in d[p:p + len(blob)])
     d[p:p + len(blob)] = blob
     open(out, "wb").write(bytes(d))
+
+
+# ---------------- dbx（失効リスト）の更新 ----------------
+
+EFI_CERT_SHA256 = uuid.UUID("c1c41626-504c-4092-aca9-41f936934328")
+EFI_CERT_TYPE_PKCS7 = uuid.UUID("4aafd29d-68df-49ee-8aa9-347d375665a7")
+OID_DATA = "1.2.840.113549.1.7.1"
+APPEND_WRITE = 0x40
+DBX_ATTRS = NV | BS | RT | TIME_AUTH | APPEND_WRITE
+
+
+def esl_sha256(digests):
+    """EFI_SIGNATURE_LIST（EFI_CERT_SHA256、Authenticode のハッシュの並び）"""
+    sigs = b"".join(KURA_OWNER.bytes_le + d for d in digests)
+    return EFI_CERT_SHA256.bytes_le + struct.pack("<III", 28 + len(sigs), 0, 48) + sigs
+
+
+def efi_time(t):
+    """EFI_TIME（Pad1・Nanosecond・TimeZone・Daylight・Pad2 は 0 でなければならない）"""
+    return struct.pack("<HBBBBBBIhBB", t.year, t.month, t.day, t.hour, t.minute, t.second, 0, 0, 0, 0, 0)
+
+
+def signed_data(content, key, cert):
+    """detached の PKCS#7 SignedData（認証つき属性なし：content の SHA-256 に RSA PKCS#1 v1.5 で署名）。
+    認証つき変数では ContentInfo で包まない SignedData そのもの（EDK2 は先頭から 13 バイト目に SHA-256 の OID があることを確かめる）"""
+    sig = key.sign(content, padding.PKCS1v15(), hashes.SHA256())
+    signer = seq(integer(1), seq(cert.issuer.public_bytes(), integer(cert.serial_number)), seq(oid(OID_SHA256), NULL),
+                 seq(oid(OID_RSA), NULL), octets(sig))
+    sd = seq(integer(1), set_of(seq(oid(OID_SHA256), NULL)), seq(oid(OID_DATA)),
+             tlv(0xA0, cert.public_bytes(serialization.Encoding.DER)), set_of(signer))
+    return sd
+
+
+def dbx_auth(digests, key, cert, when=None, name="dbx", guid=EFI_IMAGE_SECURITY_DB, attrs=DBX_ATTRS):
+    """dbx に digests（PE の Authenticode のハッシュ）を足す、SetVariable にそのまま渡す EFI_VARIABLE_AUTHENTICATION_2 + データ。
+    署名する鍵は KEK（ファームウェアは KEK か PK の署名でなければ拒む）。署名の対象は
+    VariableName（UTF-16、NUL なし）|| VendorGuid || Attributes || TimeStamp || Data"""
+    when = when or datetime.datetime(2026, 6, 1)
+    data = esl_sha256(digests)
+    ts = efi_time(when)
+    msg = name.encode("utf-16le") + guid.bytes_le + struct.pack("<I", attrs) + ts + data
+    p7 = signed_data(msg, key, cert)
+    wc = struct.pack("<IHH", 24 + len(p7), 0x0200, 0x0EF1) + EFI_CERT_TYPE_PKCS7.bytes_le + p7
+    return ts + wc + data
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="Secure Boot の道具：dbx の更新（\\kura\\dbx.upd）を作る")
+    ap.add_argument("cmd", choices=["dbx"])
+    ap.add_argument("--keys", required=True, help="PK・KEK・db の鍵のディレクトリ（KEK で署名する）")
+    ap.add_argument("--out", required=True, help="出力（ESP の \\kura\\dbx.upd に置く）")
+    ap.add_argument("--hash", action="append", default=[], help="失効させる Authenticode の SHA-256（16 進）")
+    ap.add_argument("--efi", action="append", default=[], help="失効させる PE（Authenticode のハッシュを計算する）")
+    a = ap.parse_args()
+    import importlib
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    ds = [bytes.fromhex(h) for h in a.hash]
+    if a.efi:
+        auth = importlib.import_module("kura").authenticode
+        ds += [auth(open(p, "rb").read()) for p in a.efi]
+    assert ds and all(len(d) == 32 for d in ds), "give at least one SHA-256 hash"
+    k = keys(a.keys)
+    open(a.out, "wb").write(dbx_auth(ds, *k["KEK"]))
+    print("dbx update with %d hash(es) signed by the KEK: %s" % (len(ds), a.out))
+
+
+if __name__ == "__main__":
+    main()

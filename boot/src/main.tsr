@@ -6,12 +6,14 @@
 //!   5. TPM があれば（boot/src/tpm.tsr）：イメージを PCR 9 に記録し、版の巻き戻しを TPM の記録で拒否し、
 //!      TPM に封印した機械の秘密を取り出し、最後に PCR 8 へ「終わり」を記録する（SR-07・SR-08）
 //!   6. ブートローダの更新（\kura\update\）：署名を確かめ、新しいブートローダのために機械の秘密を TPM に封印し直してから入れ替える
+//!   7. Secure Boot の失効リスト（dbx）の更新（\kura\dbx.upd、boot/src/dbx.tsr）：PCR 7 を予測して封印し直してから dbx に足す
 
 use kura_boot.efi
 use kura_boot.efi.{Efi, rd, wr, call2, call3, call5}
 use kura_boot.serial
 use kura_boot.pubkey
 use kura_boot.tpm
+use kura_boot.dbx
 use kura_boot.version
 use kura_abi.boot
 use kura_abi.boot.{Handoff, MemRegion, le64}
@@ -256,6 +258,17 @@ fn loader_update(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot
     flags
 }
 
+/// Secure Boot の dbx の更新（7）：\kura\dbx.upd があれば dbx に足す（boot/src/dbx.tsr）。Handoff.tpm に加える旗を返す
+fn dbx_update(e: &Efi, root: u64, sb: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot: usize) -> u64 {
+    let (a, n) = match read_file(e, root, dbx.DBX_PATH) { Some(x) => x, None => return 0 }
+    serial.puts("KURA-BOOT: dbx update found (\\kura\\dbx.upd, ")
+    serial.dec(n)
+    serial.puts(" bytes)\n")
+    let (f, remove) = dbx.apply(e, a, n, sb, read_file(e, root, LOADER_PATH), t, key, slot)
+    if remove { delete_file(root, dbx.DBX_PATH); }
+    f
+}
+
 /// ページテーブル用のページを順に配る
 struct Pool {
     next: u64
@@ -397,13 +410,20 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
                 let auth = tpm.owner_auth(&tkey)
                 tpm.record_version(&mut t, &auth, iversion, stored, exists);
                 if tpm.disk_counter(&mut t, &auth) { tpm_flags |= boot.TPM_DISK_COUNTER }
-                let uf = loader_update(&e, root, Some(&mut t), &tkey, slot)
+                let mut uf = loader_update(&e, root, Some(&mut t), &tkey, slot)
+                // dbx の更新は、ブートローダの更新で封印し直していない起動で（封印し直せる置き場は 1 つだけ）
+                if uf & boot.TPM_KEY_RESEALED == 0 {
+                    if tpm.remove_other_seal(&mut t, &auth, slot) { tpm_flags |= boot.TPM_OLD_SEAL_REMOVED }
+                    uf |= dbx_update(&e, root, sb, Some(&mut t), &tkey, slot)
+                } else if read_file(&e, root, dbx.DBX_PATH).is_some() {
+                    serial.puts("KURA-BOOT: dbx update postponed to the next boot (the boot loader update resealed the machine key in this boot)\n")
+                }
                 tpm_flags |= uf
-                if uf & boot.TPM_KEY_RESEALED == 0 && tpm.remove_other_seal(&mut t, &auth, slot) { tpm_flags |= boot.TPM_OLD_SEAL_REMOVED }
             } else {
                 // 鍵がない：更新の申込みがあっても封印し直せないので受け付けない
                 let z: [32]u8 = [0; 32]
                 loader_update(&e, root, Some(&mut t), &z, 2);
+                dbx_update(&e, root, sb, Some(&mut t), &z, 2);
             }
             if tpm.cap(&mut t) { tpm_flags |= boot.TPM_CAPPED } else { refuse("cannot extend PCR 8 to close the TPM secrets") }
             // 計測はここまで。イベントログを写す（ExitBootServices の記録は後で足す）
@@ -413,6 +433,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
             serial.puts("KURA-BOOT: no TPM (TCG2 protocol not found); no measured boot, key from \\kura\\machine.key\n")
             let z: [32]u8 = [0; 32]
             loader_update(&e, root, None, &z, 2);
+            dbx_update(&e, root, sb, None, &z, 2);
         }
     }
 
