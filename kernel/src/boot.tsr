@@ -22,7 +22,7 @@ use kura_abi.boot
 use kura_abi.boot.Handoff
 use kura_abi.elf
 
-pub const ROOT_CNODE_BITS: u64 = 14
+pub const ROOT_CNODE_BITS: u64 = 15
 pub const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
 pub const STACK_PAGES: u64 = 16
 pub const IPC_BUFFER_VA: u64 = 0x0000_7FFF_1000_0000
@@ -252,6 +252,10 @@ pub fn init(h: &Handoff) {
         cte(ios).cap = Cap.new(kura_abi.OBJ_IO_SPACE, kura_abi.R_ALL, 0, 0, kura_abi.IOS_CONTROL)
         cdt.init_root(ios)
     }
+    // 実時間の時計を合わせる権限（FR-26）
+    let clk = cx.slot(kura_abi.SLOT_CLOCK_CONTROL)
+    cte(clk).cap = Cap.new(kura_abi.OBJ_CLOCK_CONTROL, kura_abi.R_ALL, 0, 0, 0)
+    cdt.init_root(clk)
     let mcfg = kura_kernel.arch.acpi.find(h.rsdp_phys, "MCFG")
     if mcfg != 0 && kura_kernel.arch.acpi.rd32(mcfg + 4) >= 60 {
         bi.pci_ecam = kura_kernel.arch.acpi.rd64(mcfg + 44)

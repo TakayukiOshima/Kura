@@ -46,6 +46,8 @@ const CAP_TPM: u64 = server.S_POLICY_CAPS + 14
 const CAP_VNET_MSI: u64 = server.S_POLICY_CAPS + 15
 /// /data/audit の読み書き（FS_DIR_AUDIT、追記専用の試験 A-4 用）：/srv/www の読取と同じ送信権（badge 0x3009）
 const CAP_FS_AUDIT: u64 = CAP_FS
+/// NTP サーバ（FR-26）：同期の状態
+const CAP_NTP: u64 = server.S_POLICY_CAPS + 18
 /// root task から見たブロックサーバの番号（policy.toml の順）
 const BLK_ID: u64 = 7
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
@@ -243,6 +245,41 @@ fn fnaddr2(f: extern "C" fn(u64, u64)) -> u64 {
     unsafe { intrinsics.transmute[extern "C" fn(u64, u64), u64](f) }
 }
 
+/// 実時間の時計（FR-26）：NTP サーバが合わせる・ClockControl のないサーバは合わせられない・偽の応答は拒まれる
+fn clock_tests() {
+    // C-1：NTP サーバが同期するまで待つ（結合テストの RTC は古い日付にしてあり、ホストの NTP サーバが今の時刻を返す）
+    let t0 = sys.time_ns()
+    let mut st = sys.call(CAP_NTP, kura_abi.NTP_STATUS, 0, [0, 0, 0, 0])
+    while st.mr(0) == kura_abi.OK && st.mr(1) & 0xFFFF_FFFF == 0 && sys.time_ns() - t0 < 30_000_000_000 {
+        busy_ns(50_000_000)
+        st = sys.call(CAP_NTP, kura_abi.NTP_STATUS, 0, [0, 0, 0, 0])
+    }
+    let (rt, src) = sys.realtime_ns()
+    let syncs = st.mr(1) & 0xFFFF_FFFF
+    let step = st.mr(2) as i64
+    io.puts("KTEST: C-1 realtime ")
+    io.dec(rt / 1_000_000_000)
+    io.puts(" source ")
+    io.dec(src)
+    io.puts(", NTP syncs ")
+    io.dec(syncs)
+    io.puts(", stratum ")
+    io.dec(st.mr(1) >> 32)
+    io.puts(", step ")
+    if step < 0 { io.puts("-"); io.dec((-step) as u64 / 1_000_000_000) } else { io.dec(step as u64 / 1_000_000_000) }
+    io.puts(" s, rejected replies ")
+    io.dec(st.mr(3) & 0xFFFF_FFFF)
+    io.puts("\n")
+    result("C-1", st.mr(0) == kura_abi.OK && syncs >= 1 && src == kura_abi.CLOCK_SRC_SET && rt >= kura_abi.CLOCK_FLOOR_SEC * 1_000_000_000,
+        "FR-26: the NTP server set the kernel's wall clock (CLOCK_SRC_SET)")
+    // C-2：ClockControl を持たないサーバ（ktest）は時計を合わせられない（スロットは空）
+    let (rc, _) = inv.clock_set(server.S_CLOCK, rt, sys.time_ns())
+    let (rt2, _) = sys.realtime_ns()
+    result("C-2", rc != kura_abi.OK && rt2 >= rt, "FR-26: a server without ClockControl cannot set the clock")
+    // C-3：ホストの NTP サーバは問い合わせごとに、まず送信時刻の欄（nonce）が違う偽の応答（2030 年）を返す → 拒まれ、時計は動かない
+    result("C-3", st.mr(3) & 0xFFFF_FFFF >= 1 && rt < 1_893_456_000 * 1_000_000_000, "FR-26: forged NTP replies (wrong originate timestamp) are rejected")
+}
+
 fn busy_ns(ns: u64) -> u64 {
     // 指定時間だけ計算を続け、回した回数を返す
     let t0 = sys.time_ns()
@@ -276,9 +313,13 @@ extern "C" fn _start(info: u64) -> ! {
     let ro = slot()
     inv.mint(CN, ro, CN, ep, kura_abi.R_READ, 0)
     let e = sys.send(ro, 1, 0, [0; 4])
-    // 監査サーバはリングを 50 ms ごとに読む
-    busy_ns(120_000_000)
-    let after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    // 監査サーバはリングを 50 ms ごとに読む（ディスクへの書出しの最中は遅れるので、2 秒まで待つ）
+    let ta = sys.time_ns()
+    let mut after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    while after <= before && sys.time_ns() - ta < 2_000_000_000 {
+        busy_ns(50_000_000)
+        after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    }
     result("T-02", e == kura_abi.E_PERMISSION_DENIED && after > before, kura_abi.error_name(e))
 
     // T-03：同じ Frame を RW と RX の両方でマップ → 2 回目が IllegalOperation（W^X）
@@ -977,6 +1018,35 @@ fn fs_tests() {
     let fs5 = sys.call(CAP_FS_DATA, kura_abi.FS_FSYNC, 1, [o5.mr(1), 0, 0, 0]).mr(0)
     sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [o5.mr(1), 0, 0, 0]);
     result("F-5", w5 == 65536 && fs5 == kura_abi.OK, "64 KiB file written and flushed (checked on the host after shutdown)")
+    // F-6：消したディレクトリのブロック（まだファイルサーバのキャッシュに残っている）を新しいファイルが再利用しても、0 から始まる。
+    // 以前は古いディレクトリ項目が残り、間接ブロックに再利用されるとその文字がブロック番号として読まれた
+    let m6 = fsd(CAP_FS_DATA, kura_abi.FS_MKDIR, "/data/z6", 0).mr(0)
+    let c6 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/z6/abcdefghi", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE)
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [c6.mr(1), 0, 0, 0]);
+    let u6 = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/z6/abcdefghi", 0).mr(0)
+    let r6 = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/z6", 1).mr(0)
+    let o6 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/zero6.bin", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE | kura_abi.FS_O_TRUNC)
+    let h6 = o6.mr(1)
+    // 40 ブロック（間接ブロックも作る）の各末尾に 1 バイトずつ書き、各ブロックの先頭 128 バイトが 0 であることを確かめる
+    let mut zero6 = o6.mr(0) == kura_abi.OK
+    let mut q: u64 = 0
+    while q < 40 && zero6 {
+        sys.put_bytes("Z".as_bytes())
+        if sys.call(CAP_FS_DATA, kura_abi.FS_WRITE, sys.words_for(1), [h6, q * 4096 + 4095, 1, 0]).mr(0) != kura_abi.OK { zero6 = false }
+        q += 1
+    }
+    q = 0
+    while q < 40 && zero6 {
+        let r = sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h6, q * 4096, 0, 128])
+        if r.mr(0) != kura_abi.OK || r.mr(1) != 128 { zero6 = false }
+        let mut k: u64 = 0
+        while k < 128 && zero6 { if sys.get_byte(k) != 0 { zero6 = false }; k += 1 }
+        q += 1
+    }
+    sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [h6, 0, 0, 0]);
+    let d6 = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/zero6.bin", 0).mr(0)
+    result("F-6", m6 == kura_abi.OK && c6.mr(0) == kura_abi.OK && u6 == kura_abi.OK && r6 == kura_abi.OK && d6 == kura_abi.OK && zero6,
+           "a block freed from a removed directory and reused by a new file (and its indirect block) reads as zeros")
 
     // J-1（ジャーナル）：ファイルを作っておき、ブロックサーバに「次のコミットでジャーナルを書いた直後に異常終了」を合図してから書く。
     // root task が再起動し、ブロックサーバは起動時に確定済みのトランザクションを書き直す（内容は QEMU の終了後にホストが確かめる）
@@ -1527,6 +1597,7 @@ fn net_tests() {
     net_tcp_loss_tests()
     net_ip_tests()
     net_ring_tests()
+    clock_tests()
 
     // I-2（SR-03）：ドライバに MSI-X の表を書き換えさせ、他のデバイスの再マップの項目・作られていない項目を指す割込みを出させる →
     // カーネルの割込み再マップ表に合わず拒否され、フォールトが 2 つ記録される（届かなかったことはドライバが数え、tools/kura.py が確かめる）。

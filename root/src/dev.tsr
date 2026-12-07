@@ -13,8 +13,8 @@ use kura_abi.BootInfo
 const ROOT_CN: u64 = kura_abi.SLOT_CNODE
 const ROOT_VS: u64 = kura_abi.SLOT_VSPACE
 /// デバイス関係のケイパビリティに使う root のスロット（サーバ用の範囲の後ろ）
-pub const SLOT_START: u64 = 13400
-pub const SLOT_END: u64 = 16384
+pub const SLOT_START: u64 = 17408
+pub const SLOT_END: u64 = 32768
 /// ECAM（バス b の構成空間は ECAM_VA + b × 1 MiB）を root の空間にマップする位置。バスは 2 本ずつ（2 MiB の Frame）、使うときにマップする
 const ECAM_VA: u64 = 0x0000_5100_0000_0000
 /// 探すバスの数（0〜MAX_BUS - 1。カーネルの IOMMU がコンテキスト表を持てるバスは 16 本）

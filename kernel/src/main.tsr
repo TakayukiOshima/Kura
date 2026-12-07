@@ -133,6 +133,8 @@ extern "C" fn kura_main(handoff: u64) {
     console.puts(if smep { "kura: SMEP on" } else { "kura: SMEP off" })
     console.puts(if smap { ", SMAP on\n" } else { ", SMAP off\n" })
     apic.init()
+    // 実時間の時計：RTC から（FR-26）
+    kura_kernel.clock.init_rtc(sch.ticks_to_ns(cpu.rdtsc()))
     console.puts(if apic.deadline_mode() { "kura: APIC timer: TSC-deadline\n" } else { "kura: APIC timer: one-shot\n" })
     // SMP：以後はビッグカーネルロックで排他する。BSP がロックを持ったまま AP を起こし、AP は起動を終えるとロックを待つ
     // SAFETY: 起動処理（まだ BSP だけが動いている）

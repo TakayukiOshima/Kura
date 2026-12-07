@@ -52,6 +52,7 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_ASSIGN) => (w, 1, 1)
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_FAULTS) => (kura_abi.R_READ, 0, 0)
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_BIND_MSI) => (w, 1, 1)
+        (kura_abi.OBJ_CLOCK_CONTROL, kura_abi.L_CLOCK_SET) => (w, 2, 0)
         _ => return None
     })
 }
@@ -356,6 +357,17 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
                     kura_abi.OK
                 }
                 None => kura_abi.E_ILLEGAL_OPERATION
+            }
+        }
+        (kura_abi.OBJ_CLOCK_CONTROL, kura_abi.L_CLOCK_SET) => {
+            match kura_kernel.clock.set(a0, a1, sched.ticks_to_ns(now)) {
+                Ok(d) => {
+                    audit.record(kura_abi.AUD_CLOCK_SET, t.id, d as u64, kura_kernel.clock.sets())
+                    ipc.set_mr(t, 0, d as u64)
+                    t.ctx[ipc.RSI] = kura_abi.tag(0, 1, 0)
+                    kura_abi.OK
+                }
+                Err(e) => e
             }
         }
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_FAULTS) => {

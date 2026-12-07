@@ -254,6 +254,13 @@ pub fn time_ns() -> u64 {
     r.rdx
 }
 
+/// 実時間（UNIX 時刻の ns、FR-26）と、その出どころ（kura_abi.CLOCK_SRC_*）。未設定なら（0, CLOCK_SRC_NONE）
+pub fn realtime_ns() -> (u64, u64) {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_TIME, 0, 0)
+    syscall(&mut r)
+    (r.r9, r.r10)
+}
+
 pub fn rdtsc() -> u64 {
     // SAFETY: ユーザモードでも TSC は読める
     unsafe { asm("rdtsc\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},~{rdx}") }
