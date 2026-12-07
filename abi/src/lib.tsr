@@ -441,6 +441,7 @@ pub const KEYS_BADGE_STORAGE: u64 = 0x100
 //            → OK なら MR1 検証した件数、MR2 最初の通し番号、MR3 最後の通し番号 + 1。壊れていれば IllegalOperation、MR3 その通し番号
 //            （AUDIT_BADGE_READER が要る）
 //   Status   → MR1 次の通し番号、MR2 起動の番号（ディスクから鎖を継いだ回数、まだなら 0）、MR3 ディスクに書いた記録の数
+//   Sync     書きためた記録をいますぐディスクへ書く → MR1 ディスクに書いた記録の数（AUDIT_BADGE_READER が要る）
 // 記録の形（リトルエンディアン、AUDIT_REC_SIZE バイト）：
 //   0 通し番号、8 起動の番号、16 時刻（ns、起動から）、24 送り手（0 はカーネル、ほかはサーバの badge）、32 種別、40・48 内容、
 //   56 AUDIT_MAGIC、64 ハッシュ鎖 chain = SHA-256(前の記録の chain ‖ この記録の 0..64)、96 予約（0）
@@ -451,6 +452,8 @@ pub const AUDIT_QUERY: u64 = 0x401
 pub const AUDIT_READ: u64 = 0x402
 pub const AUDIT_VERIFY: u64 = 0x403
 pub const AUDIT_STATUS: u64 = 0x404
+/// 書きためた記録をいますぐディスクへ書く → MR1 ディスクに書いた記録の数（AUDIT_BADGE_READER が要る。停止の前に使う）
+pub const AUDIT_SYNC: u64 = 0x405
 /// 監査サーバへの badge：記録を読む・検証する（Read・Verify）
 pub const AUDIT_BADGE_READER: u64 = 1 << 16
 pub const AUDIT_REC_SIZE: u64 = 128

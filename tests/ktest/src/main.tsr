@@ -528,6 +528,8 @@ extern "C" fn _start(info: u64) -> ! {
         result("T-13", inf.mem_node == inf.node, "server memory is allocated on the node of its core")
     }
 
+    // 停止の前に監査ログを書き切らせる（書込みの途中で止めると、ホストのディスクの検査が中途半端なブロックを見る）
+    sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_SYNC, 0, [0; 4]);
     // SAFETY: 単一スレッド
     let fails = unsafe { FAILS }
     if fails == 0 {

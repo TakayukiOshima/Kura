@@ -583,6 +583,12 @@ extern "C" fn _start(info: u64) -> ! {
                     [kura_abi.OK, c, h, 0]
                 }
                 kura_abi.AUDIT_STATUS => [kura_abi.OK, log.next, log.boot, log.flushed]
+                kura_abi.AUDIT_SYNC => {
+                    if !reader { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                        log.flush(true)
+                        [if log.flushed == log.next || log.st != ST_DISK { kura_abi.OK } else { kura_abi.E_TIMEOUT }, log.flushed, 0, 0]
+                    }
+                }
                 kura_abi.AUDIT_READ => {
                     let mut rb: [896]u8 = [0; 896]
                     if !reader { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
