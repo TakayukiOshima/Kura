@@ -1,5 +1,11 @@
-//! 監査サーバ（基本設計書 7.3、SR-11）：カーネルの監査リングとサーバからのイベントを、
-//! 前の記録のハッシュを含めた追記専用のログ（ハッシュ鎖）に記録する。
+//! 監査サーバ（基本設計書 7.3、SR-11・FR-27）：カーネルの監査リングとサーバからのイベントを、
+//! 前の記録のハッシュを含めた追記専用のログ（ハッシュ鎖）に記録し、ファイルサーバの /data/audit に永続化する。
+//!
+//! - 記録は固定長（kura_abi.AUDIT_REC_SIZE）。形は kura_abi の AUDIT_* の説明を参照。
+//! - 起動するとディスクの最後の記録を読み、通し番号とハッシュ鎖をそこから継ぐ（起動の番号を 1 進め、AUD_LOG_START を記録）。
+//! - 記録はいったんメモリの輪にため、まとめてファイルサーバへ書く（Call にはタイムアウトを付け、ファイルサーバが止まっても固まらない）。
+//! - /data/audit は FS_DIR_AUDIT を持つこのサーバだけが使え、ファイルサーバが追記専用にしている（書き換え・切詰め・改名はできない）。
+//! - リングが追い越された・輪があふれたときは失った件数を AUD_LOST として記録する（黙って失わない）。
 
 use kura_libos.{io, sys, server, rt}
 use kura_crypto.sha256
@@ -8,12 +14,60 @@ use kura_abi
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 
-struct Log {
-    chain: [32]u8
-    n: u64
-    seen: u64
-    counts: [8]u64
+const REC: u64 = kura_abi.AUDIT_REC_SIZE
+const SEG: u64 = kura_abi.AUDIT_SEG_RECORDS
+const KEEP: u64 = kura_abi.AUDIT_KEEP_SEGS
+/// ファイルサーバへの送信権（policy.toml の audit の caps：FS_DIR_AUDIT | 読取 | 書込）
+const CAP_FS: u64 = server.S_POLICY_CAPS
+/// ディスクに書く前の記録を置く輪（通し番号 % CAP で引く。最近の CAP 件は Read にもここから答える）
+const CAP: u64 = 256
+/// ディスクを使えるか分かる前に届いた出来事（時刻・送り手・種別・内容 2 つ）
+const EARLY: u64 = 128
+/// 1 回の書込みの記録の数（IPC バッファの 928 バイトに 7 件）
+const BATCH: u64 = 7
+/// ファイルサーバがまだ受け付けていないかを確かめる Call のタイムアウトと、ふつうの Call のタイムアウト
+const PROBE_NS: u64 = 50_000_000
+const IO_NS: u64 = 2_000_000_000
+/// 書きためる上限：この件数になるか、最も古い記録が FLUSH_NS より古くなったらディスクへ書く
+const FLUSH_AT: u64 = 32
+const FLUSH_NS: u64 = 500_000_000
+/// 書込みに失敗したら、この間は書き直さない
+const RETRY_NS: u64 = 1_000_000_000
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const MAXSEG: u64 = 16
+const DIR: &str = "/data/audit"
+
+/// ファイルサーバを待っている・ディスクに書く・ディスクがない（メモリの上だけ）
+const ST_WAIT: u64 = 0
+const ST_DISK: u64 = 1
+const ST_MEM: u64 = 2
+
+static mut BUF: [32768]u8 = [0; 32768]
+static mut EV: [640]u64 = [0; 640]
+
+fn buf() -> &'static mut [32768]u8 {
+    // SAFETY: 監査サーバは単一スレッド
+    unsafe { &mut BUF }
 }
+
+fn ev() -> &'static mut [640]u64 {
+    // SAFETY: 同上
+    unsafe { &mut EV }
+}
+
+fn get64(b: &[]u8, off: usize) -> u64 {
+    let mut v: u64 = 0
+    let mut i: usize = 8
+    while i > 0 { i -= 1; v = (v << 8) | b[off + i] as u64 }
+    v
+}
+
+fn put64(b: &mut [128]u8, off: usize, v: u64) {
+    let mut i: usize = 0
+    while i < 8 { b[off + i] = (v >> (8 * i as u64)) as u8; i += 1 }
+}
+
+fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
 fn kind_name(k: u64) -> &'static str {
     match k {
@@ -24,29 +78,136 @@ fn kind_name(k: u64) -> &'static str {
         kura_abi.AUD_PROCESS_FAULT => "ProcessFault"
         kura_abi.AUD_UNSUPPORTED_SYSCALL => "UnsupportedSyscall"
         kura_abi.AUD_WX_REMAP => "WxRemap"
+        kura_abi.AUD_INTEGRITY => "Integrity"
+        kura_abi.AUD_LOST => "Lost"
+        kura_abi.AUD_LOG_START => "LogStart"
+        kura_abi.AUD_LOG_ROTATE => "LogRotate"
         _ => "Other"
     }
 }
 
+/// /data/audit/<16 桁の 16 進>.log。長さを返す
+fn seg_path(first: u64, out: &mut [64]u8) -> usize {
+    let pre = "/data/audit/".as_bytes()
+    let mut n: usize = 0
+    while n < pre.len() { out[n] = pre[n]; n += 1 }
+    let mut i: u64 = 0
+    while i < 16 {
+        let d = ((first >> (4 * (15 - i))) & 15) as u8
+        out[n] = if d < 10 { 48 + d } else { 87 + d }
+        n += 1
+        i += 1
+    }
+    let ext = ".log".as_bytes()
+    let mut k: usize = 0
+    while k < 4 { out[n] = ext[k]; n += 1; k += 1 }
+    n
+}
+
+/// ReadDir の名前（IPC バッファ、l バイト）がセグメントの名前なら最初の通し番号
+fn parse_name(l: u64) -> Option[u64] {
+    if l != 20 { return None }
+    let ext = ".log".as_bytes()
+    let mut k: u64 = 0
+    while k < 4 { if sys.get_byte(16 + k) != ext[k as usize] { return None }; k += 1 }
+    let mut v: u64 = 0
+    let mut i: u64 = 0
+    while i < 16 {
+        let c = sys.get_byte(i)
+        let d = if c >= 48 && c <= 57 { (c - 48) as u64 } else if c >= 97 && c <= 102 { (c - 87) as u64 } else { return None }
+        v = (v << 4) | d
+        i += 1
+    }
+    Some(v)
+}
+
+fn fs_path(label: u64, path: &[]u8, mr1: u64, t: u64) -> sys.Regs {
+    let n = sys.put_bytes(path)
+    sys.call_timeout(CAP_FS, label, sys.words_for(n), [n, mr1, 0, 0], t)
+}
+
+fn fs_ok(r: &sys.Regs) -> bool { r.err() == kura_abi.OK && r.mr(0) == kura_abi.OK }
+
+fn fs_close(hd: u64) {
+    sys.call_timeout(CAP_FS, kura_abi.FS_CLOSE, 4, [hd, 0, 0, 0], IO_NS);
+}
+
+/// セグメントを開く → （ハンドル、大きさ）。開けなければ None
+fn open_seg_file(first: u64, flags: u64) -> Option[(u64, u64)] {
+    let mut p: [64]u8 = [0; 64]
+    let n = seg_path(first, &mut p)
+    let r = fs_path(kura_abi.FS_OPEN, &p[0..n], flags, IO_NS)
+    if fs_ok(&r) { Some((r.mr(1), r.mr(2))) } else { None }
+}
+
+/// 開いたファイルの pos から k 件読み、out に置く。読めた件数
+fn read_recs(hd: u64, pos: u64, k: u64, out: &mut [896]u8) -> u64 {
+    let r = sys.call_timeout(CAP_FS, kura_abi.FS_READ, 4, [hd, pos, 0, k * REC], IO_NS)
+    if !fs_ok(&r) { return 0 }
+    let n = min(r.mr(1), k * REC)
+    let mut i: u64 = 0
+    while i < n { out[i as usize] = sys.get_byte(i); i += 1 }
+    n / REC
+}
+
+struct Log {
+    st: u64
+    /// 最後の記録の chain
+    chain: [32]u8
+    /// 次の通し番号・ディスクに書いた記録の数（通し番号がこれより小さい記録はディスクにある）
+    next: u64
+    flushed: u64
+    boot: u64
+    /// カーネルのリングの読んだ数
+    seen: u64
+    /// この起動で記録した数と、種別ごとの数
+    n: u64
+    counts: [16]u64
+    lost_ring: u64
+    lost_buf: u64
+    nearly: u64
+    /// 書き込み中のセグメント：ハンドル（0 なら開いていない）、最初の通し番号（NONE なら次の書込みで新しく作る）、件数
+    seg_h: u64
+    cur_first: u64
+    cur_cnt: u64
+    /// 残っているセグメントの最初の通し番号（昇順）
+    segs: [16]u64
+    nseg: u64
+    retry_at: u64
+}
+
 impl Log {
-    /// 記録を1つ追記する：chain = SHA-256(前の chain ‖ 記録)
-    fn append(&mut self, src: u64, kind: u64, a: u64, b: u64) {
-        let mut rec: [64]u8 = [0; 64]
-        let mut i = 0
-        while i < 32 { rec[i] = self.chain[i]; i += 1 }
-        let words: [4]u64 = [src, kind, a, b]
+    /// 記録を 1 つ作ってハッシュ鎖につなぎ、輪に置く：chain = SHA-256(前の chain ‖ 記録の 0..64)
+    fn append(&mut self, t: u64, src: u64, kind: u64, a: u64, b: u64) {
+        let mut r: [128]u8 = [0; 128]
+        put64(&mut r, 0, self.next)
+        put64(&mut r, 8, self.boot)
+        put64(&mut r, 16, t)
+        put64(&mut r, 24, src)
+        put64(&mut r, 32, kind)
+        put64(&mut r, 40, a)
+        put64(&mut r, 48, b)
+        put64(&mut r, 56, kura_abi.AUDIT_MAGIC)
+        let mut m: [96]u8 = [0; 96]
+        let mut i: usize = 0
+        while i < 32 { m[i] = self.chain[i]; i += 1 }
         i = 0
-        while i < 32 {
-            rec[32 + i] = (words[i / 8] >> (8 * (i % 8) as u64)) as u8
-            i += 1
-        }
-        self.chain = sha256.hash(&rec)
+        while i < 64 { m[32 + i] = r[i]; i += 1 }
+        self.chain = sha256.hash(&m)
+        i = 0
+        while i < 32 { r[64 + i] = self.chain[i]; i += 1 }
+        let base = ((self.next % CAP) * REC) as usize
+        i = 0
+        while i < 128 { buf()[base + i] = r[i]; i += 1 }
+        let seq = self.next
+        self.next += 1
+        if self.st == ST_MEM { self.flushed = self.next }
         self.n += 1
-        if kind < 8 { self.counts[kind as usize] += 1 }
-        // 頻繁な許可の付与は表示しない（件数とハッシュ鎖には含める）
+        if kind < kura_abi.AUD_KINDS { self.counts[kind as usize] += 1 }
+        // 頻繁な許可の付与は表示しない（記録には含める）
         if kind != kura_abi.AUD_CAP_GRANT {
             io.puts("audit: #")
-            io.dec(self.n)
+            io.dec(seq)
             io.puts(" ")
             io.puts(kind_name(kind))
             io.puts(if src == 0 { " (kernel) thread=" } else { " server=" })
@@ -57,56 +218,391 @@ impl Log {
         }
     }
 
+    /// 出来事を記録する。まだディスクを使えるか分からなければ取っておく。輪が一杯なら失った数を数える
+    fn commit(&mut self, t: u64, src: u64, kind: u64, a: u64, b: u64) {
+        if self.st == ST_WAIT {
+            if self.nearly >= EARLY { self.lost_buf += 1; return }
+            let o = (self.nearly * 5) as usize
+            ev()[o] = t
+            ev()[o + 1] = src
+            ev()[o + 2] = kind
+            ev()[o + 3] = a
+            ev()[o + 4] = b
+            self.nearly += 1
+            return
+        }
+        // 失った件数の記録のために 2 件分は空けておく
+        if self.next - self.flushed + 3 > CAP { self.lost_buf += 1; return }
+        if self.lost_ring > 0 {
+            let c = self.lost_ring
+            self.lost_ring = 0
+            self.append(t, 0, kura_abi.AUD_LOST, c, 0)
+        }
+        if self.lost_buf > 0 {
+            let c = self.lost_buf
+            self.lost_buf = 0
+            self.append(t, 0, kura_abi.AUD_LOST, c, 1)
+        }
+        self.append(t, src, kind, a, b)
+    }
+
     /// カーネルの監査リングの新しい記録を取り込む
     fn poll_ring(&mut self) {
         if server.info().has_audit_ring == 0 { return }
         let base = server.AUDIT_RING_VA
         // SAFETY: root task が監査リングを読取専用でマップしている
         let total = unsafe { std.intrinsics.volatile_load(base as *const u64) }
-        // 追い越された分は失われたものとして飛ばす（リングは 127 件）
-        if total > self.seen + 127 { self.seen = total - 127 }
+        // 追い越された分（リングは 127 件）は失った件数として記録する
+        if total > self.seen + 127 {
+            self.lost_ring += total - 127 - self.seen
+            self.seen = total - 127
+        }
+        let now = sys.time_ns()
         while self.seen < total {
             let e = base + 8 + (self.seen % 127) * 32
             // SAFETY: 同上（リングの範囲内）
             let (kind, thread, a) = unsafe {
                 (std.intrinsics.volatile_load(e as *const u64), std.intrinsics.volatile_load((e + 8) as *const u64), std.intrinsics.volatile_load((e + 16) as *const u64))
             }
-            self.append(0, kind, thread, a)
+            self.commit(now, 0, kind, thread, a)
             self.seen += 1
         }
+    }
+
+    /// ディスクを使えるか決まった：開始の記録を置き、取っておいた出来事を記録する
+    fn start(&mut self, st: u64) {
+        let before = self.next
+        self.st = st
+        self.flushed = self.next
+        self.append(sys.time_ns(), 0, kura_abi.AUD_LOG_START, self.boot, before)
+        let mut i: u64 = 0
+        while i < self.nearly {
+            let o = (i * 5) as usize
+            self.commit(ev()[o], ev()[o + 1], ev()[o + 2], ev()[o + 3], ev()[o + 4])
+            i += 1
+        }
+        self.nearly = 0
+    }
+
+    fn add_seg(&mut self, first: u64) {
+        if self.nseg == MAXSEG {
+            let mut k: u64 = 1
+            while k < MAXSEG { self.segs[(k - 1) as usize] = self.segs[k as usize]; k += 1 }
+            self.nseg -= 1
+        }
+        // 昇順に差し込む
+        let mut j = self.nseg
+        while j > 0 && self.segs[(j - 1) as usize] > first { self.segs[j as usize] = self.segs[(j - 1) as usize]; j -= 1 }
+        self.segs[j as usize] = first
+        self.nseg += 1
+    }
+
+    /// ファイルサーバに /data/audit を問い合わせ、最後の記録からハッシュ鎖を継ぐ
+    fn resume(&mut self) {
+        if server.info().policy_caps == 0 { self.no_disk(); return }
+        let r = fs_path(kura_abi.FS_MKDIR, DIR.as_bytes(), 0, PROBE_NS)
+        // ファイルサーバがまだ受け付けていない：あとでもう一度
+        if r.err() != kura_abi.OK { return }
+        if r.mr(0) != kura_abi.OK && r.mr(0) != kura_abi.E_DELETE_FIRST { self.no_disk(); return }
+        let d = fs_path(kura_abi.FS_OPEN, DIR.as_bytes(), kura_abi.FS_O_DIR, IO_NS)
+        if d.err() != kura_abi.OK { return }
+        if d.mr(0) != kura_abi.OK { self.no_disk(); return }
+        let dh = d.mr(1)
+        self.nseg = 0
+        let mut idx: u64 = 0
+        while idx < 256 {
+            let e = sys.call_timeout(CAP_FS, kura_abi.FS_READDIR, 4, [idx, dh, 0, 0], IO_NS)
+            if !fs_ok(&e) { break }
+            match parse_name(e.mr(1)) { Some(f) => self.add_seg(f), None => {} }
+            idx += 1
+        }
+        fs_close(dh)
+        // 新しいセグメントから順に、最後の正しい記録を探す
+        self.next = 0
+        self.boot = 1
+        self.chain = [0; 32]
+        self.cur_first = NONE
+        self.cur_cnt = 0
+        let mut j = self.nseg
+        while j > 0 {
+            j -= 1
+            let first = self.segs[j as usize]
+            match open_seg_file(first, 0) {
+                Some((hd, size)) => {
+                    let cnt = size / REC
+                    let mut found = false
+                    if cnt > 0 {
+                        let mut rb: [896]u8 = [0; 896]
+                        if read_recs(hd, (cnt - 1) * REC, 1, &mut rb) == 1 && get64(&rb, 56) == kura_abi.AUDIT_MAGIC && get64(&rb, 0) == first + cnt - 1 {
+                            self.next = get64(&rb, 0) + 1
+                            self.boot = get64(&rb, 8) + 1
+                            let mut i: usize = 0
+                            while i < 32 { self.chain[i] = rb[64 + i]; i += 1 }
+                            found = true
+                        }
+                    }
+                    fs_close(hd)
+                    // 最後のセグメントが記録の途中で切れておらず一杯でもなければ、続きを書く
+                    if (found || cnt == 0) && size % REC == 0 && cnt < SEG && j + 1 == self.nseg && (found || first == self.next) {
+                        self.cur_first = first
+                        self.cur_cnt = cnt
+                    }
+                    if found { break }
+                }
+                None => {}
+            }
+        }
+        if self.cur_first != NONE && self.cur_first + self.cur_cnt != self.next { self.cur_first = NONE }
+        io.puts("audit: log on /data/audit: boot ")
+        io.dec(self.boot)
+        io.puts(", ")
+        io.dec(self.next)
+        io.puts(" earlier record(s) in ")
+        io.dec(self.nseg)
+        io.puts(" file(s), chain=")
+        io.hex_bytes(&self.chain[0..8])
+        io.puts("\n")
+        self.start(ST_DISK)
+    }
+
+    fn no_disk(&mut self) {
+        io.puts("audit: /data is not available; the log is kept in memory only\n")
+        self.boot = 0
+        self.start(ST_MEM)
+    }
+
+    /// 書くセグメントを用意する（一杯なら新しく作り、古いものを消す）
+    fn ensure_seg(&mut self) -> bool {
+        if self.seg_h != 0 && self.cur_cnt < SEG { return true }
+        if self.seg_h != 0 { fs_close(self.seg_h); self.seg_h = 0 }
+        if self.cur_first != NONE && self.cur_cnt < SEG {
+            match open_seg_file(self.cur_first, kura_abi.FS_O_WRITE) {
+                Some((hd, size)) => {
+                    if size == self.cur_cnt * REC { self.seg_h = hd; return true }
+                    fs_close(hd)
+                    self.resync()
+                    return false
+                }
+                None => return false
+            }
+        }
+        let first = self.flushed
+        match open_seg_file(first, kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE) {
+            Some((hd, size)) => {
+                if size != 0 { fs_close(hd); return false }
+                self.seg_h = hd
+                self.cur_first = first
+                self.cur_cnt = 0
+                self.add_seg(first)
+            }
+            None => return false
+        }
+        // 古いセグメントを消し、そのことを記録する
+        while self.nseg > KEEP {
+            let old = self.segs[0]
+            let mut p: [64]u8 = [0; 64]
+            let n = seg_path(old, &mut p)
+            let r = fs_path(kura_abi.FS_UNLINK, &p[0..n], 0, IO_NS)
+            if !fs_ok(&r) { break }
+            let mut k: u64 = 1
+            while k < self.nseg { self.segs[(k - 1) as usize] = self.segs[k as usize]; k += 1 }
+            self.nseg -= 1
+            self.commit(sys.time_ns(), 0, kura_abi.AUD_LOG_ROTATE, old, 0)
+        }
+        true
+    }
+
+    /// 書込みに失敗した：ファイルの大きさからディスクにある件数を確かめ直す（途中で切れていれば次は新しいセグメント）
+    fn resync(&mut self) {
+        if self.seg_h != 0 { fs_close(self.seg_h); self.seg_h = 0 }
+        self.retry_at = sys.time_ns() + RETRY_NS
+        if self.cur_first == NONE { return }
+        match open_seg_file(self.cur_first, 0) {
+            Some((hd, size)) => {
+                fs_close(hd)
+                let on_disk = self.cur_first + size / REC
+                if on_disk > self.flushed && on_disk <= self.next { self.flushed = on_disk }
+                if size % REC != 0 || self.cur_first + size / REC != self.flushed { self.cur_first = NONE }
+                else { self.cur_cnt = size / REC }
+            }
+            None => {}
+        }
+    }
+
+    /// 輪の記録をディスクへ書く。force でなければ、ある程度たまるか古くなるまで待つ
+    fn flush(&mut self, force: bool) {
+        if self.st != ST_DISK { return }
+        let now = sys.time_ns()
+        if !force && now < self.retry_at { return }
+        while self.flushed < self.next {
+            if !force && self.next - self.flushed < FLUSH_AT {
+                let t0 = get64(buf(), ((self.flushed % CAP) * REC + 16) as usize)
+                if now < t0 + FLUSH_NS { return }
+            }
+            if !self.ensure_seg() { self.retry_at = now + RETRY_NS; return }
+            let k = min(min(BATCH, self.next - self.flushed), SEG - self.cur_cnt)
+            let mut tmp: [896]u8 = [0; 896]
+            let mut i: u64 = 0
+            while i < k * REC {
+                let s = self.flushed + i / REC
+                tmp[i as usize] = buf()[((s % CAP) * REC + i % REC) as usize]
+                i += 1
+            }
+            sys.put_bytes(&tmp[0..(k * REC) as usize])
+            let r = sys.call_timeout(CAP_FS, kura_abi.FS_WRITE, sys.words_for(k * REC), [self.seg_h, self.cur_cnt * REC, k * REC, 0], IO_NS)
+            if !fs_ok(&r) || r.mr(1) != k * REC {
+                io.puts("audit: writing the log failed; will retry\n")
+                self.resync()
+                return
+            }
+            self.flushed += k
+            self.cur_cnt += k
+        }
+    }
+
+    /// 通し番号 seq の記録を out に読む
+    fn read(&mut self, seq: u64, out: &mut [896]u8) -> bool {
+        if seq >= self.next { return false }
+        if self.next - seq <= CAP {
+            let base = ((seq % CAP) * REC) as usize
+            let mut i: usize = 0
+            while i < 128 { out[i] = buf()[base + i]; i += 1 }
+            return true
+        }
+        if self.st != ST_DISK || seq >= self.flushed { return false }
+        let mut j = self.nseg
+        while j > 0 {
+            j -= 1
+            let first = self.segs[j as usize]
+            if first <= seq {
+                return match open_seg_file(first, 0) {
+                    Some((hd, _)) => {
+                        let ok = read_recs(hd, (seq - first) * REC, 1, out) == 1 && get64(out, 0) == seq
+                        fs_close(hd)
+                        ok
+                    }
+                    None => false
+                }
+            }
+        }
+        false
+    }
+
+    /// ディスクのすべての記録を読み直してハッシュ鎖を検証する → （壊れていなければ true、件数、最初、最後 + 1 または壊れた番号）
+    fn verify(&mut self) -> (bool, u64, u64, u64) {
+        self.flush(true)
+        if self.st != ST_DISK { return (false, 0, 0, 0) }
+        let mut prev: [32]u8 = [0; 32]
+        let mut have_prev = false
+        let mut expect: u64 = 0
+        let mut count: u64 = 0
+        let mut first_seq: u64 = NONE
+        let mut j: u64 = 0
+        while j < self.nseg {
+            let first = self.segs[j as usize]
+            let (hd, size) = match open_seg_file(first, 0) { Some(x) => x, None => return (false, count, first_seq, first) }
+            let cnt = size / REC
+            let mut i: u64 = 0
+            while i < cnt {
+                let mut rb: [896]u8 = [0; 896]
+                let want = min(BATCH, cnt - i)
+                let got = read_recs(hd, i * REC, want, &mut rb)
+                if got != want { fs_close(hd); return (false, count, first_seq, first + i) }
+                let mut q: u64 = 0
+                while q < got {
+                    let o = (q * REC) as usize
+                    let seq = get64(&rb, o)
+                    if get64(&rb, o + 56) != kura_abi.AUDIT_MAGIC || seq != first + i + q { fs_close(hd); return (false, count, first_seq, first + i + q) }
+                    // 最初の記録（通し番号 0）の前の chain は 0
+                    if !have_prev && seq == 0 { have_prev = true }
+                    if have_prev {
+                        if seq != expect { fs_close(hd); return (false, count, first_seq, expect) }
+                        let mut m: [96]u8 = [0; 96]
+                        let mut k: usize = 0
+                        while k < 32 { m[k] = prev[k]; k += 1 }
+                        k = 0
+                        while k < 64 { m[32 + k] = rb[o + k]; k += 1 }
+                        let h = sha256.hash(&m)
+                        k = 0
+                        while k < 32 { if h[k] != rb[o + 64 + k] { fs_close(hd); return (false, count, first_seq, seq) }; k += 1 }
+                    }
+                    let mut k: usize = 0
+                    while k < 32 { prev[k] = rb[o + 64 + k]; k += 1 }
+                    have_prev = true
+                    expect = seq + 1
+                    count += 1
+                    if first_seq == NONE { first_seq = seq }
+                    q += 1
+                }
+                i += got
+            }
+            fs_close(hd)
+            j += 1
+        }
+        // ディスクの最後は、書いたはずの最後の記録と同じ（消された・差し替えられた記録がない）
+        if self.flushed > 0 {
+            if expect != self.flushed { return (false, count, first_seq, expect) }
+            if self.next - (self.flushed - 1) <= CAP {
+                let base = (((self.flushed - 1) % CAP) * REC + 64) as usize
+                let mut k: usize = 0
+                while k < 32 { if buf()[base + k] != prev[k] { return (false, count, first_seq, self.flushed - 1) }; k += 1 }
+            }
+        }
+        (true, count, if first_seq == NONE { 0 } else { first_seq }, expect)
     }
 }
 
 @export
 extern "C" fn _start(info: u64) -> ! {
-    io.puts("audit: started (hash-chained log, SHA-256)\n")
-    let mut log = Log { chain: [0; 32], n: 0, seen: 0, counts: [0; 8] }
-    let mut pending_reply = false
-    let mut out: [4]u64 = [0; 4]
+    io.puts("audit: started (hash-chained log, SHA-256, persisted to /data/audit)\n")
+    let mut log = Log {
+        st: ST_WAIT, chain: [0; 32], next: 0, flushed: 0, boot: 0, seen: 0, n: 0, counts: [0; 16],
+        lost_ring: 0, lost_buf: 0, nearly: 0, seg_h: 0, cur_first: NONE, cur_cnt: 0, segs: [0; 16], nseg: 0, retry_at: 0,
+    }
     loop {
-        let r = if pending_reply {
-            sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 2, out)
-        } else {
-            sys.recv_timeout(server.S_SERVICE, server.S_REPLY, 50_000_000)
-        }
-        pending_reply = false
+        let r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, 50_000_000)
         log.poll_ring()
-        if r.err() == kura_abi.E_TIMEOUT { continue }
-        match r.label() {
-            kura_abi.AUDIT_EVENT => log.append(r.badge(), r.mr(0), r.mr(1), r.mr(2))
-            kura_abi.AUDIT_QUERY => {
-                let k = r.mr(0)
-                let c = if k < 8 { log.counts[k as usize] } else { log.n }
-                let mut h: u64 = 0
-                let mut i = 0
-                while i < 8 { h = (h << 8) | log.chain[i] as u64; i += 1 }
-                out = [kura_abi.OK, c, h, 0]
-                pending_reply = true
+        if r.err() == kura_abi.OK {
+            let reader = r.badge() & kura_abi.AUDIT_BADGE_READER != 0
+            let mut len: u64 = 4
+            let mut reply = true
+            let out: [4]u64 = match r.label() {
+                kura_abi.AUDIT_EVENT => {
+                    log.commit(sys.time_ns(), r.badge(), r.mr(0), r.mr(1), r.mr(2))
+                    reply = false
+                    [0; 4]
+                }
+                kura_abi.AUDIT_QUERY => {
+                    let k = r.mr(0)
+                    let c = if k < kura_abi.AUD_KINDS { log.counts[k as usize] } else { log.n }
+                    let mut h: u64 = 0
+                    let mut i = 0
+                    while i < 8 { h = (h << 8) | log.chain[i] as u64; i += 1 }
+                    [kura_abi.OK, c, h, 0]
+                }
+                kura_abi.AUDIT_STATUS => [kura_abi.OK, log.next, log.boot, log.flushed]
+                kura_abi.AUDIT_READ => {
+                    let mut rb: [896]u8 = [0; 896]
+                    if !reader { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                    else if log.read(r.mr(0), &mut rb) {
+                        sys.put_bytes(&rb[0..128])
+                        len = sys.words_for(REC)
+                        [kura_abi.OK, REC, log.next, 0]
+                    } else { [kura_abi.E_FAILED_LOOKUP, 0, log.next, 0] }
+                }
+                kura_abi.AUDIT_VERIFY => {
+                    if !reader { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                        let (ok, c, f, l) = log.verify()
+                        [if ok { kura_abi.OK } else { kura_abi.E_ILLEGAL_OPERATION }, c, f, l]
+                    }
+                }
+                _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
             }
-            _ => {
-                out = [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
-                pending_reply = true
-            }
+            if reply { sys.reply(server.S_REPLY, 0, len, out); }
+            // 読む権限のない相手の Read・Verify も記録する
+            if out[0] == kura_abi.E_PERMISSION_DENIED { log.commit(sys.time_ns(), r.badge(), kura_abi.AUD_PERMISSION_DENIED, r.label(), r.badge()) }
         }
+        if log.st == ST_WAIT { log.resume() }
+        log.flush(false)
     }
 }

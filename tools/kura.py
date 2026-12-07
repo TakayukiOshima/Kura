@@ -552,6 +552,56 @@ def tamper_disk(path):
     return l
 
 
+def audit_check(entries, data_of, lookup, out):
+    """監査ログ（FR-27、/data/audit）をホストで読み、通し番号の連続とハッシュ鎖（SHA-256）を検証する"""
+    import hashlib
+    import struct
+    d = lookup("/audit")
+    if not d:
+        out.append("AUDIT-CHECK: FAIL no /data/audit")
+        return False
+    recs = []
+    files = sorted((n, i) for n, i in entries(d) if len(n) == 20 and n.endswith(".log"))
+    for name, ino in files:
+        first = int(name[:16], 16)
+        data = data_of(ino)
+        for k in range(len(data) // 128):
+            r = data[k * 128:(k + 1) * 128]
+            seq = struct.unpack_from("<Q", r, 0)[0]
+            if seq != first + k:
+                out.append("AUDIT-CHECK: FAIL %s: record %d has sequence number %d" % (name, k, seq))
+                return False
+            recs.append(r)
+    if not recs:
+        out.append("AUDIT-CHECK: FAIL no records")
+        return False
+    prev = bytes(32) if struct.unpack_from("<Q", recs[0], 0)[0] == 0 else None
+    expect = None
+    boots = []
+    kinds = {}
+    for r in recs:
+        seq, boot, t, src, kind, a, b, magic = struct.unpack_from("<8Q", r, 0)
+        if magic != 0x3144_5541_4152_554B or (expect is not None and seq != expect):
+            out.append("AUDIT-CHECK: FAIL bad record at sequence number %d" % seq)
+            return False
+        if prev is not None and hashlib.sha256(prev + r[0:64]).digest() != r[64:96]:
+            out.append("AUDIT-CHECK: FAIL hash chain broken at sequence number %d" % seq)
+            return False
+        if boots and boot < boots[-1]:
+            out.append("AUDIT-CHECK: FAIL boot number goes back at sequence number %d" % seq)
+            return False
+        if not boots or boots[-1] != boot:
+            boots.append(boot)
+        kinds[kind] = kinds.get(kind, 0) + 1
+        prev = r[64:96]
+        expect = seq + 1
+    first = struct.unpack_from("<Q", recs[0], 0)[0]
+    out.append("AUDIT-CHECK: %d records in %d file(s), seq %d..%d, boots %s, %d log start(s), %d lost record(s), hash chain verified"
+               % (len(recs), len(files), first, expect - 1, ",".join(map(str, boots)), kinds.get(10, 0), kinds.get(9, 0)))
+    out.append("AUDIT-CHECK: PASS")
+    return True
+
+
 def disk_check():
     """QEMU の終了後、ディスクをホストで読む：ブロックサーバの暗号と改ざん検知を検証して復号し、平文がディスクに出ていないこと、
     KuraFS のゲストが書いたファイルとブロックの使用状況を確かめる"""
@@ -638,6 +688,8 @@ def disk_check():
     dup = [b for b, c in used.items() if c > 1]
     ok &= not bad and not dup
     out.append("DISK-CHECK: %d files/directories, %d data blocks in use, %s" % (len(seen), len(used), "bitmap consistent" if not bad and not dup else "INCONSISTENT %r %r" % (bad[:5], dup[:5])))
+    audit_ok = audit_check(entries, data_of, lookup, out)
+    ok &= audit_ok
     out.append("DISK-CHECK: " + ("PASS" if ok else "FAIL"))
     return out
 
@@ -1162,7 +1214,7 @@ def main():
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
               and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux") and msi_check(out)
-              and key_check(out))
+              and key_check(out) and "AUDIT-CHECK: PASS" in dc)
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "repro":
@@ -1224,8 +1276,11 @@ def main():
         t = int(os.environ.get("KURA_TIMEOUT", "600"))
         rc1, out1 = qemu(timeout=t)
         rc2, out2 = qemu(timeout=t)
+        dc = "\n".join(disk_check())
         ok = ("KTEST: ALL PASSED" in out1 and "formatted a new disk" in out1 and "KTEST: ALL PASSED" in out2
-              and "formatted a new disk" not in out2 and "KTEST: F-0 PASS" in out2 and "DISK-CHECK: PASS" in "\n".join(disk_check()))
+              and "formatted a new disk" not in out2 and "KTEST: F-0 PASS" in out2 and "DISK-CHECK: PASS" in dc
+              and "AUDIT-CHECK: PASS" in dc and "boots 1,2," in dc and "KTEST: A-1 audit log boot 2," in out2)
+        print(dc)
         print("\nkura: persistence across reboot", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-tamper":

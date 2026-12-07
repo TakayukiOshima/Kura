@@ -12,7 +12,10 @@ period_us = 10000
 memory_mib = 2
 restart = "always"
 audit_ring = true
-caps = []
+# 監査ログ（FR-27）：/data/audit だけを読み書きできるファイルサーバへの送信権（FS_DIR_AUDIT | 読取 | 書込。/data の他は見えない）
+caps = [
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3008 },
+]
 
 [[server]]
 name = "drv"
@@ -184,12 +187,15 @@ period_us = 10000
 memory_mib = 16
 test_privileges = true
 caps = [
-  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x1001 },
+  # /srv/www の読取（FS_DIR_WWW）と、監査ログの追記専用の試験（FR-27、A-4）のための /data/audit（FS_DIR_AUDIT | 読取 | 書込）。
+  # /srv/www は書込みの権限があっても読取専用、/data/audit では末尾以外への書込み・切詰め・改名が拒まれることを確かめるだけ
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3009 },
   { to = "net",   kind = "endpoint", rights = "W", badge = 443 },
   { to = "keys",  kind = "endpoint", rights = "W", badge = 1 },
   { to = "drv",   kind = "endpoint", rights = "W", badge = 0 },
   { to = "root",  kind = "endpoint", rights = "W" },
-  { to = "audit", kind = "endpoint", rights = "W", badge = 99 },
+  # 監査サーバ：記録を読む・ハッシュ鎖を検証する（AUDIT_BADGE_READER | 99）
+  { to = "audit", kind = "endpoint", rights = "W", badge = 0x10063 },
   { to = "linux", kind = "endpoint", rights = "W" },
   { to = "httpd", kind = "endpoint", rights = "W" },
   # 外への接続（TCP・UDP・ping）を許した 2 つ目の送信権（badge の NET_BADGE_CONNECT）。試験用のわざとの損失（NET_BADGE_TEST）も
