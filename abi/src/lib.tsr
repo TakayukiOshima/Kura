@@ -123,6 +123,11 @@ pub const L_TCB_BIND_NOTIFICATION: u64 = 0x26
 pub const L_TCB_SET_FOREIGN_ABI: u64 = 0x27
 /// FS ベース（スレッドローカル記憶の先頭、MR0）を設定する
 pub const L_TCB_SET_TLS: u64 = 0x28
+/// Intel CET（SR-05）：MR0 の CET_IBT・CET_SHSTK を有効にする。MR1 はシャドースタックの先頭（CET_SHSTK を有効にするとき。
+/// MAP_SHSTK でマップしたページの終わり）。一度有効にしたものは外せない。CPU が持たない機能を求めれば IllegalOperation
+pub const L_TCB_SET_CET: u64 = 0x29
+pub const CET_IBT: u64 = 1
+pub const CET_SHSTK: u64 = 2
 pub const L_SC_CONFIGURE: u64 = 0x30
 pub const L_SC_BIND: u64 = 0x31
 pub const L_FRAME_MAP: u64 = 0x40
@@ -153,6 +158,8 @@ pub const IOS_WINDOW: u64 = 0x20_0000
 pub const MAP_R: u64 = 0
 pub const MAP_RW: u64 = 1
 pub const MAP_RX: u64 = 2
+/// シャドースタック（Intel CET、SR-05）：ユーザからは読取専用、CPU の call・ret だけが書く。Frame に書込み権が要る
+pub const MAP_SHSTK: u64 = 3
 
 // ---------------- フォールト（10.1）：fault_handler へ送るメッセージ ----------------
 pub const L_FAULT_PAGE: u64 = 0xF01
@@ -164,6 +171,8 @@ pub const L_FAULT_BAD_SYSCALL: u64 = 0xF06
 /// 外部 ABI のスレッドの syscall：MR0〜6 = RAX、RDI、RSI、RDX、R10、R8、R9、MR7 = スレッド ID。
 /// 返信の MR0 がそのスレッドの RAX（戻り値）になり、他のレジスタは変わらない
 pub const L_FAULT_SYSCALL: u64 = 0xF07
+/// 制御保護例外（#CP、Intel CET）：MR0 = エラーコード（1 戻りアドレスがシャドースタックと違う、3 endbr64 のない行き先への間接分岐）
+pub const L_FAULT_CONTROL: u64 = 0xF08
 
 // ---------------- メッセージタグ（2.2） ----------------
 pub const MSG_MAX_LEN: u64 = 120
@@ -201,7 +210,7 @@ pub const USER_MIN: u64 = 0x0000_0000_0010_0000
 pub const USER_MAX: u64 = 0x0000_7FFF_FFFF_FFFF
 
 // ---------------- BootInfo（8.1） ----------------
-pub const BOOTINFO_VERSION: u32 = 2
+pub const BOOTINFO_VERSION: u32 = 3
 pub const MAX_UNTYPED: usize = 192
 
 /// root task が最初から持つ固定スロット（8.1 fixed_caps）
@@ -271,6 +280,8 @@ pub struct BootInfo {
     pub tpm: u64
     /// 鍵用のメモリ領域の大きさ（2 の何乗バイトか。0 ならなし、SR-10）
     pub key_bits: u64
+    /// CPU が使える CET の機能（CET_IBT・CET_SHSTK の旗、SR-05）。L_TCB_SET_CET で有効にできるもの
+    pub cet: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------

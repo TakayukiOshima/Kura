@@ -9,6 +9,8 @@ std = "core"
 kind = "freestanding"
 linker-script = "../../libos/user.ld"
 entry = "_start"
+# Intel CET（SR-05）：関数の入口に endbr64（IBT）、シャドースタックに対応したコード
+cf-protection = "full"
 
 [dependencies]
 kura_abi = { path = "../../abi" }

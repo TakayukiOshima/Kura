@@ -14,6 +14,7 @@ use kura_kernel.arch.gdt
 use kura_kernel.arch.smp
 use kura_kernel.arch.pcid
 use kura_kernel.arch.spec
+use kura_kernel.arch.cet
 use kura_kernel.invoke
 use kura_kernel.audit
 use kura_kernel.console
@@ -37,6 +38,8 @@ pub fn this_core() -> u64 { smp.this_core() }
 fn enter(ci: u64) -> u64 {
     let now = cpu.rdtsc()
     let c = sched.core(ci)
+    // ユーザの CET の状態（U_CET・PL3_SSP）を TCB へ（SR-05）
+    cet.save(ci, c.current)
     if c.current != 0 {
         let sc = tcb(c.current).sched_context
         if sc != 0 && now > c.last_entry { sched.sc_charge(sc, now - c.last_entry, now) }
@@ -282,9 +285,17 @@ extern "C" fn kura_user_trap(vec: u64, err: u64, cr2: u64) {
         13 => kura_abi.L_FAULT_GP
         6 => kura_abi.L_FAULT_INVALID_OP
         0 => kura_abi.L_FAULT_DIVIDE
+        21 => kura_abi.L_FAULT_CONTROL
         _ => kura_abi.L_FAULT_OTHER
     }
-    let addr = if vec == 14 { cr2 } else { vec }
+    if vec == 21 {
+        console.puts("kura: control protection fault (")
+        console.puts(cet.cp_reason(err))
+        console.puts(") in thread ")
+        console.dec(tcb(tp).id)
+        console.puts("\n")
+    }
+    let addr = if vec == 14 { cr2 } else if vec == 21 { err } else { vec }
     audit.record(kura_abi.AUD_PROCESS_FAULT, tcb(tp).id, label, addr)
     ipc.send_fault(tp, label, addr, err, rip, now)
     if tcb(tp).state != kura_abi.TS_READY { sched.core(ci).current = 0 }
@@ -436,6 +447,8 @@ extern "C" fn kura_prepare_return() -> u64 {
         switch_fpu(ci, tp)
         // スレッドローカル記憶（FS ベース、L_TCB_SET_TLS）
         cpu.wrmsr(0xC000_0100, t.ctx[18])
+        // Intel CET：このスレッドのシャドースタックと IBT（SR-05）
+        cet.load(ci, tp)
         gdt.percpu(ci).current_tcb = phys.va(tp)
         let n2 = cpu.rdtsc()
         apic.set_deadline(sched.next_deadline(ci, n2))

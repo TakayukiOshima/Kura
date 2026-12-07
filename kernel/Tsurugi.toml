@@ -13,6 +13,8 @@ asm = ["src/arch/entry.S"]
 entry = "_start"
 # Spectre v2（SR-06）：間接分岐を retpoline にする（ジャンプテーブルも作らない）。thunk は entry.S に置く
 cflags = ["-mretpoline-external-thunk"]
+# Intel CET（SR-05）：関数の入口に endbr64（カーネルの IBT）。カーネルのシャドースタックは使わない
+cf-protection = "branch"
 
 [dependencies]
 kura_abi = { path = "../abi" }

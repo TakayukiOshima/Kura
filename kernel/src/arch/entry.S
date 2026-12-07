@@ -45,6 +45,7 @@ _start:
 /* ---------------- syscall ---------------- */
     .globl kura_syscall_entry
 kura_syscall_entry:
+    endbr64
     swapgs
     movq %rsp, %gs:G_URSP
     movq %rax, %gs:G_URAX
@@ -81,14 +82,17 @@ kura_syscall_entry:
     jmp kura_return_to_user
 
 /* ---------------- 割込み・例外 ---------------- */
+/* 入口には endbr64 を置く（カーネルの IBT、SR-05：割込み・例外・syscall で入った直後は endbr64 が要る） */
 .macro ISR_NOERR n
 isr\n:
+    endbr64
     pushq $0
     pushq $\n
     jmp isr_common
 .endm
 .macro ISR_ERR n
 isr\n:
+    endbr64
     pushq $\n
     jmp isr_common
 .endm
