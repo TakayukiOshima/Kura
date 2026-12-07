@@ -14,7 +14,7 @@ UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W
 
 ## ビルドと実行
 
-必要なもの：[Tsurugi](https://github.com/TakayukiOshima/tsurugi) のコンパイラ（main。`static`・`asm`・`std = "core"` などカーネル向けの機能は TakayukiOshima/tsurugi#4 で入った）、
+必要なもの：[Tsurugi](https://github.com/TakayukiOshima/tsurugi) のコンパイラ（main。`static`・`asm`・`std = "core"` などカーネル向けの機能は TakayukiOshima/tsurugi#4、再現可能ビルドに要る位置の名前は TakayukiOshima/tsurugi#5 で入った）、
 clang・ld.lld・lld-link（LLVM 16 以降）、qemu-system-x86_64、OVMF、swtpm（TPM 2.0 のエミュレータ）、Python 3 と `cryptography`（署名）。
 
 Tsurugi をこのリポジトリと同じ階層に置いてビルドする（別の場所なら環境変数 `TSR` でコンパイラを指定する）。
@@ -192,6 +192,33 @@ inode のブロック番号が管理領域やディスクの外を指してい�
 （データ領域の外の番号は穴とみなした）、スーパーブロックの各領域の位置をそのまま信じる（mkfs の作る形と合わなければマウントしない）。合わせて、ファイルサーバとネットワークサーバに 1 クライアントあたりの上限（ハンドル・ソケット 16 個）を入れ、
 1 つのクライアントが表を使い切って他を締め出すことを防いだ。サーバのパニックはソースの位置も出す。
 
+## 再現可能ビルドの検証（LR-11）
+
+同じソースからは、誰がどこでビルドしても 1 バイトも違わない起動イメージ（ブートローダ・カーネル・initrd・署名ファイル）ができる。
+配布されたイメージが公開されたソースから作られたものか、署名の鍵を持たない第三者でも確かめられる。
+
+```bash
+python3 tools/kura.py repro
+```
+
+`repro` は手元でビルドしたうえで、git が追跡しているファイルだけを別の 2 か所（深さの違うパス）に写し、時刻帯・言語・umask・`SOURCE_DATE_EPOCH`・`TMPDIR` を変えてビルドし直し、3 つのイメージを比べる（CI の `unit` で毎回動く）。
+`boot.sig` は署名される部分（版と、カーネル・initrd の SHA-256）を比べ、署名を公開鍵で検証する（Ed25519 の署名は決定的なので、同じ鍵なら署名も一致する）。
+1 バイト変えたカーネルを違うと判定することも確かめる。違えば、どのファイルの何バイト目か、initrd ならどのプログラムかを出す。
+
+```bash
+python3 tools/kura.py verify-image /path/to/esp
+```
+
+`verify-image` は配布された ESP（`EFI/BOOT/BOOTX64.EFI` と `kura/`）を、このソースからきれいな場所でビルドし直したものと比べ、イメージから予測される PCR 9 も出す
+（ブートローダはカーネル・initrd・署名ファイルの SHA-256 を PCR 9 に記録するので、動いている機械の TPM の値と照らせる）。
+ビルドのたびに `build/SHA256SUMS` に、起動イメージの各ファイルと initrd の中の各プログラムの SHA-256 を書く。
+
+ビルドの結果がビルドした場所に依存していた原因は、コンパイラがパニックの位置にソースの絶対パスを埋め込んでいたことで、
+Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（TakayukiOshima/tsurugi#5）。
+ブートローダの PE は `/Brepro`（時刻を埋め込まない）、Linux 互換レイヤの試験用プログラムは `--build-id=none` でリンクする。
+比べるのは同じ版のコンパイラ・リンカ（Tsurugi・LLVM・clang）でビルドしたもの同士で、ツールの版が違えば結果も変わりうる（ツールの版の固定は対象外）。
+`test-nginx` の nginx（ホストのツールでビルドする）は既定のイメージに入らないので比べない。
+
 ## 構成
 
 | ディレクトリ | 内容 | 行数（Tsurugi） |
@@ -340,7 +367,8 @@ SMP の試験（FR-10）：
 | SR-12 | △ | Z3 で 12 性質、TLA+ で 2 モデルを検査（`verify/`）。Isabelle/HOL・Coq の証明は未着手 |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
 | LR-05 | △ | Cap は Copy を持たない型で、派生は `derive()` だけ。カーネル内の受け渡し用 `dup()` は残る |
-| LR-08、LR-10〜LR-12 | × | 非同期ランタイム、AArch64・RISC-V、再現可能ビルドの検証、検証用 IR の出力 |
+| LR-08、LR-10、LR-12 | × | 非同期ランタイム、AArch64・RISC-V、検証用 IR の出力 |
+| LR-11 | ○ | 再現可能ビルドの検証（`tools/kura.py repro`・`verify-image`、上記）。別の場所・別の環境で 2 回ビルドし直し、起動イメージが 1 バイトも違わないことを CI で毎回確かめる。コンパイラ・リンカの版の固定は対象外 |
 | NR-01 | ○ | 異常終了から 約 3 ms で再起動（T-05） |
 | NR-03 | ○ | 単体テスト（ケイパビリティ操作・initrd・ELF のファジングを含む）・`tsr audit`・QEMU の結合テスト・QEMU の中での syscall / IPC / Linux 互換のファジングと、ホストでのカバレッジに導かれたファジング（パケット・ディスクの形式）。`tools/ci.sh` と GitHub Actions（`TSURUGI_TOKEN` が必要） |
 

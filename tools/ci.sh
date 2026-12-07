@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Kura の CI（NR-03）。GitHub Actions（.github/workflows/ci.yml）と手元の両方で同じものを動かす。
-#   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号。ファジング 3 種を含む）、カーネルに間接分岐がないことの検査と unsafe の監査
+#   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号。ファジング 3 種を含む）、カーネルに間接分岐がないことの検査と unsafe の監査、
+#                            再現可能ビルドの検証（LR-11：別の場所・別の環境で 2 回ビルドし直し、起動イメージが 1 バイトも違わないこと）
 #   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・TPM の封印と巻き戻し・ブートローダの更新・nginx・1 コア・2 コア）
 #   tools/ci.sh fuzz         QEMU でのファジング（カーネル・IPC・サーバと Linux 互換レイヤ）と、ホストでのカバレッジに導かれたファジング
 #                            （tools/covfuzz.py：パケットとディスクの形式。被験物ごとに KURA_COVFUZZ_SECS 秒、既定 60）
@@ -38,7 +39,9 @@ unit() {
             echo "ci: unsafe without SAFETY comment in $p" >&2; bad=1
         fi
     done
-    return $bad
+    [ $bad = 0 ] || return 1
+    echo "== reproducible build (LR-11)"
+    python3 tools/kura.py repro
 }
 
 integration() {
