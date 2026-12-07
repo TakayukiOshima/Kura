@@ -422,6 +422,8 @@ pub const FS_DIR_WWW: u64 = 1
 pub const FS_DIR_DATA: u64 = 2
 /// /srv/etc：署名済み initrd の etc/（アプリの設定ファイル、読取専用）
 pub const FS_DIR_ETC: u64 = 4
+/// /data/audit：監査ログ（FR-27）。監査サーバだけが持つ。追記専用（末尾への書込み・新しいセグメント・古いセグメントの削除だけ）
+pub const FS_DIR_AUDIT: u64 = 8
 /// Linux 互換レイヤへの問い合わせ：アプリの状態（MR1 = 1 なら終了済み、MR2 = 終了コード）
 pub const LINUX_STATUS: u64 = 0x800
 /// Linux 互換レイヤへの依頼：アプリ（プロセス）にシグナル MR0 を送る（SIGTERM で nginx などを正しく止める）
@@ -431,9 +433,34 @@ pub const KEYS_RANDOM: u64 = 0x301
 /// ストレージの鍵（機械の秘密から導いた 32 バイト、IPC バッファ）。KEYS_BADGE_STORAGE を持つ相手（ブロックサーバ）だけ
 pub const KEYS_STORAGE_KEY: u64 = 0x302
 pub const KEYS_BADGE_STORAGE: u64 = 0x100
+// 監査サーバ（servers/audit、SR-11・FR-27）。記録はハッシュ鎖でつなぎ、ファイルサーバの /data/audit に追記する。
+//   Event    MR0 種別（AUD_*）、MR1・MR2 内容（送り手は badge で区別される。応答はない）
+//   Query    MR0 種別 → MR1 この起動での件数（種別が範囲外なら全件）、MR2 ハッシュ鎖の先頭 8 バイト
+//   Read     MR0 通し番号 → 記録（AUDIT_REC_SIZE バイト）を IPC バッファに、MR1 長さ、MR2 次の通し番号（AUDIT_BADGE_READER が要る）
+//   Verify   書きためた記録をディスクへ出してから、/data/audit のすべての記録を読み直してハッシュ鎖を検証する
+//            → OK なら MR1 検証した件数、MR2 最初の通し番号、MR3 最後の通し番号 + 1。壊れていれば IllegalOperation、MR3 その通し番号
+//            （AUDIT_BADGE_READER が要る）
+//   Status   → MR1 次の通し番号、MR2 起動の番号（ディスクから鎖を継いだ回数、まだなら 0）、MR3 ディスクに書いた記録の数
+//   Sync     書きためた記録をいますぐディスクへ書く → MR1 ディスクに書いた記録の数（AUDIT_BADGE_READER が要る）
+// 記録の形（リトルエンディアン、AUDIT_REC_SIZE バイト）：
+//   0 通し番号、8 起動の番号、16 時刻（ns、起動から）、24 送り手（0 はカーネル、ほかはサーバの badge）、32 種別、40・48 内容、
+//   56 AUDIT_MAGIC、64 ハッシュ鎖 chain = SHA-256(前の記録の chain ‖ この記録の 0..64)、96 予約（0）
+// ファイルは /data/audit/<最初の通し番号を 16 桁の 16 進>.log。AUDIT_SEG_RECORDS 件で次のファイルに移り、
+// AUDIT_KEEP_SEGS 個を超えたら最も古いものを消して、そのことを AUD_LOG_ROTATE として記録する。
 pub const AUDIT_EVENT: u64 = 0x400
-/// 監査サーバへの問い合わせ：種別 MR0 の件数と、ハッシュ鎖の先頭 8 バイト
 pub const AUDIT_QUERY: u64 = 0x401
+pub const AUDIT_READ: u64 = 0x402
+pub const AUDIT_VERIFY: u64 = 0x403
+pub const AUDIT_STATUS: u64 = 0x404
+/// 書きためた記録をいますぐディスクへ書く → MR1 ディスクに書いた記録の数（AUDIT_BADGE_READER が要る。停止の前に使う）
+pub const AUDIT_SYNC: u64 = 0x405
+/// 監査サーバへの badge：記録を読む・検証する（Read・Verify）
+pub const AUDIT_BADGE_READER: u64 = 1 << 16
+pub const AUDIT_REC_SIZE: u64 = 128
+pub const AUDIT_SEG_RECORDS: u64 = 2048
+pub const AUDIT_KEEP_SEGS: u64 = 8
+/// 記録の 56 バイト目（"KURAAUD1"）
+pub const AUDIT_MAGIC: u64 = 0x3144_5541_4152_554B
 /// 試験用ドライバ（servers/drv）：応答と、意図的な異常終了
 pub const DRV_PING: u64 = 0x700
 pub const DRV_CRASH: u64 = 0x701
@@ -493,6 +520,14 @@ pub const AUD_UNSUPPORTED_SYSCALL: u64 = 6
 pub const AUD_WX_REMAP: u64 = 7
 /// ディスクの改ざんを検知した（ブロックサーバ）
 pub const AUD_INTEGRITY: u64 = 8
+/// 記録を失った（MR1 = 件数、MR2 = 0 カーネルのリングが追い越された・1 監査サーバのバッファがあふれた）
+pub const AUD_LOST: u64 = 9
+/// 監査サーバがディスクのログを継いで記録を始めた（MR1 = 起動の番号、MR2 = それまでの通し番号の数）
+pub const AUD_LOG_START: u64 = 10
+/// 古いログのファイルを消した（MR1 = そのファイルの最初の通し番号）
+pub const AUD_LOG_ROTATE: u64 = 11
+/// 監査イベント種別の数（件数の表の大きさ）
+pub const AUD_KINDS: u64 = 16
 
 /// ファイルサーバの badge（9.1）
 pub const FS_BADGE_READ: u64 = 1 << 12

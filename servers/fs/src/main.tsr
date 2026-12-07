@@ -2,6 +2,8 @@
 //!   /srv/www  署名済み initrd の www/ 以下（読取専用、改ざん検知はローダの署名検証）
 //!   /srv/etc  署名済み initrd の etc/ 以下（読取専用、アプリの設定ファイル。公開はしない）
 //!   /data     virtio-blk のディスクの上の KuraFS（読み書き、servers/fs/src/kfs.tsr）
+//!   /data/audit 監査ログ（FR-27）。FS_DIR_AUDIT を持つ相手（監査サーバ）だけが使え、FS_DIR_DATA では触れない。
+//!             追記専用：書込みはファイルの末尾にだけ、切詰め・改名はできない（古いセグメントの削除だけは許す）
 //! どちらを使えるかは Endpoint の badge で決まる（下位 12 ビット：公開ディレクトリのビット、ビット 12：読取、ビット 13：書込、9.1）。
 //! パスを正規化した結果が許された公開ディレクトリの外に出れば PermissionDenied を返し、監査に記録する（T-07）。
 //! ハンドルは開いた相手（badge）に結び付き、他の相手は使えない。
@@ -17,6 +19,7 @@ fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 const WWW: &str = "/srv/www"
 const WWW_PREFIX: &str = "www/"
 const DATA: &str = "/data"
+const AUDIT: &str = "/data/audit"
 const ETC: &str = "/srv/etc"
 const ETC_PREFIX: &str = "etc/"
 
@@ -39,11 +42,13 @@ struct Handle {
     len: u64
     ino: u64
     write: bool
+    /// 監査ログの領域のファイル（追記専用）
+    append: bool
 }
 
-fn free_h() -> Handle { Handle { kind: H_FREE, owner: 0, off: 0, len: 0, ino: 0, write: false } }
+fn free_h() -> Handle { Handle { kind: H_FREE, owner: 0, off: 0, len: 0, ino: 0, write: false, append: false } }
 
-static mut HS: [64]Handle = [Handle { kind: 0, owner: 0, off: 0, len: 0, ino: 0, write: false }; 64]
+static mut HS: [64]Handle = [Handle { kind: 0, owner: 0, off: 0, len: 0, ino: 0, write: false, append: false }; 64]
 
 fn h(i: u64) -> &'static mut Handle {
     // SAFETY: ファイルサーバは単一スレッド
@@ -102,6 +107,8 @@ const AREA_NONE: u64 = 0
 const AREA_WWW: u64 = 1
 const AREA_DATA: u64 = 2
 const AREA_ETC: u64 = 3
+/// /data/audit（相対パスは /data からの "audit/..."）
+const AREA_AUDIT: u64 = 4
 
 /// 要求のパス（IPC バッファの from から n バイト）を正規化し、公開ディレクトリと相対パスに分ける。
 /// 許されていなければ PermissionDenied。戻り値は（エラー、領域、相対パスの開始、長さ）。正規化したパスは out
@@ -127,6 +134,14 @@ fn resolve(badge: u64, from: u64, n: u64, write: bool, out: &mut [256]u8) -> (u6
             Some(s) => return (if write { kura_abi.E_PERMISSION_DENIED } else { kura_abi.OK }, AREA_ETC, s, k),
             None => {}
         }
+    }
+    match under(q, AUDIT) {
+        // 監査ログは FS_DIR_AUDIT だけ（FS_DIR_DATA を持っていても触れない）
+        Some(_) => {
+            if badge & kura_abi.FS_DIR_AUDIT == 0 { return (kura_abi.E_PERMISSION_DENIED, AREA_NONE, 0, 0) }
+            return (if kfs.mounted() { kura_abi.OK } else { kura_abi.E_FAILED_LOOKUP }, AREA_AUDIT, DATA.as_bytes().len() + 1, k)
+        }
+        None => {}
     }
     if badge & kura_abi.FS_DIR_DATA != 0 {
         match under(q, DATA) {
@@ -177,7 +192,7 @@ fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
     if area == AREA_WWW || area == AREA_ETC {
         if rel.len() == 0 {
             // ディレクトリのハンドルの off は領域（ReadDir で接頭辞を選ぶ）
-            return match new_handle(Handle { kind: H_WWWDIR, owner: badge, off: area, len: 0, ino: 0, write: false }) {
+            return match new_handle(Handle { kind: H_WWWDIR, owner: badge, off: area, len: 0, ino: 0, write: false, append: false }) {
                 Some(x) => [kura_abi.OK, x, 0, kfs.T_DIR]
                 None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
             }
@@ -193,12 +208,13 @@ fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
         // SAFETY: name[0..j] は ASCII（パスのバイト列）
         let nm = unsafe { std.intrinsics.str_from_utf8_unchecked(&name[0..j]) }
         let (off, len) = match boot.initrd_find(initrd(), nm) { Some(x) => x, None => return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
-        return match new_handle(Handle { kind: H_ROFILE, owner: badge, off: off as u64, len: len as u64, ino: 0, write: false }) {
+        return match new_handle(Handle { kind: H_ROFILE, owner: badge, off: off as u64, len: len as u64, ino: 0, write: false, append: false }) {
             Some(x) => [kura_abi.OK, x, len as u64, kfs.T_FILE]
             None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
         }
     }
-    // /data
+    // /data（/data/audit は追記専用：切詰めはできない）
+    if area == AREA_AUDIT && flags & kura_abi.FS_O_TRUNC != 0 { return [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
     let mut ino = kfs.lookup(rel)
     if ino == 0 {
         if flags & kura_abi.FS_O_CREATE == 0 { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
@@ -218,7 +234,7 @@ fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
         kfs.truncate(ino, 0);
         kfs.sync();
     }
-    match new_handle(Handle { kind: if t == kfs.T_DIR { H_DIR } else { H_FILE }, owner: badge, off: 0, len: 0, ino: ino, write: write }) {
+    match new_handle(Handle { kind: if t == kfs.T_DIR { H_DIR } else { H_FILE }, owner: badge, off: 0, len: 0, ino: ino, write: write, append: area == AREA_AUDIT }) {
         Some(x) => [kura_abi.OK, x, kfs.isize(ino), t]
         None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
     }
@@ -264,7 +280,9 @@ extern "C" fn _start(info: u64) -> ! {
             kura_abi.FS_WRITE => {
                 let x = r.mr(0)
                 if badge & kura_abi.FS_BADGE_WRITE == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
-                else if !owned(x, badge) || h(x).kind != H_FILE || !h(x).write { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                else if !owned(x, badge) || h(x).kind != H_FILE || !h(x).write { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+                // 監査ログは末尾への追記だけ（書き換え・穴あけはできない）
+                else if h(x).append && r.mr(1) != kfs.isize(h(x).ino) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
                     let n = if r.mr(2) > sys.BYTES_MAX { sys.BYTES_MAX } else { r.mr(2) }
                     let (e, w) = kfs.write_at(h(x).ino, r.mr(1), n)
                     kfs.sync();
@@ -330,7 +348,8 @@ extern "C" fn _start(info: u64) -> ! {
             }
             kura_abi.FS_TRUNCATE => {
                 let x = r.mr(0)
-                if !owned(x, badge) || h(x).kind != H_FILE || !h(x).write { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                if !owned(x, badge) || h(x).kind != H_FILE || !h(x).write { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+                else if h(x).append { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
                     let e = kfs.truncate(h(x).ino, r.mr(1))
                     kfs.sync();
                     [e, 0, 0, 0]
@@ -339,7 +358,10 @@ extern "C" fn _start(info: u64) -> ! {
             kura_abi.FS_UNLINK | kura_abi.FS_MKDIR => {
                 let mut norm: [256]u8 = [0; 256]
                 let (e, area, s, k) = resolve(badge, 0, r.mr(0), true, &mut norm)
-                if e != kura_abi.OK { [e, 0, 0, 0] } else if area != AREA_DATA { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else if label == kura_abi.FS_MKDIR {
+                if e != kura_abi.OK { [e, 0, 0, 0] } else if area != AREA_DATA && area != AREA_AUDIT { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                // 監査ログで消せるのは古いセグメント（ファイル）だけ
+                else if area == AREA_AUDIT && label == kura_abi.FS_UNLINK && (r.mr(1) == 1 || k - s <= 5) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                else if label == kura_abi.FS_MKDIR {
                     let (ce, _) = kfs.create(&norm[s..k], kfs.T_DIR)
                     [ce, 0, 0, 0]
                 } else {

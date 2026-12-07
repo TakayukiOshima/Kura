@@ -44,6 +44,8 @@ const CAP_BLK_CRASH: u64 = server.S_POLICY_CAPS + 13
 const CAP_TPM: u64 = server.S_POLICY_CAPS + 14
 /// ネットドライバに偽の MSI を出させる（SR-03 の割込みの再マップの試験用、badge 16）
 const CAP_VNET_MSI: u64 = server.S_POLICY_CAPS + 15
+/// /data/audit の読み書き（FS_DIR_AUDIT、追記専用の試験 A-4 用）：/srv/www の読取と同じ送信権（badge 0x3009）
+const CAP_FS_AUDIT: u64 = CAP_FS
 /// root task から見たブロックサーバの番号（policy.toml の順）
 const BLK_ID: u64 = 7
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
@@ -509,6 +511,7 @@ extern "C" fn _start(info: u64) -> ! {
 
     key_memory_tests()
     tpm_tests()
+    audit_tests()
 
     // T-13（NUMA）：2 ノード以上のとき、自分のメモリ（root task が配った Untyped）が自分のコアのノードにある
     let inf = server.info()
@@ -525,6 +528,8 @@ extern "C" fn _start(info: u64) -> ! {
         result("T-13", inf.mem_node == inf.node, "server memory is allocated on the node of its core")
     }
 
+    // 停止の前に監査ログを書き切らせる（書込みの途中で止めると、ホストのディスクの検査が中途半端なブロックを見る）
+    sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_SYNC, 0, [0; 4]);
     // SAFETY: 単一スレッド
     let fails = unsafe { FAILS }
     if fails == 0 {
@@ -619,6 +624,106 @@ fn tpm_tests() {
     io.puts("\n")
     result("TPM-3", a.mr(0) == kura_abi.E_PERMISSION_DENIED && c.mr(0) == kura_abi.OK && c.mr(2) == 0 && c.mr(1) > 0,
            "only the block server may advance the disk counter; the counter has been used by commits")
+}
+
+/// 監査ログの記録を読む → （エラー、通し番号、起動の番号、送り手、種別、内容 a）
+fn audit_rec(seq: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let r = sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_READ, 1, [seq, 0, 0, 0])
+    if r.mr(0) != kura_abi.OK || r.mr(1) != kura_abi.AUDIT_REC_SIZE { return (r.mr(0), 0, 0, 0, 0, 0) }
+    let mut w: [7]u64 = [0; 7]
+    let mut i: u64 = 0
+    while i < 56 { w[(i / 8) as usize] |= (sys.get_byte(i) as u64) << (8 * (i % 8)); i += 1 }
+    (kura_abi.OK, w[0], w[1], w[3], w[4], w[5])
+}
+
+/// 改名（2 つのパスを IPC バッファに続けて置く）
+fn fs_rename(cap: u64, from: &str, to: &str) -> u64 {
+    let a = from.as_bytes()
+    let b = to.as_bytes()
+    let mut p: [128]u8 = [0; 128]
+    let mut i: usize = 0
+    while i < a.len() { p[i] = a[i]; i += 1 }
+    let mut k: usize = 0
+    while k < b.len() { p[i] = b[k]; i += 1; k += 1 }
+    sys.put_bytes(&p[0..i])
+    sys.call(cap, kura_abi.FS_RENAME, sys.words_for(i as u64), [a.len() as u64, b.len() as u64, 0, 0]).mr(0)
+}
+
+/// 監査ログの試験（FR-27）：/data/audit への永続化、ハッシュ鎖の検証、他の相手からの保護、追記専用
+fn audit_tests() {
+    // A-1：監査サーバがディスクのログを継いでいる（起動の番号は 1 回目の起動で 1、test-persist の 2 回目で 2）
+    let mut st = sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_STATUS, 0, [0; 4])
+    let t0 = sys.time_ns()
+    while st.mr(2) == 0 && sys.time_ns() - t0 < 10_000_000_000 {
+        busy_ns(50_000_000)
+        st = sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_STATUS, 0, [0; 4])
+    }
+    let boot = st.mr(2)
+    io.puts("KTEST: A-1 audit log boot ")
+    io.dec(boot)
+    io.puts(", next record ")
+    io.dec(st.mr(1))
+    io.puts(", on disk ")
+    io.dec(st.mr(3))
+    io.puts("\n")
+    result("A-1", st.mr(0) == kura_abi.OK && boot >= 1 && st.mr(1) > 0, "the audit log is persisted on /data/audit and continues the hash chain")
+
+    // A-2：自分の出来事を記録させ、その記録を読み返す。書きためた分をディスクへ出してハッシュ鎖をすべて検証する
+    let mark: u64 = 0xA27_0000 + boot
+    sys.send(CAP_AUDIT_Q, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PROCESS_START, mark, 0, 0]);
+    let next = sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_STATUS, 0, [0; 4]).mr(1)
+    let mut found = false
+    let mut s = next
+    while s > 0 && next - s < 32 && !found {
+        s -= 1
+        let (e, seq, b, src, kind, a) = audit_rec(s)
+        if e == kura_abi.OK && seq == s && b == boot && src == 0x10063 && kind == kura_abi.AUD_PROCESS_START && a == mark { found = true }
+    }
+    let v = sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_VERIFY, 0, [0; 4])
+    let st2 = sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_STATUS, 0, [0; 4])
+    io.puts("KTEST: A-2 verified ")
+    io.dec(v.mr(1))
+    io.puts(" record(s) on disk, seq ")
+    io.dec(v.mr(2))
+    io.puts("..")
+    io.dec(v.mr(3))
+    io.puts("\n")
+    result("A-2", found && v.mr(0) == kura_abi.OK && v.mr(1) > 0 && v.mr(3) == st2.mr(3) && st2.mr(3) > s,
+           "an event is recorded with sequence number, boot and sender, written to disk, and the whole hash chain verifies")
+
+    // A-3：/data の読み書きの権限（FS_DIR_DATA）では /data/audit に触れない（一覧・作成・改名での持ち込み・削除）
+    let d1 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/audit", kura_abi.FS_O_DIR).mr(0)
+    let d2 = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/k/../audit/x.log", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE).mr(0)
+    let d3 = fs_rename(CAP_FS_DATA, "/data/ktest.bin", "/data/audit/k.log")
+    let d4 = fsd(CAP_FS_DATA, kura_abi.FS_UNLINK, "/data/audit", 1).mr(0)
+    let pd = kura_abi.E_PERMISSION_DENIED
+    result("A-3", d1 == pd && d2 == pd && d3 == pd && d4 == pd, "a client with /data access cannot read, create, rename into or remove /data/audit")
+
+    // A-4：/data/audit は追記専用：末尾以外への書込み・切詰め・O_TRUNC・改名・ディレクトリの削除は拒まれる
+    let dh = fsd(CAP_FS_AUDIT, kura_abi.FS_OPEN, "/data/audit", kura_abi.FS_O_DIR)
+    let ent = sys.call(CAP_FS_AUDIT, kura_abi.FS_READDIR, 4, [0, dh.mr(1), 0, 0])
+    let mut name: [64]u8 = [0; 64]
+    let pre = "/data/audit/".as_bytes()
+    let mut n: usize = 0
+    while n < pre.len() { name[n] = pre[n]; n += 1 }
+    let mut k: u64 = 0
+    while ent.mr(0) == kura_abi.OK && k < ent.mr(1) && k < 40 { name[n] = sys.get_byte(k); n += 1; k += 1 }
+    sys.call(CAP_FS_AUDIT, kura_abi.FS_CLOSE, 1, [dh.mr(1), 0, 0, 0]);
+    // SAFETY: name[0..n] は ASCII（セグメントの名前）
+    let seg = unsafe { std.intrinsics.str_from_utf8_unchecked(&name[0..n]) }
+    let o = fsd(CAP_FS_AUDIT, kura_abi.FS_OPEN, seg, kura_abi.FS_O_WRITE)
+    sys.put_bytes(&[0x58])
+    let w0 = sys.call(CAP_FS_AUDIT, kura_abi.FS_WRITE, sys.words_for(1), [o.mr(1), 0, 1, 0])
+    let tr = sys.call(CAP_FS_AUDIT, kura_abi.FS_TRUNCATE, 2, [o.mr(1), 0, 0, 0]).mr(0)
+    let st3 = sys.call(CAP_FS_AUDIT, kura_abi.FS_STAT, 1, [o.mr(1), 0, 0, 0])
+    sys.call(CAP_FS_AUDIT, kura_abi.FS_CLOSE, 1, [o.mr(1), 0, 0, 0]);
+    let ot = fsd(CAP_FS_AUDIT, kura_abi.FS_OPEN, seg, kura_abi.FS_O_WRITE | kura_abi.FS_O_TRUNC).mr(0)
+    let rn = fs_rename(CAP_FS_AUDIT, seg, "/data/audit/moved.log")
+    let rd = fsd(CAP_FS_AUDIT, kura_abi.FS_UNLINK, "/data/audit", 1).mr(0)
+    let v2 = sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_VERIFY, 0, [0; 4])
+    result("A-4", ent.mr(0) == kura_abi.OK && o.mr(0) == kura_abi.OK && w0.mr(0) == pd && w0.mr(1) == 0 && tr == pd && st3.mr(1) == o.mr(2)
+           && ot == pd && rn == pd && rd == pd && v2.mr(0) == kura_abi.OK,
+           "the audit log is append-only: overwriting, truncating, renaming and removing the directory are refused; the chain still verifies")
 }
 
 fn fsd(cap: u64, label: u64, path: &str, mr1: u64) -> sys.Regs {
