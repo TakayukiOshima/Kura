@@ -1,8 +1,9 @@
 //! IOMMU（Intel VT-d）の DMA の再マップ（SR-03、詳細設計書 3.1 の IOSpace）。
-//! 起動時に ACPI の DMAR から再マップ装置を見つけ、ルート表とバス 0 のコンテキスト表を作って変換を有効にする。
+//! 起動時に ACPI の DMAR から再マップ装置を見つけ、空のルート表を作って変換を有効にする。
 //! この時点ではどのデバイスにもコンテキストがないので、すべてのデバイスの DMA は拒否される（既定で全拒否）。
-//! IOSpace をデバイス（バス・デバイス・機能番号）に割り当てると、そのデバイスのコンテキストが IOSpace の第 2 段の
-//! ページテーブルを指す。IOSpace のアドレス空間（IOVA）は先頭 2 MiB（4 KiB のページ 512 枚）。
+//! IOSpace をデバイス（送信元の番号 = バス・デバイス・機能番号の 16 ビット）に割り当てると、そのバスのコンテキスト表
+//! （初めてならカーネルの表の置き場から 1 枚取ってルート表につなぐ）のそのデバイスの項目が IOSpace の第 2 段の
+//! ページテーブルを指す。コンテキスト表を持てるバスは MAX_BUSES 本まで。IOSpace のアドレス空間（IOVA）は先頭 2 MiB（4 KiB のページ 512 枚）。
 //!
 //! 割込みの再マップ（装置が対応していれば）：デバイスの MSI は割込み再マップ表（IRT、256 項目）の番号だけを持つ「再マップ形式」で
 //! 出させ、表の項目（ベクタ・届け先のコア・送信元のデバイスの番号）はカーネルだけが書く。互換形式（アドレスにベクタと届け先を
@@ -19,6 +20,8 @@ use kura_abi.boot.Handoff
 /// IOSpace の DMA 窓の大きさ（ページ数）
 pub const WINDOW_PAGES: u64 = 512
 pub const MAX_SPACES: usize = 16
+/// コンテキスト表を持てるバスの数（バス番号そのものは 0〜255 のどれでもよい）
+pub const MAX_BUSES: usize = 16
 
 // 再マップ装置のレジスタ
 const R_CAP: u64 = 0x08
@@ -54,11 +57,13 @@ static mut LEVELS: u64 = 3
 static mut KPHYS: u64 = 0
 static mut KVIRT: u64 = 0
 
-/// ルート表（バスごとに 16 バイト）とバス 0 のコンテキスト表（デバイス・機能ごとに 16 バイト）
+/// ルート表（バスごとに 16 バイト）と、コンテキスト表の置き場（1 枚 4 KiB = デバイス・機能ごとに 16 バイト、MAX_BUSES 枚）。
+/// CTX_BUS[k] は表 k を使っているバスの番号 + 1（0 なら空き）
 @align(4096)
 static mut ROOT_TBL: [512]u64 = [0; 512]
 @align(4096)
-static mut CTX0: [512]u64 = [0; 512]
+static mut CTX: [8192]u64 = [0; 8192]
+static mut CTX_BUS: [16]u64 = [0; 16]
 
 /// 割込み再マップ表（16 バイト × 256）と無効化キュー（16 バイト × 256）、待ちの記述子が書く状態
 @align(4096)
@@ -205,9 +210,9 @@ pub fn init(h: &Handoff) -> bool {
         ECAPV = r64(R_ECAP)
         let sagaw = (CAPV >> 8) & 0x1F
         if sagaw & 2 != 0 { LEVELS = 3 } else if sagaw & 4 != 0 { LEVELS = 4 } else { return false }
-        // ルート表：バス 0 だけがコンテキスト表を持つ（他のバスのデバイスの DMA はすべて拒否）
-        ROOT_TBL[0] = kpa(&CTX0 as *const [512]u64 as u64) | 1
-        ROOT_TBL[1] = 0
+        // ルート表は空：コンテキスト表は、そのバスのデバイスに初めて IOSpace を割り当てるときにつなぐ
+        let mut k: usize = 0
+        while k < 512 { ROOT_TBL[k] = 0; k += 1 }
     }
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     w64(R_RTADDR, kpa(unsafe { &ROOT_TBL } as *const [512]u64 as u64))
@@ -254,7 +259,7 @@ fn init_ir() -> bool {
     true
 }
 
-/// 割込み再マップ表の項目を作る：送信元 sid（バス 0 なら devfn）のデバイスだけが、ベクタ vector を
+/// 割込み再マップ表の項目を作る：送信元 sid（バス << 8 | デバイス << 3 | 機能）のデバイスだけが、ベクタ vector を
 /// APIC ID apic のコアに届けられる。同じ送信元・ベクタの項目があればそれを使い直す。戻り値は項目の番号
 pub fn irte_bind(sid: u64, vector: u64, apic: u64) -> Option[u64] {
     if !ir_on() || vector < 0x30 || vector > 0xEF || sid > 0xFFFF || apic > 0xFF { return None }
@@ -301,15 +306,39 @@ pub fn irte_clear(sid: u64) {
 /// 項目 idx を指す再マップ形式の MSI のアドレス：0xFEE が 31:20、handle[14:0] が 19:5、形式の印（bit 4）、SHV = 0、handle[15] が bit 2
 pub fn msi_addr(idx: u64) -> u64 { 0xFEE0_0000 | ((idx & 0x7FFF) << 5) | (1 << 4) | (((idx >> 15) & 1) << 2) }
 
-/// IOSpace（物理アドレス sp、16 KiB：4 枚の表）をバス 0 のデバイス devfn に割り当てる。戻り値は番号（失敗なら None）
-pub fn assign(sp: u64, devfn: u64) -> Option[u64] {
-    if !on() || devfn > 255 { return None }
+/// バス bus のコンテキスト表の、表の置き場の中の番号（なければ、create なら空きの表を 0 で埋めてルート表につなぐ）
+fn ctx_table(bus: u64, create: bool) -> Option[usize] {
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     unsafe {
-        if CTX0[(devfn * 2) as usize] & 1 != 0 { return None }
+        let mut k: usize = 0
+        let mut free = MAX_BUSES
+        while k < MAX_BUSES {
+            if CTX_BUS[k] == bus + 1 { return Some(k) }
+            if CTX_BUS[k] == 0 && free == MAX_BUSES { free = k }
+            k += 1
+        }
+        if !create || free == MAX_BUSES { return None }
+        let mut i: usize = 0
+        while i < 512 { CTX[free * 512 + i] = 0; i += 1 }
+        CTX_BUS[free] = bus + 1
+        // ルート表の項目：下位 64 ビットにコンテキスト表の物理アドレスと有効の印
+        ROOT_TBL[(bus * 2 + 1) as usize] = 0
+        ROOT_TBL[(bus * 2) as usize] = kpa(&CTX[free * 512] as *const u64 as u64) | 1
+        Some(free)
+    }
+}
+
+/// IOSpace（物理アドレス sp、16 KiB：4 枚の表）をデバイス sid（バス << 8 | デバイス << 3 | 機能）に割り当てる。戻り値は番号（失敗なら None）
+pub fn assign(sp: u64, sid: u64) -> Option[u64] {
+    if !on() || sid > 0xFFFF { return None }
+    let devfn = sid & 0xFF
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
         let mut idx: usize = 0
         while idx < MAX_SPACES && SPACE_PA[idx] != 0 { idx += 1 }
         if idx == MAX_SPACES { return None }
+        match ctx_table(sid >> 8, false) { Some(k) => if CTX[k * 512 + (devfn * 2) as usize] & 1 != 0 { return None }, None => {} }
+        let t = match ctx_table(sid >> 8, true) { Some(k) => k * 512, None => return None }
         // 表をつなぐ：4 段なら 0 → 1 → 2 → 3、3 段なら 1 → 2 → 3。窓は先頭 2 MiB（表 3 の 512 項目）
         let top = if LEVELS == 4 { sp } else { sp + 4096 }
         if LEVELS == 4 { phys.wr64(sp, (sp + 4096) | 3) }
@@ -318,25 +347,44 @@ pub fn assign(sp: u64, devfn: u64) -> Option[u64] {
         SPACE_PA[idx] = sp
         // コンテキスト：上位 64 ビットに番地幅（1 = 39 ビット、2 = 48 ビット）とドメイン番号（idx + 1）、下位に表と有効の印
         let aw: u64 = if LEVELS == 4 { 2 } else { 1 }
-        CTX0[(devfn * 2 + 1) as usize] = aw | (((idx as u64) + 1) << 8)
-        CTX0[(devfn * 2) as usize] = top | 1
+        CTX[t + (devfn * 2 + 1) as usize] = aw | (((idx as u64) + 1) << 8)
+        CTX[t + (devfn * 2) as usize] = top | 1
         invalidate_all()
         Some(idx as u64)
     }
 }
 
 /// 割当てを外す（IOSpace の破棄）。デバイスの DMA は再び拒否される
-pub fn unassign(idx: u64, devfn: u64) {
+pub fn unassign(idx: u64, sid: u64) {
     if !on() || idx as usize >= MAX_SPACES { return }
-    irte_clear(devfn)
+    irte_clear(sid)
     // SAFETY: ビッグカーネルロックの内側
     unsafe {
-        CTX0[(devfn * 2) as usize] = 0
-        CTX0[(devfn * 2 + 1) as usize] = 0
+        // コンテキスト表はバスにつないだまま残す（項目を消せば、そのデバイスの DMA は拒否される）
+        match ctx_table(sid >> 8, false) {
+            Some(k) => {
+                CTX[k * 512 + ((sid & 0xFF) * 2) as usize] = 0
+                CTX[k * 512 + ((sid & 0xFF) * 2 + 1) as usize] = 0
+            }
+            None => {}
+        }
         SPACE_PA[idx as usize] = 0
         SPACE_GEN[idx as usize] = (SPACE_GEN[idx as usize] + 1) & 0x7FF_FFFF
     }
     invalidate_all()
+}
+
+/// デバイス sid のコンテキストの下位 64 ビット（ルート表からたどる。なければ 0）。単体テストと診断用
+pub fn context_lo(sid: u64) -> u64 {
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        let r = ROOT_TBL[((sid >> 8) * 2) as usize]
+        if r & 1 == 0 { return 0 }
+        match ctx_table(sid >> 8, false) {
+            Some(k) => if r & !0xFFF == kpa(&CTX[k * 512] as *const u64 as u64) { CTX[k * 512 + ((sid & 0xFF) * 2) as usize] } else { 0 },
+            None => 0
+        }
+    }
 }
 
 /// 単体テスト用：装置なしで有効にする（3 段の表）

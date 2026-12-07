@@ -349,10 +349,10 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             let tc = cte(tgt).cap.dup()
             // 未割当ての IOSpace の元のケイパビリティ（Untyped の子）だけ。割当ては 1 回きり
             if tc.obj() == 0 || tc.w1 != 0 || cdt.parent_of(tgt) == 0 || cte(cdt.parent_of(tgt)).cap.typ() != kura_abi.OBJ_UNTYPED { return kura_abi.E_INVALID_ARGUMENT }
-            if a0 > 255 { return kura_abi.E_RANGE }
+            if a0 > 0xFFFF { return kura_abi.E_RANGE }
             match iommu.assign(tc.obj(), a0) {
                 Some(idx) => {
-                    cte(tgt).cap.w1 = kura_abi.IOS_BOUND | (idx << 8) | a0
+                    cte(tgt).cap.w1 = kura_abi.IOS_BOUND | (idx << 16) | a0
                     kura_abi.OK
                 }
                 None => kura_abi.E_ILLEGAL_OPERATION
@@ -379,7 +379,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             let v = cte(extra[0]).cap.w1 & 255
             // SAFETY: 同上
             let apic = unsafe { smp.APIC_IDS[a0 as usize] }
-            match iommu.irte_bind(c.w1 & 0xFF, v, apic) {
+            match iommu.irte_bind(c.w1 & 0xFFFF, v, apic) {
                 Some(idx) => {
                     ipc.set_mr(t, 0, iommu.msi_addr(idx))
                     ipc.set_mr(t, 1, 0)
@@ -403,7 +403,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             if a0 >= kura_abi.IOS_WINDOW { return kura_abi.E_RANGE }
             if a1 > 1 { return kura_abi.E_INVALID_ARGUMENT }
             if !f.has(kura_abi.R_READ) || (a1 == 1 && !f.has(kura_abi.R_WRITE)) { return kura_abi.E_PERMISSION_DENIED }
-            let idx = (c.w1 >> 8) & 0xFF
+            let idx = (c.w1 >> 16) & 0xFF
             let page = a0 >> 12
             let e = iommu.map(idx, page, f.obj(), a1 == 1)
             if e == kura_abi.OK {
@@ -415,7 +415,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_UNMAP_DMA) => {
             if c.w1 & kura_abi.IOS_BOUND == 0 { return kura_abi.E_ILLEGAL_OPERATION }
             if a0 >= kura_abi.IOS_WINDOW { return kura_abi.E_RANGE }
-            let idx = (c.w1 >> 8) & 0xFF
+            let idx = (c.w1 >> 16) & 0xFF
             // ページに入っている物理アドレスを外す（Frame の側のマップ情報は Frame の Unmap で消える）
             let sp = c.obj()
             let e = phys.rd64(sp + 12288 + (a0 >> 12) * 8)
