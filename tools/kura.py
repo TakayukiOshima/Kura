@@ -1133,7 +1133,10 @@ def stage_loader_update(files, efi, version, corrupt=False):
 def main():
     global MEMDUMP
     cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
-    if cmd == "build":
+    if cmd == "key":
+        # 開発用の署名の鍵（なければ作る）と、ブートローダに埋め込む公開鍵 boot/src/pubkey.tsr を用意するだけ
+        key()
+    elif cmd == "build":
         build()
     elif cmd == "run":
         build()
