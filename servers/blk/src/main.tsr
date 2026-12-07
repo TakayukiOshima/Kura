@@ -369,14 +369,30 @@ fn japply(n: usize) -> bool {
     ok
 }
 
-/// 書かれた論理ブロックを暗号化し、メタデータ・一覧・ヘッダと一緒にジャーナル経由で書く
-fn commit() -> bool {
+/// 確定の途中の状態：0 なし、1 ジャーナルをまだ書けていない（確定していない）、2 確定したが元の位置へまだ書けていない。
+/// 装置の書込みが失敗したら、その段から次の要求のときにやり直す（JBUF・メタデータのキャッシュ・一覧はそのまま持つ）
+static mut PEND: u64 = 0
+
+/// 書く論理ブロックのメタデータのブロックを先に全部キャッシュに載せる（読めなければ何も変えずに false）。
+/// 1 つのトランザクションのメタデータのブロックは MAX_TX 以下で、キャッシュ（NMC）に収まる
+fn prepare_meta() -> bool {
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     let n = unsafe { NST }
-    if n == 0 { return true }
+    let mut i: usize = 0
+    while i < n {
+        // SAFETY: 同上
+        if meta_slot(unsafe { ST_BLK[i] } / META_PER).is_none() { return false }
+        i += 1
+    }
+    true
+}
+
+/// 書かれた論理ブロックを暗号化し、メタデータ・一覧・ヘッダと一緒にジャーナルの作業領域（JBUF）に並べる
+fn prepare() {
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    let n = unsafe { NST }
+    // SAFETY: 同上
     unsafe { NJ = 0 }
-    let mut ok = true
     let mut i: usize = 0
     while i < n {
         // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
@@ -388,7 +404,8 @@ fn commit() -> bool {
             while k < 4096 { WORK[k] = STAGE[i * 4096 + k]; k += 1 }
             chacha20.xor(enc(), 1, &nonce(l, GEN), &mut WORK)
             let t = tag_of(l, GEN, &WORK)
-            if !meta_set(l, GEN, &t) { ok = false }
+            // prepare_meta で載せてあるので失敗しない
+            meta_set(l, GEN, &t);
             jadd(DATA_START + l, &WORK)
         }
         i += 1
@@ -424,62 +441,100 @@ fn commit() -> bool {
         if TPM_ON { DCNT = TCNT + 1 }
         header_block(&mut WORK)
         jadd(0, &WORK)
+        NST = 0
     }
+}
+
+/// 1. 中身をジャーナルへ書いて Flush し、2. コミットの記録を書いて Flush する（これでトランザクションは確定）。
+/// どこかで失敗したら、コミットの記録は書かない（書いたなら確定していない扱いでやり直す：同じ番号・同じ中身）
+fn write_journal() -> bool {
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     let nj = unsafe { NJ }
-    // 1. 中身をジャーナルへ（連続しているので 16 ブロックずつ）
     let mut e: u64 = 0
     while e < nj as u64 {
         let cnt = if nj as u64 - e > 16 { 16 } else { nj as u64 - e }
         // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
         let src = unsafe { &JBUF as *const [409600]u8 as u64 } + e * 4096
-        if !pwrite_raw(J_START + 1 + e, src, cnt) { ok = false }
+        if !pwrite_raw(J_START + 1 + e, src, cnt) { return false }
         e += cnt
     }
-    pflush();
-    // 2. コミットの記録（これを書いた時点でトランザクションは確定）
+    if !pflush() { return false }
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     let seq = unsafe { JSEQ + 1 }
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe { jheader(nj, seq, &mut WORK) }
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
-    if !pwrite(J_START, unsafe { &WORK }) { ok = false }
-    pflush();
+    if !pwrite(J_START, unsafe { &WORK }) || !pflush() { return false }
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe { JSEQ = seq }
+    true
+}
+
+/// 3. 元の位置へ書いて Flush し、4. ジャーナルを空にして Flush する。
+/// 空にしたことを Flush しないと、次のトランザクションがジャーナルの中身を上書きした後の電源断で、装置が空にする書込みだけを
+/// 失い、古いコミットの記録が書き換わった中身を指して、起動時の書き直しが失敗する（ディスクが使えなくなる。covfuzz で見つけた）
+fn apply_journal() -> bool {
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
-    if unsafe { CRASH_AFTER_JOURNAL } {
-        io.puts("blk: test: crashing after the journal commit record, before writing in place\n")
-        // SAFETY: 意図的に未マップのアドレスへ書き、ページフォールトを起こす（root task が再起動する）
-        unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
-    }
-    // 3. 元の位置へ書き、4. ジャーナルを空にする
-    if !japply(nj) { ok = false }
-    pflush();
+    if !japply(unsafe { NJ }) || !pflush() { return false }
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
-    unsafe { jheader(0, seq, &mut WORK) }
+    unsafe { jheader(0, JSEQ, &mut WORK) }
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
-    if !pwrite(J_START, unsafe { &WORK }) { ok = false }
+    if !pwrite(J_START, unsafe { &WORK }) || !pflush() { return false }
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         let mut s: usize = 0
         while s < NMC { MC_DIRTY[s] = false; s += 1 }
         let mut b: usize = 0
         while b < MAX_HL as usize { HL_DIRTY[b] = false; b += 1 }
-        NST = 0
-        COMMITS += 1
+        NJ = 0
     }
-    // 5. TPM のカウンタを進める（これでヘッダの値と同じになる）
+    true
+}
+
+/// 途中で止まっている確定を進める。済めば true
+fn settle() -> bool {
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
-        if TPM_ON && TCNT < DCNT {
-            match tpm_advance() {
-                Some(v) => TCNT = v,
-                None => { io.puts("blk: TPM counter could not be advanced\n"); ok = false }
+        if PEND == 1 {
+            if !write_journal() { return false }
+            PEND = 2
+            if CRASH_AFTER_JOURNAL {
+                io.puts("blk: test: crashing after the journal commit record, before writing in place\n")
+                // SAFETY: 意図的に未マップのアドレスへ書き、ページフォールトを起こす（root task が再起動する）
+                std.intrinsics.volatile_store(8 as *mut u64, 1)
+            }
+        }
+        if PEND == 2 {
+            if !apply_journal() { return false }
+            PEND = 0
+            // 5. TPM のカウンタを進める（これでヘッダの値と同じになる）
+            if TPM_ON && TCNT < DCNT {
+                match tpm_advance() {
+                    Some(v) => TCNT = v,
+                    None => { io.puts("blk: TPM counter could not be advanced\n"); return false }
+                }
             }
         }
     }
-    ok
+    true
+}
+
+/// 書かれた論理ブロックを確定する。確定した（ジャーナルのコミットの記録まで書けた）なら true。
+/// 元の位置への書込みが失敗しても確定はしている（次の要求のとき・次の起動でやり直す）
+fn commit() -> bool {
+    if !settle() { return false }
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    if unsafe { NST } == 0 { return true }
+    // メタデータが読めなければ何も変えずに失敗する（書いた中身は STAGE に残り、次の確定でやり直す）
+    if !prepare_meta() { return false }
+    prepare()
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe { PEND = 1; COMMITS += 1 }
+    if !settle() {
+        // SAFETY: 同上
+        return unsafe { PEND } == 2 && unsafe { !CRASH_AFTER_JOURNAL }
+    }
+    true
 }
 
 /// 論理ブロック l を書く（平文は p から 4 KiB）
@@ -521,6 +576,26 @@ fn read_block(l: u64, dst: u64) -> bool {
         }
     }
     let (gen, t) = match meta_get(l) { Some(x) => x, None => return false }
+    // 確定したが元の位置へまだ書けていないブロックは、ジャーナルの作業領域から読む
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        if PEND != 0 && gen != 0 {
+            let mut e: usize = 0
+            while e < NJ {
+                if J_PHYS[e] == DATA_START + l {
+                    let mut k: usize = 0
+                    while k < 4096 { WORK[k] = JBUF[e * 4096 + k]; k += 1 }
+                    if !same32(&tag_of(l, gen, &WORK), &t) { integrity_error(l, "pending block does not match its tag"); return false }
+                    chacha20.xor(enc(), 1, &nonce(l, gen), &mut WORK)
+                    k = 0
+                    // SAFETY: dst は共有のデータ領域の中の 4 KiB
+                    while k < 4096 { *((dst + k as u64) as *mut u8) = WORK[k]; k += 1 }
+                    return true
+                }
+                e += 1
+            }
+        }
+    }
     if gen == 0 {
         // まだ書いていないブロックは 0
         let mut k: u64 = 0
@@ -666,8 +741,16 @@ fn mount() -> bool {
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         if !pread(0, &mut WORK) { return false }
-        if le64(&WORK, 0) != MAGIC || le64(&WORK, 16) != p {
+        // まだ使っていない（ヘッダのブロックが全部 0 の）ディスクだけを作る。ヘッダが壊れた・書き換えられた・大きさの違う
+        // ディスクを作り直すと、データを黙って消してしまう（ヘッダの 1 バイトを変えるだけで全部消せる。covfuzz で見つけた）
+        let mut blank = true
+        let mut z: usize = 0
+        while z < 4096 { if WORK[z] != 0 { blank = false }; z += 1 }
+        if blank {
             if !format() { return false }
+        } else if le64(&WORK, 0) != MAGIC || le64(&WORK, 16) != p {
+            integrity_error(0, "the disk header is not a Kura block device header for this disk size (damaged or modified); refusing to format it")
+            return false
         } else if le64(&WORK, 8) != HDR_VERSION {
             io.puts("blk: disk header version ")
             io.dec(le64(&WORK, 8))

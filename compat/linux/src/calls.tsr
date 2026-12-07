@@ -1202,8 +1202,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             if a[1] == 0x5421 && st.valid(i0) && mem.ok(a[2], 4, false) { fd(a[0]).nonblock = mem.r32(a[2]) != 0; 0 } else { -ENOTTY }
         }
         17 => {
-            // pread64
-            if !st.valid(i0) || fd(a[0]).kind != F_FILE { -ESPIPE } else if !mem.ok(a[1], a[2], true) { -EFAULT } else { fs_read_into(fd(a[0]).id, a[3], a[1], a[2]) }
+            // pread64（負の位置は EINVAL。位置はアプリの値で、足すと桁あふれしうる。ファジングで見つけた）
+            if !st.valid(i0) || fd(a[0]).kind != F_FILE { -ESPIPE } else if (a[3] as i64) < 0 { -EINVAL } else if !mem.ok(a[1], a[2], true) { -EFAULT } else { fs_read_into(fd(a[0]).id, a[3], a[1], a[2]) }
         }
         19 | 20 => {
             // readv / writev
@@ -1267,7 +1267,10 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             // sendfile(out, in, offset*, count)
             let o = i0
             let inn = a[1] as i64
-            if !st.valid(o) || !st.valid(inn) || fd(a[1]).kind != F_FILE { -EBADF } else {
+            if !st.valid(o) || !st.valid(inn) || fd(a[1]).kind != F_FILE { -EBADF }
+            // 送り先は TCP の接続だけ（ほかの種類の fd の id をネットワークサーバのソケットの番号として送ると、
+            // 同じアプリの別のソケットへ流れてしまう。ファジングで見つけた）
+            else if fd(a[0]).kind != F_STREAM { -EINVAL } else {
                 let mut pos = if a[2] != 0 && mem.ok(a[2], 8, true) { mem.r64(a[2]) } else { fd(a[1]).pos }
                 let mut left = a[3]
                 let mut total: i64 = 0
@@ -1829,7 +1832,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         295 | 296 => {
             // preadv / pwritev（位置 a[3]）
             let cnt = a[2]
-            if !st.valid(i0) || fd(a[0]).kind != F_FILE { -ESPIPE } else if cnt > 64 || !mem.ok(a[1], cnt * 16, false) { -EFAULT } else {
+            if !st.valid(i0) || fd(a[0]).kind != F_FILE { -ESPIPE } else if (a[3] as i64) < 0 { -EINVAL } else if cnt > 64 || !mem.ok(a[1], cnt * 16, false) { -EFAULT } else {
                 let mut total: i64 = 0
                 let mut k: u64 = 0
                 let mut pos = a[3]
@@ -1970,8 +1973,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         229 => write_ts(a[1], 1)
         217 => getdents(i0, a[1], a[2])
         18 => {
-            // pwrite64
-            if !st.valid(i0) || fd(a[0]).kind != F_FILE { -ESPIPE } else if fd(a[0]).oflags & 1 == 0 { -EBADF } else if !mem.ok(a[1], a[2], false) { -EFAULT } else {
+            // pwrite64（負の位置は EINVAL）
+            if !st.valid(i0) || fd(a[0]).kind != F_FILE { -ESPIPE } else if (a[3] as i64) < 0 { -EINVAL } else if fd(a[0]).oflags & 1 == 0 { -EBADF } else if !mem.ok(a[1], a[2], false) { -EFAULT } else {
                 let w = fs_write_from(fd(a[0]).id, a[3], a[1], a[2])
                 if w > 0 && a[3] + w as u64 > fd(a[0]).size { fd(a[0]).size = a[3] + w as u64 }
                 w
@@ -2069,10 +2072,12 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 while done < a[1] {
                     let want = if a[1] - done > 256 { 256 } else { a[1] - done }
                     let r = sys.call(CAP_KEYS, kura_abi.KEYS_RANDOM, 1, [want, 0, 0, 0])
-                    if r.mr(0) != kura_abi.OK { break }
+                    // 返ってきた長さは頼んだ分までに抑え、0 なら止める（返事が壊れていても、範囲外へ書かず、回り続けない。ファジングで見つけた）
+                    let got = if r.mr(1) > want { want } else { r.mr(1) }
+                    if r.mr(0) != kura_abi.OK || got == 0 { break }
                     let mut q: u64 = 0
-                    while q < r.mr(1) { mem.w8(a[0] + done + q, sys.get_byte(q)); q += 1 }
-                    done += r.mr(1)
+                    while q < got { mem.w8(a[0] + done + q, sys.get_byte(q)); q += 1 }
+                    done += got
                 }
                 done as i64
             }

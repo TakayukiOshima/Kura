@@ -1,0 +1,335 @@
+//! カーネルのファジングの被験物（tools/covfuzz.py の kernel、NR-03）。ホスト上で、本物の syscall の入口（kura_syscall）に
+//! 入力から作ったレジスタを渡す。静的な領域を物理メモリに見立て、root の CNode（256 スロット）に Untyped・Endpoint・
+//! Notification・Reply・スレッド 3 つ（TCB・SchedContext・VSpace・IPC バッファ）を置いてから始める。
+//! 1 回の syscall ごとに、CDT・待ち行列・スレッドの状態・オブジェクトの重なりの不変条件を確かめ、破れたら assert で止まる。
+//!
+//! 入力は 20 バイトの記録の並び（tools/covfuzz.py の kernel_seeds が作る形）
+//!   0  種類（下位 3 ビット：0〜5 syscall、6 時間の経過、7 IPC バッファの中身と syscall）。0x80 なら cptr を 64 ビットの値に、
+//!      0x40 なら IPC バッファの追加のケイパビリティの cptr（18・19・その和）と受け取り先（CNode・19 番）も書く
+//!   1  スレッドの選択          2  syscall の番号の選択     3  cptr（スロット番号）
+//!   4,5 label（5 の 0x80 なら生の値、そうでなければ表から）   6 長さ   7 追加のケイパビリティの数
+//!   8〜15 MR0〜MR3（各 2 バイト。0xFF00 以上は大きな値の表）   16 Reply の cptr   17 期限   18,19 IPC バッファの語（7 なら MR4〜）
+//!
+//! tools/covfuzz.py は IR の KF_INPUT・KF_LEN・kfuzz_entry を外から見える名前に変え、C のファザから呼ぶ。
+//! `tsr test` で動かすと（入力なし）、初めの状態の不変条件を確かめる単体テストになる。
+
+use kura_kernel.mm.phys
+use kura_kernel.object.types
+use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.cdt
+use kura_kernel.object.cspace
+use kura_kernel.object.cnode
+use kura_kernel.object.untyped
+use kura_kernel.ipc.ipc
+use kura_kernel.sched.sched
+use kura_kernel.arch.iommu
+use kura_kernel.syscall
+use kura_abi
+
+@align(4096)
+static mut KF_ARENA: [8388608]u8 = [0; 8388608]
+pub static mut KF_INPUT: [16384]u8 = [0; 16384]
+pub static mut KF_LEN: u64 = 0
+static mut NOW: u64 = 1_000_000
+
+const CNP: u64 = 0x1000
+const NS: u64 = 256
+const UTP: u64 = 0x40_0000
+const IPCBUF_VA: u64 = 0x1000_0000
+
+fn sl(i: u64) -> u64 { CNP + 32 * i }
+
+fn setup() -> Cap {
+    // SAFETY: 被験物は単一スレッド
+    unsafe {
+        phys.PHYS_OFFSET = &KF_ARENA as *const [8388608]u8 as u64
+        sched.TSC_HZ = 1_000_000_000
+    }
+    iommu.enable_for_test()
+    phys.zero(CNP, NS * 32)
+    let cn = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 8, CNP, cspace.cnode_w1(56, 0))
+    cte(sl(0)).cap = untyped.untyped_cap(UTP, 22, false)
+    cdt.init_root(sl(0))
+    cte(sl(1)).cap = cn.dup()
+    cdt.init_root(sl(1))
+    cte(sl(2)).cap = Cap.new(kura_abi.OBJ_SCHED_CONTROL, kura_abi.R_ALL, 0, 0, 0)
+    cdt.init_root(sl(2))
+    assert(untyped.retype(sl(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 3, 1) == kura_abi.OK)
+    assert(untyped.retype(sl(0), kura_abi.OBJ_NOTIFICATION, 0, &cn, 4, 1) == kura_abi.OK)
+    assert(untyped.retype(sl(0), kura_abi.OBJ_REPLY, 0, &cn, 5, 3) == kura_abi.OK)
+    let mut i: u64 = 0
+    while i < 3 {
+        assert(untyped.retype(sl(0), kura_abi.OBJ_TCB, 0, &cn, 8 + i, 1) == kura_abi.OK)
+        assert(untyped.retype(sl(0), kura_abi.OBJ_SCHED_CONTEXT, 0, &cn, 11 + i, 1) == kura_abi.OK)
+        assert(untyped.retype(sl(0), kura_abi.OBJ_VSPACE, 0, &cn, 14 + i, 1) == kura_abi.OK)
+        assert(untyped.retype(sl(0), kura_abi.OBJ_FRAME, 12, &cn, 17 + i, 1) == kura_abi.OK)
+        let tp = cte(sl(8 + i)).cap.obj()
+        let t = tcb(tp)
+        assert(cnode.copy(sl(1), types.cte_pa(&t.cspace_root), kura_abi.R_ALL, None) == kura_abi.OK)
+        assert(cnode.copy(sl(14 + i), types.cte_pa(&t.vspace_root), kura_abi.R_ALL, None) == kura_abi.OK)
+        assert(cnode.copy(sl(17 + i), types.cte_pa(&t.ipc_buffer), kura_abi.R_ALL, None) == kura_abi.OK)
+        t.ipc_buffer_vaddr = IPCBUF_VA
+        t.priority = 100
+        t.mcp = 255
+        t.affinity = 0
+        let scp = cte(sl(11 + i)).cap.obj()
+        sched.sc_configure(scp, 1_000_000_000, 1_000_000_000, 0)
+        types.sched_context(scp).tcb = tp
+        t.sched_context = scp
+        t.state = kura_abi.TS_READY
+        sched.enqueue(tp)
+        i += 1
+    }
+    cn
+}
+
+// ---------------- 不変条件 ----------------
+
+/// 生きているオブジェクト（obj を指すケイパビリティが CNode か TCB のスロットにある）
+fn live(obj: u64, typ: u64) -> bool {
+    let mut i: u64 = 0
+    while i < NS {
+        let c = &cte(sl(i)).cap
+        if c.typ() == typ && c.obj() == obj { return true }
+        i += 1
+    }
+    false
+}
+
+/// スレッドの待ち行列：前後のリンク、待っている先、状態
+fn check_queue(obj: u64, ntfn: bool) {
+    let st = phys.rd64(obj) & 3
+    let mut p = phys.rd64(obj) & !3
+    let mut prev: u64 = 0
+    let mut n: u64 = 0
+    while p != 0 {
+        assert(n < 64)
+        assert(live(p, kura_abi.OBJ_TCB))
+        let t = tcb(p)
+        assert(t.blocked_on == obj)
+        assert(t.ep_prev == prev)
+        let want = if ntfn { kura_abi.TS_BLOCKED_NOTIF } else if st == types.EP_SEND { kura_abi.TS_BLOCKED_SEND } else { kura_abi.TS_BLOCKED_RECV }
+        assert(t.state == want)
+        assert(t.in_ready == 0)
+        prev = p
+        p = t.ep_next
+        n += 1
+    }
+    assert(phys.rd64(obj + 8) == prev)
+    if prev == 0 { assert(st == 0 || ntfn) }
+}
+
+fn in_queue(obj: u64, tp: u64) -> bool {
+    let mut p = phys.rd64(obj) & !3
+    let mut n: u64 = 0
+    while p != 0 && n < 64 {
+        if p == tp { return true }
+        p = tcb(p).ep_next
+        n += 1
+    }
+    false
+}
+
+fn obj_size(c: &Cap) -> u64 {
+    let t = c.typ()
+    if t == kura_abi.OBJ_SCHED_CONTROL || t == kura_abi.OBJ_IRQ_CONTROL || t == kura_abi.OBJ_CLOCK_CONTROL || t == kura_abi.OBJ_IRQ_HANDLER { return 0 }
+    1u64 << kura_abi.object_size_bits(t, c.size_bits())
+}
+
+fn check_all() {
+    // CDT：前後のリンクと深さ（どのスロットから見ても）、根から全部たどれる
+    assert(cdt.check_list(sl(0)))
+    let mut i: u64 = 0
+    while i < NS {
+        let c = cte(sl(i))
+        if !c.cap.is_null() {
+            let nx = cdt.next_of(c)
+            if nx != 0 { assert(cdt.prev_of(cte(nx)) == sl(i)); assert(!cte(nx).cap.is_null()) }
+            let pv = cdt.prev_of(c)
+            if pv != 0 { assert(cdt.next_of(cte(pv)) == sl(i)) }
+        } else {
+            assert(c.prev == 0 && c.next == 0)
+        }
+        i += 1
+    }
+    // オブジェクト：Untyped の外へ出ない。種類の違う（または大きさの違う）生きているオブジェクトは重ならない
+    i = 0
+    while i < NS {
+        let a = &cte(sl(i)).cap
+        let sa = obj_size(a)
+        if !a.is_null() && sa != 0 && i != 0 {
+            if a.typ() != kura_abi.OBJ_CNODE || a.obj() != CNP { assert(a.obj() >= UTP && a.obj() + sa <= UTP + (1u64 << 22)) }
+            let mut j: u64 = i + 1
+            while j < NS {
+                let b = &cte(sl(j)).cap
+                let sb = obj_size(b)
+                if !b.is_null() && sb != 0 && j != 0 && a.typ() != kura_abi.OBJ_UNTYPED && b.typ() != kura_abi.OBJ_UNTYPED {
+                    let same = a.obj() == b.obj() && a.typ() == b.typ() && sa == sb
+                    if !same { assert(a.obj() + sa <= b.obj() || b.obj() + sb <= a.obj()) }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    // 待ち行列とスレッド
+    i = 0
+    while i < NS {
+        let c = &cte(sl(i)).cap
+        if c.typ() == kura_abi.OBJ_ENDPOINT { check_queue(c.obj(), false) }
+        if c.typ() == kura_abi.OBJ_NOTIFICATION {
+            check_queue(c.obj(), true)
+            let b = types.notification(c.obj()).bound_tcb
+            if b != 0 { assert(live(b, kura_abi.OBJ_TCB)); assert(tcb(b).bound_notification == c.obj()) }
+        }
+        if c.typ() == kura_abi.OBJ_REPLY {
+            let r = types.reply(c.obj())
+            if r.caller != 0 { assert(live(r.caller, kura_abi.OBJ_TCB)); assert(tcb(r.caller).state == kura_abi.TS_BLOCKED_REPLY) }
+        }
+        if c.typ() == kura_abi.OBJ_TCB {
+            let t = tcb(c.obj())
+            let s = t.state
+            if s == kura_abi.TS_BLOCKED_SEND || s == kura_abi.TS_BLOCKED_RECV || s == kura_abi.TS_BLOCKED_NOTIF {
+                assert(t.blocked_on != 0)
+                let ok = live(t.blocked_on, kura_abi.OBJ_ENDPOINT) || live(t.blocked_on, kura_abi.OBJ_NOTIFICATION)
+                assert(ok)
+                assert(in_queue(t.blocked_on, c.obj()))
+            } else if s == kura_abi.TS_BLOCKED_REPLY {
+                // 返信待ちは Reply を指す（Reply の caller がこのスレッド）。取り消された返信待ちは 0
+                if t.blocked_on != 0 { assert(live(t.blocked_on, kura_abi.OBJ_REPLY)); assert(types.reply(t.blocked_on).caller == c.obj()) }
+            } else {
+                assert(t.blocked_on == 0)
+            }
+            if t.in_ready != 0 { assert(s == kura_abi.TS_READY) }
+            if t.bound_notification != 0 { assert(live(t.bound_notification, kura_abi.OBJ_NOTIFICATION)) }
+            if t.sched_context != 0 { assert(live(t.sched_context, kura_abi.OBJ_SCHED_CONTEXT)) }
+            if t.reply != 0 { assert(live(t.reply, kura_abi.OBJ_REPLY)) }
+        }
+        i += 1
+    }
+}
+
+// ---------------- 入力 ----------------
+
+const LABELS: [24]u64 = [kura_abi.L_UNTYPED_RETYPE, kura_abi.L_CNODE_COPY, kura_abi.L_CNODE_MINT, kura_abi.L_CNODE_MOVE, kura_abi.L_CNODE_DELETE,
+    kura_abi.L_CNODE_REVOKE, kura_abi.L_TCB_CONFIGURE, kura_abi.L_TCB_SET_PRIORITY, kura_abi.L_TCB_SET_AFFINITY, kura_abi.L_TCB_WRITE_REGISTERS,
+    kura_abi.L_TCB_READ_REGISTERS, kura_abi.L_TCB_RESUME_SUSPEND, kura_abi.L_TCB_BIND_NOTIFICATION, kura_abi.L_TCB_SET_FOREIGN_ABI,
+    kura_abi.L_TCB_SET_TLS, kura_abi.L_SC_CONFIGURE, kura_abi.L_SC_BIND, kura_abi.L_FRAME_MAP, kura_abi.L_FRAME_UNMAP,
+    kura_abi.L_FRAME_GET_ADDRESS, kura_abi.L_PT_MAP, kura_abi.L_PT_UNMAP, kura_abi.L_IO_ASSIGN, kura_abi.L_IO_MAP_DMA]
+
+const NUMS: [16]u64 = [kura_abi.SYS_CALL, kura_abi.SYS_CALL, kura_abi.SYS_CALL, kura_abi.SYS_CALL, kura_abi.SYS_SEND, kura_abi.SYS_NBSEND,
+    kura_abi.SYS_RECV, kura_abi.SYS_NBRECV, kura_abi.SYS_REPLY, kura_abi.SYS_REPLY_RECV, kura_abi.SYS_YIELD, kura_abi.SYS_DEBUG_TIME,
+    kura_abi.SYS_CALL, kura_abi.SYS_RECV, 0, 9]
+
+const BIG: [8]u64 = [0xFFFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF, 0x1_0000_0000, 0xFFFF_FFFF, 0x0000_7FFF_FFFF_F000, 1u64 << 47, 0x1000_0000]
+
+fn inb(i: u64) -> u64 {
+    // SAFETY: 被験物は単一スレッド
+    unsafe { if i < KF_LEN && i < 16384 { KF_INPUT[i as usize] as u64 } else { 0 } }
+}
+fn in16(i: u64) -> u64 {
+    let v = inb(i) | (inb(i + 1) << 8)
+    if v >= 0xFF00 { BIG[(v & 7) as usize] } else { v }
+}
+
+/// ready で動けるスレッドの k 番目（いなければ 0）
+fn pick_thread(k: u64) -> u64 {
+    let mut cand: [16]u64 = [0; 16]
+    let mut n: usize = 0
+    let mut i: u64 = 0
+    while i < NS && n < 16 {
+        let c = &cte(sl(i)).cap
+        if c.typ() == kura_abi.OBJ_TCB {
+            let t = tcb(c.obj())
+            let mut dup = false
+            let mut j: usize = 0
+            while j < n { if cand[j] == c.obj() { dup = true }; j += 1 }
+            if !dup && t.state == kura_abi.TS_READY && t.cspace_root.cap.typ() == kura_abi.OBJ_CNODE && t.foreign_abi == 0 {
+                cand[n] = c.obj()
+                n += 1
+            }
+        }
+        i += 1
+    }
+    if n == 0 { 0 } else { cand[(k % n as u64) as usize] }
+}
+
+fn step(o: u64) {
+    let kind = inb(o) & 7
+    // SAFETY: 被験物は単一スレッド
+    let now = unsafe { NOW }
+    if kind == 6 {
+        // 時間の経過：期限の来た待ちを終え、予算を補充する
+        let dt = (inb(o + 1) + 1) * 100_000 * (1 + inb(o + 2))
+        // SAFETY: 同上
+        unsafe { NOW += dt }
+        ipc.expire_timeouts(0, now + dt)
+        sched.release_due(0, now + dt)
+        return
+    }
+    let tp = pick_thread(inb(o + 1))
+    if tp == 0 { return }
+    let t = tcb(tp)
+    let num = NUMS[(inb(o + 2) & 15) as usize]
+    t.ctx[ipc.RAX] = num
+    t.ctx[ipc.RDI] = if inb(o) & 0x80 != 0 { in16(o + 3) | (inb(o + 5) << 56) } else { inb(o + 3) }
+    let label = if inb(o + 5) & 0x80 != 0 { inb(o + 4) | ((inb(o + 5) & 0x7f) << 8) } else { LABELS[(inb(o + 4) % 24) as usize] }
+    let len = if inb(o + 6) & 0x80 != 0 { inb(o + 6) & 0x7f } else { inb(o + 6) % 8 }
+    t.ctx[ipc.RSI] = kura_abi.tag(label, len, inb(o + 7) & 3)
+    t.ctx[ipc.RDX] = in16(o + 8)
+    t.ctx[ipc.R8] = in16(o + 10)
+    t.ctx[ipc.R9] = in16(o + 12)
+    t.ctx[ipc.R10] = in16(o + 14)
+    t.ctx[ipc.R12] = inb(o + 16)
+    t.ctx[ipc.R13] = inb(o + 17) * 1_000_000
+    if kind == 7 {
+        let b = ipc.ipc_buffer_pa(t)
+        if b != 0 {
+            // MR4〜：スロット番号や小さな値。追加のケイパビリティの cptr もここから読まれる
+            let mut k: u64 = 4
+            while k < 12 { phys.wr64(b + 8 * k, (inb(o + 18) + k * inb(o + 19)) & 0xFF); k += 1 }
+        }
+    }
+    if inb(o) & 0x40 != 0 {
+        let b = ipc.ipc_buffer_pa(t)
+        if b != 0 {
+            // 追加のケイパビリティの cptr（3 つ）と、受け取ったケイパビリティを置く場所（CNode はスロット 1）
+            phys.wr64(b + kura_abi.IPCBUF_CAPS, inb(o + 18))
+            phys.wr64(b + kura_abi.IPCBUF_CAPS + 8, inb(o + 19))
+            phys.wr64(b + kura_abi.IPCBUF_CAPS + 16, (inb(o + 18) + inb(o + 19)) & 0xFF)
+            phys.wr64(b + kura_abi.IPCBUF_RECV_CNODE, 1)
+            phys.wr64(b + kura_abi.IPCBUF_RECV_INDEX, inb(o + 19))
+            phys.wr64(b + kura_abi.IPCBUF_RECV_DEPTH, 64)
+        }
+    }
+    // このスレッドを動いているものにして syscall の入口を呼ぶ（スケジューラの切替えと同じく ready の列から外す）
+    let c = sched.core(0)
+    if c.current != 0 && c.current != tp {
+        let cur = c.current
+        if tcb(cur).state == kura_abi.TS_READY && tcb(cur).in_ready == 0 { sched.enqueue(cur) }
+    }
+    if t.in_ready != 0 { sched.dequeue(tp) }
+    c.current = tp
+    syscall.kura_syscall()
+    let cur = sched.core(0).current
+    if cur != 0 {
+        if tcb(cur).state == kura_abi.TS_READY && tcb(cur).in_ready == 0 { sched.enqueue(cur) }
+        sched.core(0).current = 0
+    }
+}
+
+/// ファザの 1 回分（C から呼ぶ。KF_INPUT・KF_LEN は呼ぶ前に C が書く）
+@test
+fn kfuzz_entry() {
+    let _cn = setup()
+    // tsr test（入力なし）：初めの状態の不変条件だけを確かめる（syscall の入口はインラインアセンブリを含み、
+    // tsr test のビルドでは動かせない。ファザは IR のアセンブリを置き換えて動かす）
+    check_all()
+    let mut o: u64 = 0
+    // SAFETY: 同上
+    while o + 20 <= unsafe { KF_LEN } {
+        step(o)
+        check_all()
+        o += 20
+    }
+}

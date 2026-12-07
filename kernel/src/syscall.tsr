@@ -76,7 +76,7 @@ fn fastpath_target(ci: u64, tp: u64, ep: u64, now: u64) -> u64 {
 
 /// syscall の処理（entry.S から呼ばれる。レジスタは現在の TCB に保存済み）
 @export
-extern "C" fn kura_syscall() {
+pub extern "C" fn kura_syscall() {
     // IBRS をカーネルに入るたびに立てる CPU では、ここで立てる（間接分岐より前、Spectre v2）
     spec.enter_kernel()
     // ビッグカーネルロック（kura_prepare_return がユーザへ戻る直前に放す）

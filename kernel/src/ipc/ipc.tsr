@@ -244,7 +244,6 @@ pub fn send(sp: u64, ep: u64, badge: u64, flags: u8, blocking: bool, now: u64) {
         } else {
             s.ctx[RAX] = kura_abi.OK
         }
-        r.reply = r.reply
         sched.make_ready(rp, now)
         sched.core(r.affinity as u64).ipc_count += 1
         return
@@ -277,12 +276,31 @@ fn take_bound_notification(rp: u64) -> bool {
     false
 }
 
+/// 受信に使う Reply を受信側に結び付ける。Reply は 1 つの受信側・1 つの呼出しにしか使えない：
+/// - 前の呼出しにまだ返信していない（caller が残っている）なら、その呼出しを取り消し、呼出し元を IllegalOperation で再開する
+///   （そのままだと次の Call で caller が上書きされ、前の呼出し元は戻れないまま止まり、その削除が後の呼出しの返信待ちを壊す）
+/// - 別のスレッドがこの Reply で受信していたら、そちらからは外す（そちらへの Call は返信なしの Call と同じに扱う）
+fn bind_reply(rp: u64, rplp: u64, now: u64) {
+    let p = reply(rplp)
+    if p.caller != 0 {
+        let c = p.caller
+        if tcb(c).state == kura_abi.TS_BLOCKED_REPLY && tcb(c).blocked_on == rplp {
+            cancel_ipc(c)
+            tcb(c).ctx[RAX] = kura_abi.E_ILLEGAL_OPERATION
+            sched.make_ready(c, now)
+        }
+        p.caller = 0
+    }
+    if p.bound_tcb != 0 && p.bound_tcb != rp && tcb(p.bound_tcb).reply == rplp { tcb(p.bound_tcb).reply = 0 }
+    p.bound_tcb = rp
+}
+
 /// Recv / NBRecv（ep は Endpoint、rpl は Reply の物理アドレス（0 なら返信を受け付けない））
 pub fn recv(rp: u64, ep: u64, rpl: u64, blocking: bool, now: u64) {
     let r = tcb(rp)
     if take_bound_notification(rp) { return }
     r.reply = rpl
-    if rpl != 0 { reply(rpl).bound_tcb = rp }
+    if rpl != 0 { bind_reply(rp, rpl, now) }
     if q_state(ep) == types.EP_SEND {
         let sp = q_pop(ep)
         if q_head(ep) == 0 { q_set(ep, 0, 0, types.EP_IDLE) }

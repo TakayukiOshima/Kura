@@ -75,7 +75,9 @@ const SC_ORDER: [17]usize = [6, 7, 11, 12, 13, 14, 15, 16, 2, 3, 10, 9, 4, 8, 5,
 pub fn build_frame(t: u64, s: u64, regs: &mut [18]u64, saved_mask: u64) -> bool {
     let a = *st.sa(s)
     if a.flags & SA_RESTORER == 0 || a.restorer == 0 { return false }
-    // 赤ゾーン（128 バイト）を避け、ハンドラに入った時点の rsp が 16 で割って 8 余るように置く
+    // 赤ゾーン（128 バイト）を避け、ハンドラに入った時点の rsp が 16 で割って 8 余るように置く。
+    // rsp はアプリが決める（rt_sigreturn の枠で 0 にもできる）：置けないほど小さければ作れない（SIGSEGV で終わる。ファジングで見つけた）
+    if regs[1] < 128 + FRAME + 32 { return false }
     let frame = ((regs[1] - 128 - FRAME) & !15) - 8
     if !mem.ok(frame, FRAME, true) { return false }
     let mut z: u64 = 0
