@@ -60,6 +60,16 @@ pub fn invlpg(va: u64) {
     // SAFETY: TLB の1項目の無効化
     unsafe { asm("invlpg ($0)", "r,~{memory}", va) }
 }
+/// va を含むキャッシュラインをメモリへ書き戻して無効にする（非コヒーレントな装置が読む表のため）
+pub fn clflush(va: u64) {
+    // SAFETY: va はカーネルがマップしている書込み可能なアドレス。clflush は内容を変えない
+    unsafe { asm("clflush ($0)", "r,~{memory}", va) }
+}
+/// それまでのメモリ操作（clflush を含む）を、後のメモリ操作・装置のレジスタへの書込みより先に終わらせる
+pub fn mfence() {
+    // SAFETY: 順序付けの命令（副作用なし）
+    unsafe { asm("mfence", "~{memory}") }
+}
 pub fn hlt_forever() -> ! {
     loop {
         // SAFETY: 割込みを止めて停止する

@@ -11,9 +11,16 @@
 //! 付けるので、ドライバが MSI-X の表を書き換えても・デバイスに 0xFEEx_xxxx への DMA をさせても、自分に割り当てた項目以外の
 //! 割込みは起こせない。IRT の項目のキャッシュの無効化は無効化キュー（QI）でしかできないため、再マップを使うときは
 //! コンテキスト・IOTLB の無効化もキューで行う
+//!
+//! 非コヒーレントな装置（ECAP.C = 0：表をたどる読込みが CPU のキャッシュを覗かない）では、カーネルが表（ルート表・
+//! コンテキスト表・IOSpace のページテーブル・割込み再マップ表・無効化キュー）を書き換えるたびに、その範囲のキャッシュラインを
+//! clflush でメモリへ書き戻し、mfence で終わるのを待ってから装置に知らせる（無効化）。そうしないと装置はメモリに残った
+//! 古い内容（外したはずのマップ、Untyped を作り直す前の中身など）で DMA を変換してしまう。IOSpace の表は割り当てるときに
+//! 16 KiB 全体を書き戻す（retype で 0 にした内容がメモリに届いていないことがあるため）
 
 use kura_kernel.mm.phys
 use kura_kernel.arch.acpi
+use kura_kernel.arch.cpu
 use kura_kernel.console
 use kura_abi.boot.Handoff
 
@@ -52,6 +59,12 @@ static mut SIMULATED: bool = false
 static mut REG: u64 = 0
 static mut CAPV: u64 = 0
 static mut ECAPV: u64 = 0
+/// 装置の表の読込みが CPU のキャッシュと一貫しているか（ECAP.C）。false なら表を書き換えるたびにキャッシュを書き戻す
+static mut COHERENT: bool = true
+/// 単体テスト用：書き戻したキャッシュラインの記録（直近 FLUSH_LOG_N 本の仮想アドレス）
+const FLUSH_LOG_N: usize = 1024
+static mut FLUSH_LOG: [1024]u64 = [0; 1024]
+static mut FLUSH_N: u64 = 0
 /// 第 2 段のページテーブルの段数（3 なら 39 ビット、4 なら 48 ビット）
 static mut LEVELS: u64 = 3
 static mut KPHYS: u64 = 0
@@ -126,6 +139,38 @@ fn command(bit: u64) -> bool {
     wait_sts(bit, true)
 }
 
+/// キャッシュラインの大きさ（x86-64 の clflush の単位）
+const LINE: u64 = 64
+
+/// 仮想アドレス va から len バイトの表を、非コヒーレントな装置が読めるようにメモリへ書き戻す
+fn flush(va: u64, len: u64) {
+    // SAFETY: 起動時に一度だけ書かれる（単体テストの設定を含む）
+    if unsafe { COHERENT } || len == 0 { return }
+    // SAFETY: 単体テストの設定でだけ書かれる
+    let sim = unsafe { SIMULATED }
+    let mut a = va & !(LINE - 1)
+    while a < va + len {
+        // ホスト上の単体テストでは命令を使わず、書き戻すラインを記録するだけ
+        if sim {
+            // SAFETY: 単体テストの中だけで書く
+            unsafe {
+                FLUSH_LOG[(FLUSH_N as usize) % FLUSH_LOG_N] = a
+                FLUSH_N += 1
+            }
+        } else {
+            cpu.clflush(a)
+        }
+        a += LINE
+    }
+    if !sim { cpu.mfence() }
+}
+
+/// 物理アドレス pa から len バイト（IOSpace のページテーブル）を書き戻す
+fn flush_pa(pa: u64, len: u64) { flush(phys.va(pa), len) }
+
+/// カーネルイメージの中の静的な表の項目（u64 の配列の要素）を書き戻す
+fn flush_u64(p: *const u64, n: u64) { flush(p as u64, n * 8) }
+
 /// 無効化キューに記述子（lo・hi）を 1 つ積み、待ちの記述子で装置が処理し終えるのを待つ
 fn qi_submit(lo: u64, hi: u64) -> bool {
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）。IQ_STATUS は装置が DMA で書く
@@ -138,6 +183,9 @@ fn qi_submit(lo: u64, hi: u64) -> bool {
         std.intrinsics.volatile_store(&mut IQ_STATUS[0] as *mut u32, 0)
         IQ[(t2 * 2) as usize] = 0x5 | (1 << 5) | (1u64 << 32)
         IQ[(t2 * 2 + 1) as usize] = kpa(&IQ_STATUS as *const [16]u32 as u64)
+        flush_u64(&IQ[(t * 2) as usize] as *const u64, 2)
+        flush_u64(&IQ[(t2 * 2) as usize] as *const u64, 2)
+        flush(&IQ_STATUS[0] as *const u32 as u64, 4)
         IQ_TAIL = (t2 + 1) % 256
         w64(R_IQT, IQ_TAIL << 4)
         let mut i = 0
@@ -208,11 +256,13 @@ pub fn init(h: &Handoff) -> bool {
         KVIRT = h.kernel_virt
         CAPV = r64(R_CAP)
         ECAPV = r64(R_ECAP)
+        COHERENT = ECAPV & 1 != 0
         let sagaw = (CAPV >> 8) & 0x1F
         if sagaw & 2 != 0 { LEVELS = 3 } else if sagaw & 4 != 0 { LEVELS = 4 } else { return false }
         // ルート表は空：コンテキスト表は、そのバスのデバイスに初めて IOSpace を割り当てるときにつなぐ
         let mut k: usize = 0
         while k < 512 { ROOT_TBL[k] = 0; k += 1 }
+        flush_u64(&ROOT_TBL[0] as *const u64, 512)
     }
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     w64(R_RTADDR, kpa(unsafe { &ROOT_TBL } as *const [512]u64 as u64))
@@ -230,7 +280,7 @@ pub fn init(h: &Handoff) -> bool {
     console.puts("-level tables, all devices blocked until assigned")
     if ir { console.puts("; interrupt remapping on (256 entries, source-id checked, compatibility-format interrupts blocked)") } else { console.puts("; no interrupt remapping (device MSIs are not confined)") }
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
-    if unsafe { ECAPV } & 1 == 0 { console.puts(" (non-coherent walks: table updates need cache flushes)") }
+    if unsafe { ECAPV } & 1 == 0 { console.puts("; non-coherent table walks: every table update is written back with clflush before the invalidation") }
     console.puts("\n")
     true
 }
@@ -240,7 +290,9 @@ fn init_ir() -> bool {
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     unsafe {
         if ECAPV & 0xA != 0xA { return false }
-        // キュー：4 KiB（QS = 0 で 256 項目）
+        // キュー：4 KiB（QS = 0 で 256 項目）。表とキューは空（0）のものをメモリへ書き戻してから渡す
+        flush_u64(&IQ[0] as *const u64, 512)
+        flush_u64(&IRT[0] as *const u64, 512)
         IQ_TAIL = 0
         w64(R_IQT, 0)
         w64(R_IQA, kpa(&IQ as *const [512]u64 as u64))
@@ -278,9 +330,11 @@ pub fn irte_bind(sid: u64, vector: u64, apic: u64) -> Option[u64] {
         // 下位：P（bit 0）、届け先は物理モード（DM = 0）・固定（DLM = 0）・エッジ、ベクタ 23:16、届け先の APIC ID 47:40
         // 上位：送信元 15:0、SQ = 0（16 ビットすべてを比べる）、SVT = 1（送信元の番号で確かめる）
         IRT[(idx * 2) as usize] = 0
+        flush_u64(&IRT[(idx * 2) as usize] as *const u64, 2)
         iec_flush()
         IRT[(idx * 2 + 1) as usize] = sid | (1u64 << 18)
         IRT[(idx * 2) as usize] = 1 | (vector << 16) | (apic << 40)
+        flush_u64(&IRT[(idx * 2) as usize] as *const u64, 2)
         iec_flush()
         Some(idx)
     }
@@ -296,6 +350,7 @@ pub fn irte_clear(sid: u64) {
             if IRT[(k * 2) as usize] & 1 != 0 && IRT[(k * 2 + 1) as usize] & 0xFFFF == sid {
                 IRT[(k * 2) as usize] = 0
                 IRT[(k * 2 + 1) as usize] = 0
+                flush_u64(&IRT[(k * 2) as usize] as *const u64, 2)
             }
             k += 1
         }
@@ -321,9 +376,12 @@ fn ctx_table(bus: u64, create: bool) -> Option[usize] {
         let mut i: usize = 0
         while i < 512 { CTX[free * 512 + i] = 0; i += 1 }
         CTX_BUS[free] = bus + 1
+        // 空の表がメモリに届いてから、ルート表につなぐ
+        flush_u64(&CTX[free * 512] as *const u64, 512)
         // ルート表の項目：下位 64 ビットにコンテキスト表の物理アドレスと有効の印
         ROOT_TBL[(bus * 2 + 1) as usize] = 0
         ROOT_TBL[(bus * 2) as usize] = kpa(&CTX[free * 512] as *const u64 as u64) | 1
+        flush_u64(&ROOT_TBL[(bus * 2) as usize] as *const u64, 2)
         Some(free)
     }
 }
@@ -344,11 +402,14 @@ pub fn assign(sp: u64, sid: u64) -> Option[u64] {
         if LEVELS == 4 { phys.wr64(sp, (sp + 4096) | 3) }
         phys.wr64(sp + 4096, (sp + 8192) | 3)
         phys.wr64(sp + 8192, (sp + 12288) | 3)
+        // 4 枚の表（retype で 0 にした最後の段を含む）がメモリに届いてから、コンテキストで指す
+        flush_pa(sp, 16384)
         SPACE_PA[idx] = sp
         // コンテキスト：上位 64 ビットに番地幅（1 = 39 ビット、2 = 48 ビット）とドメイン番号（idx + 1）、下位に表と有効の印
         let aw: u64 = if LEVELS == 4 { 2 } else { 1 }
         CTX[t + (devfn * 2 + 1) as usize] = aw | (((idx as u64) + 1) << 8)
         CTX[t + (devfn * 2) as usize] = top | 1
+        flush_u64(&CTX[t + (devfn * 2) as usize] as *const u64, 2)
         invalidate_all()
         Some(idx as u64)
     }
@@ -365,6 +426,7 @@ pub fn unassign(idx: u64, sid: u64) {
             Some(k) => {
                 CTX[k * 512 + ((sid & 0xFF) * 2) as usize] = 0
                 CTX[k * 512 + ((sid & 0xFF) * 2 + 1) as usize] = 0
+                flush_u64(&CTX[k * 512 + ((sid & 0xFF) * 2) as usize] as *const u64, 2)
             }
             None => {}
         }
@@ -397,6 +459,55 @@ pub fn enable_for_test() {
     }
 }
 
+/// 単体テスト用：表の書き換えを非コヒーレントな装置のときと同じく書き戻す
+pub fn noncoherent_for_test() {
+    // SAFETY: テストは 1 件ずつ別プロセスで動く
+    unsafe {
+        COHERENT = false
+        FLUSH_N = 0
+    }
+}
+
+/// 単体テスト用：仮想アドレス va を含むキャッシュラインが、直近に書き戻されたか
+pub fn flushed(va: u64) -> bool {
+    // SAFETY: 単体テストの中だけで読む
+    unsafe {
+        let n = if FLUSH_N < FLUSH_LOG_N as u64 { FLUSH_N } else { FLUSH_LOG_N as u64 }
+        let mut k: u64 = 0
+        while k < n {
+            if FLUSH_LOG[k as usize] == va & !(LINE - 1) { return true }
+            k += 1
+        }
+        false
+    }
+}
+
+/// 単体テスト用：物理アドレス pa（IOSpace の表）を含むキャッシュラインが、直近に書き戻されたか
+pub fn flushed_pa(pa: u64) -> bool { flushed(phys.va(pa)) }
+
+/// 単体テスト用：デバイス sid のコンテキストの項目が、直近に書き戻されたか
+pub fn context_flushed(sid: u64) -> bool {
+    // SAFETY: 単体テストの中だけで読む
+    unsafe {
+        match ctx_table(sid >> 8, false) {
+            Some(k) => flushed(&CTX[k * 512 + ((sid & 0xFF) * 2) as usize] as *const u64 as u64),
+            None => false
+        }
+    }
+}
+
+/// 単体テスト用：バス bus のルート表の項目が、直近に書き戻されたか
+pub fn root_flushed(bus: u64) -> bool {
+    // SAFETY: 単体テストの中だけで読む
+    flushed(unsafe { &ROOT_TBL[(bus * 2) as usize] } as *const u64 as u64)
+}
+
+/// 単体テスト用：書き戻しの記録を消す
+pub fn flush_log_reset() {
+    // SAFETY: 単体テストの中だけで書く
+    unsafe { FLUSH_N = 0 }
+}
+
 // SAFETY: ビッグカーネルロックの内側
 pub fn gen(idx: u64) -> u64 { unsafe { SPACE_GEN[(idx as usize) % MAX_SPACES] } }
 
@@ -409,6 +520,7 @@ pub fn map(idx: u64, page: u64, pa: u64, write: bool) -> u64 {
     let e = sp + 12288 + page * 8
     if phys.rd64(e) & 3 != 0 { return kura_abi.E_DELETE_FIRST }
     phys.wr64(e, pa | 1 | if write { 2 } else { 0 })
+    flush_pa(e, 8)
     invalidate_all()
     kura_abi.OK
 }
@@ -423,6 +535,7 @@ pub fn unmap(idx: u64, g: u64, page: u64, pa: u64) {
     let e = sp + 12288 + page * 8
     if phys.rd64(e) & 0x000F_FFFF_FFFF_F000 == pa {
         phys.wr64(e, 0)
+        flush_pa(e, 8)
         invalidate_all()
     }
 }
