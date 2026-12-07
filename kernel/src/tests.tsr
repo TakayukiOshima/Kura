@@ -235,6 +235,40 @@ fn iospace_assign_map_unmap() {
 }
 
 @test
+fn iospace_noncoherent_flushes() {
+    let cn = setup()
+    iommu.enable_for_test()
+    iommu.noncoherent_for_test()
+    // 非コヒーレントな装置：表を書き換えるたびに、装置が読むメモリへ書き戻す（SR-03）
+    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, &cn, 1, 1) == kura_abi.OK)
+    let sp = cte(s(1)).cap.obj()
+    let idx = match iommu.assign(sp, 0x0208) { Some(i) => i, None => 999 }
+    assert(idx == 0)
+    // 割当て：IOSpace の 4 枚の表（retype で 0 にした最後の段も）・コンテキストの項目・ルート表の項目
+    let mut off: u64 = 0
+    while off < 16384 {
+        assert(iommu.flushed_pa(sp + off))
+        off += 64
+    }
+    assert(iommu.context_flushed(0x0208) && iommu.root_flushed(2))
+    // マップ・外すとき：書き換えたページテーブルの項目
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, &cn, 2, 1) == kura_abi.OK)
+    let fp = cte(s(2)).cap.obj()
+    iommu.flush_log_reset()
+    assert(!iommu.flushed_pa(sp + 12288 + 5 * 8))
+    assert(iommu.map(idx, 5, fp, true) == kura_abi.OK)
+    assert(iommu.flushed_pa(sp + 12288 + 5 * 8))
+    iommu.flush_log_reset()
+    iommu.unmap(idx, iommu.gen(idx), 5, fp)
+    assert(phys.rd64(sp + 12288 + 5 * 8) == 0 && iommu.flushed_pa(sp + 12288 + 5 * 8))
+    // 割当てを外すとき：コンテキストの項目
+    iommu.flush_log_reset()
+    iommu.unassign(idx, 0x0208)
+    assert(iommu.context_lo(0x0208) == 0)
+    assert(iommu.context_flushed(0x0208))
+}
+
+@test
 fn iospace_other_buses() {
     let cn = setup()
     iommu.enable_for_test()
