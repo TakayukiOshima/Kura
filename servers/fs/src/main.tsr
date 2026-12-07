@@ -106,6 +106,8 @@ const AREA_ETC: u64 = 3
 /// 要求のパス（IPC バッファの from から n バイト）を正規化し、公開ディレクトリと相対パスに分ける。
 /// 許されていなければ PermissionDenied。戻り値は（エラー、領域、相対パスの開始、長さ）。正規化したパスは out
 fn resolve(badge: u64, from: u64, n: u64, write: bool, out: &mut [256]u8) -> (u64, u64, usize, usize) {
+    // from・n はクライアントの値（改名では 2 つ目のパスの位置 = 1 つ目の長さ）：IPC バッファの外なら拒む（足し算の桁あふれも防ぐ）
+    if from > sys.BYTES_MAX || n > sys.BYTES_MAX { return (kura_abi.E_INVALID_ARGUMENT, AREA_NONE, 0, 0) }
     let mut p: [256]u8 = [0; 256]
     let mut i: u64 = 0
     while i < n && i < 256 { p[i as usize] = sys.get_byte(from + i); i += 1 }

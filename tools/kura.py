@@ -844,6 +844,8 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
         cmd += ["-qmp", "unix:" + qmp_sock + ",server=on,wait=off"]
     dumped = False
     if os.path.exists("/dev/kvm"):
+        # KVM では、割込みの再マップ（intel-iommu の intremap、SR-03）は IOAPIC を QEMU 側に置く split でないと動かない
+        cmd[cmd.index("q35")] = "q35,kernel-irqchip=split"
         cmd[1:1] = ["-enable-kvm"]
     start_echo_servers()
     start = time.time()
@@ -1133,7 +1135,10 @@ def stage_loader_update(files, efi, version, corrupt=False):
 def main():
     global MEMDUMP
     cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
-    if cmd == "build":
+    if cmd == "key":
+        # 開発用の署名の鍵（なければ作る）と、ブートローダに埋め込む公開鍵 boot/src/pubkey.tsr を用意するだけ
+        key()
+    elif cmd == "build":
         build()
     elif cmd == "run":
         build()
