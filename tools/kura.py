@@ -1312,7 +1312,7 @@ def sb_probe(name, loader, stage=None, timeout=90):
                 break
             out += b
         # ファームウェアが拒んだ、またはブートローダが署名の検証（または更新の判断）まで進んだら止める
-        if b"Access Denied" in out or b"No bootable option" in out or b"signature OK (Ed25519)" in out and (stage is None or b"update" in out):
+        if b"Access Denied" in out or b"No bootable option" in out or b"signature OK (Ed25519)" in out and (stage is None or re.search(rb"boot loader update[^\n]*\n", out)):
             break
     p.kill()
     p.wait()
