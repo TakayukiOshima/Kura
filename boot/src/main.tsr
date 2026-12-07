@@ -369,6 +369,8 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     // ---- 2b. TPM：計測ブート・版の巻き戻しの検知・鍵の封印（SR-07・SR-08） ----
     let mut tpm_flags: u64 = 0
     let mut tkey: [32]u8 = [0; 32]
+    // イベントログの写し（遠隔証明、カーネル → TPM サーバ）
+    let mut lcopy: Option[tpm.LogCopy] = None
     match tpm.open(&e, random()) {
         Some(t0) => {
             let mut t = t0
@@ -404,6 +406,8 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
                 loader_update(&e, root, Some(&mut t), &z, 2);
             }
             if tpm.cap(&mut t) { tpm_flags |= boot.TPM_CAPPED } else { refuse("cannot extend PCR 8 to close the TPM secrets") }
+            // 計測はここまで。イベントログを写す（ExitBootServices の記録は後で足す）
+            lcopy = tpm.log_copy(&mut t, &e)
         }
         None => {
             serial.puts("KURA-BOOT: no TPM (TCG2 protocol not found); no measured boot, key from \\kura\\machine.key\n")
@@ -602,6 +606,16 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
         if e.exit_boot_services(key) { break }
         tries += 1
         if tries > 3 { refuse("ExitBootServices failed") }
+    }
+    // ExitBootServices の間にファームウェアが記録したイベント（PCR 5 など）を、最終イベントの表からログの写しに足す
+    match lcopy {
+        Some(c0) => {
+            let mut c = c0
+            tpm.log_finish(&mut c);
+            h.tcg_log_phys = c.buf
+            h.tcg_log_len = c.len
+        }
+        None => {}
     }
 
     // ---- 7. カーネルへ ----

@@ -85,6 +85,8 @@ pub struct ServerInfo {
     pub cet: u64
     /// UEFI Secure Boot の状態（kura_abi.boot.SB_* の旗、FR-01）
     pub secure_boot: u64
+    /// TPM のイベントログの長さ（policy の tpm = true のサーバだけ。TCGLOG_VA に読取専用で写してある、遠隔証明）
+    pub tcg_log_len: u64
 }
 /// PCI デバイスの BAR をマップする位置（BAR i は DEV_VA + i × 1 MiB）
 pub const DEV_VA: u64 = 0x0000_7FFC_0000_0000
@@ -98,6 +100,8 @@ pub const RING_VA: u64 = 0x0000_7FF9_0000_0000
 pub const KEY_VA: u64 = 0x0000_7FF8_0000_0000
 /// シャドースタック（SR-05）：SHSTK_VA の直前の SHSTK_PAGES ページ（カーネルの MAP_SHSTK、ユーザからは読取専用に見える）
 pub const SHSTK_VA: u64 = 0x0000_7FF7_0000_0000
+/// TPM のイベントログ（TCG2 の形式、読取専用）を写す位置（TPM サーバ）
+pub const TCGLOG_VA: u64 = 0x0000_7FF6_0000_0000
 pub const SHSTK_PAGES: u64 = 4
 /// test_privileges のサーバだけ：鍵用の Untyped（16 KiB、結合テストで鍵用の Frame の規則を確かめる）
 pub const S_KEY_UNTYPED: u64 = 12

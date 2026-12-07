@@ -5,14 +5,29 @@
 //! 認可はパスワードのセッション（空のパスワードか、所有者の認可の値）か、PolicyPCR を満たしたポリシーのセッション。
 //! 所有者・ロックアウトの階層の認可（HierarchyChangeAuth）はブートローダが機械の秘密から導いた値にする：
 //! Kura の NV（封印した鍵・版の記録・カウンタ）を作る・消す・書くのは、機械の秘密を持つブートローダだけになる。
+//! 遠隔証明（TPM サーバ）：保証階層（endorsement）の主鍵として EK（TCG の EK Credential Profile の RSA 2048 のテンプレート）と
+//! AK（ECC P-256・ECDSA・SHA-256 の制限付きの署名鍵）を作り（CreatePrimary。同じ TPM なら毎回同じ鍵）、Quote で PCR に署名する。
+//! AK が EK と同じ TPM にあることは、検証者が MakeCredential した資格情報を ActivateCredential で開いて示す（EK のポリシーは
+//! PolicySecret(TPM_RH_ENDORSEMENT)）。
 
+pub const ALG_RSA: u64 = 0x0001
+pub const ALG_AES: u64 = 0x0006
 pub const ALG_SHA256: u64 = 0x000B
 pub const ALG_NULL: u64 = 0x0010
+pub const ALG_ECDSA: u64 = 0x0018
+pub const ALG_ECC: u64 = 0x0023
+pub const ALG_CFB: u64 = 0x0043
+pub const ECC_NIST_P256: u64 = 0x0003
 
 pub const ST_NO_SESSIONS: u64 = 0x8001
 pub const ST_SESSIONS: u64 = 0x8002
 
 pub const CC_NV_UNDEFINE_SPACE: u64 = 0x122
+pub const CC_CREATE_PRIMARY: u64 = 0x131
+pub const CC_ACTIVATE_CREDENTIAL: u64 = 0x147
+pub const CC_POLICY_SECRET: u64 = 0x151
+pub const CC_QUOTE: u64 = 0x158
+pub const CC_READ_PUBLIC: u64 = 0x173
 pub const CC_HIERARCHY_CHANGE_AUTH: u64 = 0x129
 pub const CC_NV_DEFINE_SPACE: u64 = 0x12A
 pub const CC_NV_INCREMENT: u64 = 0x134
@@ -29,6 +44,7 @@ pub const CC_POLICY_PCR: u64 = 0x17F
 
 pub const RH_OWNER: u64 = 0x4000_0001
 pub const RH_NULL: u64 = 0x4000_0007
+pub const RH_ENDORSEMENT: u64 = 0x4000_000B
 pub const RH_LOCKOUT: u64 = 0x4000_000A
 pub const RS_PW: u64 = 0x4000_0009
 
@@ -114,6 +130,7 @@ impl Buf {
     pub fn auth_pw_with(&mut self, pw: &[]u8) { self.u32(9 + pw.len() as u64); self.u32(RS_PW); self.u16(0); self.u8(1); self.tpm2b(pw) }
     /// ポリシーのセッション s 1 つの認可の領域（HMAC なし、セッションは続ける）
     pub fn auth_policy(&mut self, s: u64) { self.u32(9); self.u32(s); self.u16(0); self.u8(1); self.u16(0) }
+    pub fn put16(&mut self, at: usize, v: u64) { self.b[at] = (v >> 8) as u8; self.b[at + 1] = v as u8 }
     /// TPML_PCR_SELECTION（SHA-256 の 1 バンク、PCR 0〜23）
     pub fn pcr_sel(&mut self, mask: u64) { self.u32(1); self.u16(ALG_SHA256); self.u8(3); self.u8(mask); self.u8(mask >> 8); self.u8(mask >> 16) }
 }
@@ -263,6 +280,123 @@ pub fn flush_context(c: &mut Buf, handle: u64) { c.header(ST_NO_SESSIONS, CC_FLU
 /// 0 が 32 個の後ろに置いたもののハッシュが NV の authPolicy）
 pub fn policy_pcr_prefix(c: &mut Buf, mask: u64) { c.n = 0; c.u32(CC_POLICY_PCR); c.pcr_sel(mask) }
 
+// ---------------- 遠隔証明：EK・AK・Quote・ActivateCredential ----------------
+
+/// EK のポリシー（PolicySecret(TPM_RH_ENDORSEMENT)）の policyDigest。TCG EK Credential Profile の値
+pub const EK_POLICY: [32]u8 = [0x83, 0x71, 0x97, 0x67, 0x44, 0x84, 0xB3, 0xF8, 0x1A, 0x90, 0xCC, 0x8D, 0x46, 0xA5, 0xD7, 0x24,
+                               0xFD, 0x52, 0xD7, 0x6E, 0x06, 0x52, 0x0B, 0x64, 0xF2, 0xA1, 0xDA, 0x1B, 0x33, 0x14, 0x69, 0xAA]
+/// 鍵の属性（TPMA_OBJECT）：fixedTPM・fixedParent・sensitiveDataOrigin・adminWithPolicy・restricted・decrypt（EK）
+pub const EK_ATTRS: u64 = 0x0003_00B2
+/// fixedTPM・fixedParent・sensitiveDataOrigin・userWithAuth・restricted・sign（AK）
+pub const AK_ATTRS: u64 = 0x0005_0072
+
+/// EK のテンプレート（TPMT_PUBLIC）：RSA 2048、AES-128-CFB の制限付きの復号鍵、unique は 0 が 256 バイト
+pub fn ek_template(c: &mut Buf) {
+    c.u16(ALG_RSA); c.u16(ALG_SHA256); c.u32(EK_ATTRS); c.tpm2b(&EK_POLICY)
+    c.u16(ALG_AES); c.u16(128); c.u16(ALG_CFB); c.u16(ALG_NULL); c.u16(2048); c.u32(0)
+    c.u16(256)
+    let mut i = 0
+    while i < 256 { c.u8(0); i += 1 }
+}
+
+/// AK のテンプレート（TPMT_PUBLIC）：ECC P-256、ECDSA・SHA-256 の制限付きの署名鍵
+pub fn ak_template(c: &mut Buf) {
+    c.u16(ALG_ECC); c.u16(ALG_SHA256); c.u32(AK_ATTRS); c.u16(0)
+    c.u16(ALG_NULL); c.u16(ALG_ECDSA); c.u16(ALG_SHA256); c.u16(ECC_NIST_P256); c.u16(ALG_NULL)
+    c.u16(0); c.u16(0)
+}
+
+/// 保証階層（認可は空のパスワード）の主鍵を作る。ek なら EK、そうでなければ AK
+pub fn create_primary(c: &mut Buf, ek: bool) {
+    c.header(ST_SESSIONS, CC_CREATE_PRIMARY)
+    c.u32(RH_ENDORSEMENT)
+    c.auth_pw()
+    // inSensitive：userAuth・data とも空
+    c.u16(4); c.u16(0); c.u16(0)
+    let at = c.n
+    c.u16(0)
+    if ek { ek_template(c) } else { ak_template(c) }
+    let n = (c.n - at - 2) as u64
+    c.put16(at, n)
+    // outsideInfo は空、creationPCR は選ばない
+    c.u16(0)
+    c.u32(0)
+    c.finish()
+}
+
+/// AK で PCR（mask）に署名する。qualifyingData は検証者の nonce
+pub fn quote(c: &mut Buf, ak: u64, nonce: &[]u8, mask: u64) {
+    c.header(ST_SESSIONS, CC_QUOTE)
+    c.u32(ak)
+    c.auth_pw()
+    c.tpm2b(nonce)
+    c.u16(ALG_NULL)
+    c.pcr_sel(mask)
+    c.finish()
+}
+
+/// ポリシーのセッションで PolicySecret(TPM_RH_ENDORSEMENT)（保証階層の空のパスワードで）を満たす（EK を使うため）
+pub fn policy_secret_endorsement(c: &mut Buf, session: u64) {
+    c.header(ST_SESSIONS, CC_POLICY_SECRET)
+    c.u32(RH_ENDORSEMENT)
+    c.u32(session)
+    c.auth_pw()
+    c.u16(0); c.u16(0); c.u16(0); c.u32(0)
+    c.finish()
+}
+
+/// ActivateCredential：AK（空のパスワード）と EK（PolicySecret を満たしたポリシーのセッション、使った後は閉じる）で、
+/// 検証者の資格情報（credentialBlob・secret、どちらも TPM2B の中身）を開く
+pub fn activate_credential(c: &mut Buf, ak: u64, ek: u64, session: u64, blob: &[]u8, secret: &[]u8) {
+    c.header(ST_SESSIONS, CC_ACTIVATE_CREDENTIAL)
+    c.u32(ak)
+    c.u32(ek)
+    c.u32(18)
+    c.u32(RS_PW); c.u16(0); c.u8(1); c.u16(0)
+    c.u32(session); c.u16(0); c.u8(0); c.u16(0)
+    c.tpm2b(blob)
+    c.tpm2b(secret)
+    c.finish()
+}
+
+/// CreatePrimary の応答：(ハンドル、公開部分（TPMT_PUBLIC）の位置と長さ、名前の位置と長さ)
+pub fn primary_out(r: &[]u8) -> Option[(u64, usize, usize, usize, usize)] {
+    if rc(r) != 0 || r.len() < 20 { return None }
+    let h = be(r, 10, 4)
+    let mut at = params_at(1)
+    let pl = be(r, at, 2) as usize
+    let pa = at + 2
+    at = pa + pl
+    // creationData・creationHash・creationTicket（tag 2、hierarchy 4、digest）を飛ばす
+    at += 2 + be(r, at, 2) as usize
+    at += 2 + be(r, at, 2) as usize
+    at += 6
+    at += 2 + be(r, at, 2) as usize
+    let nl = be(r, at, 2) as usize
+    if r.len() < at + 2 + nl || nl > 34 { return None }
+    Some((h, pa, pl, at + 2, nl))
+}
+
+/// Quote の応答：(TPMS_ATTEST の位置と長さ、TPMT_SIGNATURE の位置と長さ)
+pub fn quote_out(r: &[]u8) -> Option[(usize, usize, usize, usize)] {
+    if rc(r) != 0 { return None }
+    let at = params_at(0)
+    let ps = be(r, 10, 4) as usize
+    let al = be(r, at, 2) as usize
+    let sa = at + 2 + al
+    if r.len() < 14 + ps || sa > 14 + ps { return None }
+    Some((at + 2, al, sa, 14 + ps - sa))
+}
+
+/// ActivateCredential の応答：certInfo（検証者の秘密）の位置と長さ
+pub fn activate_out(r: &[]u8) -> Option[(usize, usize)] {
+    if rc(r) != 0 { return None }
+    let at = params_at(0)
+    let n = be(r, at, 2) as usize
+    if r.len() < at + 2 + n { return None }
+    Some((at + 2, n))
+}
+
 // ---------------- 応答 ----------------
 
 pub fn be(b: &[]u8, off: usize, n: usize) -> u64 {
@@ -354,6 +488,28 @@ fn build_nv_define_and_parse() {
     assert(rc_base(0x18B) == RC_HANDLE)
     assert(rc_base(0x14C) == RC_NV_DEFINED)
     assert(pcr_mask(&SEAL_PCRS) == 0x195)
+}
+
+@test
+fn build_attestation_commands() {
+    let mut c = Buf.new()
+    create_primary(&mut c, false)
+    // ヘッダ 10 + ハンドル 4 + 認可 13 + inSensitive 6 + inPublic (2 + 24) + outsideInfo 2 + creationPCR 4
+    assert(c.n == 10 + 4 + 13 + 6 + 2 + 24 + 2 + 4)
+    assert(be(c.as_slice(), 10, 4) == RH_ENDORSEMENT && be(c.as_slice(), 33, 2) == 24 && be(c.as_slice(), 35, 2) == ALG_ECC)
+    create_primary(&mut c, true)
+    // RSA の TPMT_PUBLIC：2 + 2 + 4 + 34 + 6 + 2 + 2 + 4 + 258
+    assert(be(c.as_slice(), 33, 2) == 314)
+    let n: [8]u8 = [1; 8]
+    quote(&mut c, 0x8000_0001, &n, 0x3FF)
+    assert(c.n == 10 + 4 + 13 + 10 + 2 + 10 && be(c.as_slice(), 27, 2) == 8)
+    let blob: [4]u8 = [2; 4]
+    let sec: [6]u8 = [3; 6]
+    activate_credential(&mut c, 0x8000_0001, 0x8000_0000, 0x0300_0000, &blob, &sec)
+    assert(c.n == 10 + 8 + 4 + 18 + 6 + 8 && be(c.as_slice(), 18, 4) == 18)
+    // Quote の応答：パラメータの大きさ 9、attest 3 バイト、署名 4 バイト
+    let resp: [23]u8 = [0x80, 0x02, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0, 9, 0, 3, 0xAA, 0xBB, 0xCC, 0, 0x18, 0, 0x0B]
+    assert(match quote_out(&resp) { Some((a, al, s, sl)) => a == 16 && al == 3 && s == 19 && sl == 4, None => false })
 }
 
 @test

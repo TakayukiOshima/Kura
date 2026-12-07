@@ -66,7 +66,7 @@ def machine_key():
 IMAGE_VERSION = int(os.environ.get("KURA_IMAGE_VERSION", "1"))
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("tpm.elf", "servers/tpm"), ("ntp.elf", "servers/ntp"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
+            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("tpm.elf", "servers/tpm"), ("ntp.elf", "servers/ntp"), ("attest.elf", "servers/attest"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html"), ("etc/ntp.conf", "rootfs/etc/ntp.conf")]  # (initrd 内の名前, ファイル)
 
 
@@ -832,12 +832,14 @@ def disk_check():
 
 NGINX_MODE = False
 HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
+# 証明のエージェント（servers/attest、ゲストの 7700 番）へのホストの転送先（SR-07 の遠隔証明）
+ATTEST_PORT = int(os.environ.get("KURA_ATTEST_PORT", "17700"))
 
 
 def net_args():
     """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する。
     デバイスはバス 0 の外に置く（SR-03）：virtio-blk は PCIe のルートポートの下、virtio-net はルートポート → スイッチ（上流・下流ポート）の下"""
-    return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % HTTP_PORT,
+    return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80,hostfwd=tcp:127.0.0.1:%d-:7700" % (HTTP_PORT, ATTEST_PORT),
             "-device", "intel-iommu,intremap=on,eim=off",
             "-device", "pcie-root-port,id=rp1,chassis=1,bus=pcie.0,addr=0x10",
             "-device", "pcie-root-port,id=rp2,chassis=2,bus=pcie.0,addr=0x11",
@@ -1115,6 +1117,14 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
     out = bytearray()
     host_lines = []
     started = False
+    attested = False
+    # 遠隔証明の参照値は起動するイメージから（起動の途中でブートローダが ESP を書き換える前に）
+    ref = attest_reference() if use_tpm() else None
+
+    def attest_report(ok, msg):
+        line = "ATTEST-CHECK: %s %s" % ("PASS" if ok else "FAIL", msg)
+        host_lines.append(line)
+        print("\n" + line, flush=True)
 
     def report(msg):
         line = "HOST-HTTP: " + msg
@@ -1137,6 +1147,10 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
                 started = True
                 import threading
                 threading.Thread(target=host_http_test, args=(report,), daemon=True).start()
+            if ref is not None and not attested and b"attest: listening" in out and b"KTEST: N-7" in out:
+                attested = True
+                import threading
+                threading.Thread(target=attest_remote, args=(ref, attest_report), daemon=True).start()
             sys.stdout.write(b.decode("utf-8", "replace").replace("\x1b", ""))
             sys.stdout.flush()
     finally:
@@ -1151,6 +1165,27 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
     global QEMU_SPAN
     QEMU_SPAN = (start, time.time())
     return p.returncode, out.decode("utf-8", "replace") + "\n" + "\n".join(host_lines)
+
+
+def attest_reference():
+    """遠隔証明の参照値（tools/attest.py）：これから起動する ESP のカーネル・initrd・署名ファイル・ブートローダ"""
+    import attest
+    return attest.reference(fat_read(ESP_IMAGE) if ESP_IMAGE else os.path.join(BUILD, "esp"), authenticode)
+
+
+def attest_remote(ref, report):
+    """ホストの検証者として、ゲストの証明のエージェントに Quote・イベントログ・AK と EK の結び付きを問い合わせて確かめる"""
+    import attest
+    try:
+        ok = attest.verify("127.0.0.1", ATTEST_PORT, ref, report, secure_boot=use_secureboot())
+        report(ok, "remote attestation %s" % ("verified" if ok else "NOT verified"))
+    except Exception as ex:
+        report(False, "remote attestation failed: %r" % ex)
+
+
+def attest_ok(out):
+    """TPM を使う起動で、遠隔証明が全部通ったか"""
+    return not use_tpm() or ("ATTEST-CHECK: PASS remote attestation verified" in out and "ATTEST-CHECK: FAIL" not in out and "KTEST: AT-4 PASS" in out)
 
 
 def pcr9_check(out):
@@ -1457,7 +1492,7 @@ def main():
         ok = ("CET-CHECK: PASS" in cc and "KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
-              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux") and msi_check(out)
+              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and attest_ok(out) and ring_check(out, "httpd-linux") and msi_check(out)
               and key_check(out) and "AUDIT-CHECK: PASS" in dc and clock_check(out)
               and (not use_secureboot() or ("KURA-BOOT: UEFI Secure Boot: enabled" in out and "KTEST: SB-1 PASS" in out)))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)

@@ -1,6 +1,9 @@
 //! TPM サーバ（SR-07・SR-08）。TPM 2.0 のレジスタ（TIS、locality 0）を持つ唯一のサーバで、ほかのサーバには
 //! 決まった操作だけを IPC で出す：PCR を読む（計測ブートの結果の確認）、/data の単調カウンタを読む・進める（ブロックサーバだけ）。
 //! 封印した鍵と版の記録は PCR 8 が閉じているため、このサーバからも読み書きできない（ブートローダの中でだけ）。
+//! 遠隔証明（TPM_BADGE_ATTEST の送信権だけ）：ブートローダが渡したイベントログを返し、保証階層の主鍵の AK で PCR に署名し（Quote）、
+//! 検証者が EK に宛てて作った資格情報を開く（ActivateCredential：AK が EK と同じ TPM にあることの証明）。EK と AK は最初の要求のときに
+//! CreatePrimary で作り（同じ TPM なら毎回同じ鍵）、一時的なハンドルのまま持ち続ける。
 //! TIS：ACCESS で locality を取り、STS の commandReady → FIFO へ書く → tpmGo → dataAvail の間 FIFO から読む。
 
 use kura_libos.{io, sys, server, rt}
@@ -33,6 +36,13 @@ const TIMEOUT_NS: u64 = 5_000_000_000
 static mut REGS: u64 = 0
 static mut SENT: u64 = 0
 static mut FAILS: u64 = 0
+/// EK と AK の一時的なハンドル（まだなければ 0）と公開部分（TPMT_PUBLIC）
+static mut EK: u64 = 0
+static mut AK: u64 = 0
+static mut EK_PUB: [512]u8 = [0; 512]
+static mut EK_PUB_LEN: usize = 0
+static mut AK_PUB: [128]u8 = [0; 128]
+static mut AK_PUB_LEN: usize = 0
 
 fn reg(off: u64) -> u64 {
     // SAFETY: 起動時に一度だけ書かれる
@@ -101,9 +111,19 @@ fn transmit1(c: &Buf, r: &mut [1024]u8) -> usize {
 }
 
 fn run(c: &Buf, r: &mut [1024]u8) -> (u64, usize) {
-    let n = transmit(c, r)
-    if n == 0 { return (0xFFFF_FFFF, 0) }
-    (tpm.rc(&r[0..n]), n)
+    // TPM の一時的な警告（TPM_RC_RETRY・YIELDED・TESTING：同じコマンドをもう一度送ればよい）はやり直す
+    let mut tries = 0
+    loop {
+        let n = transmit(c, r)
+        if n == 0 { return (0xFFFF_FFFF, 0) }
+        let rc = tpm.rc(&r[0..n])
+        if (rc == 0x922 || rc == 0x908 || rc == 0x90A) && tries < 50 {
+            tries += 1
+            sys.yield_now()
+            continue
+        }
+        return (rc, n)
+    }
 }
 
 fn pcr(i: u64, out: &mut [32]u8) -> bool {
@@ -181,6 +201,124 @@ fn sealed_closed() -> bool {
     closed
 }
 
+/// 前の版のこのサーバ（再起動の前）が残した一時的なオブジェクトを消す（TPM の一時的なオブジェクトの置き場は 3 つほどしかない）
+fn flush_transients() {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    let mut h: u64 = 0x8000_0000
+    while h < 0x8000_0008 {
+        tpm.flush_context(&mut c, h)
+        run(&c, &mut r);
+        h += 1
+    }
+}
+
+/// 保証階層の主鍵を作る（ek なら EK、そうでなければ AK）。ハンドルを返し、公開部分を out に写す
+fn create_key(ek: bool, out: &mut []u8) -> (u64, usize) {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    tpm.create_primary(&mut c, ek)
+    let (rc, n) = run(&c, &mut r)
+    if rc != 0 {
+        io.puts(if ek { "tpm: cannot create the EK (rc " } else { "tpm: cannot create the AK (rc " })
+        io.hex(rc)
+        io.puts(")\n")
+        return (0, 0)
+    }
+    match tpm.primary_out(&r[0..n]) {
+        Some((h, pa, pl, _, _)) => {
+            if pl > out.len() { return (0, 0) }
+            let mut i = 0
+            while i < pl { out[i] = r[pa + i]; i += 1 }
+            (h, pl)
+        }
+        None => (0, 0)
+    }
+}
+
+/// EK と AK を用意する（最初の要求のときだけ作る）
+fn keys_ready() -> bool {
+    // SAFETY: 単一スレッド
+    unsafe {
+        if EK == 0 {
+            let (h, l) = create_key(true, &mut EK_PUB)
+            EK = h
+            EK_PUB_LEN = l
+        }
+        if AK == 0 {
+            let (h, l) = create_key(false, &mut AK_PUB)
+            AK = h
+            AK_PUB_LEN = l
+        }
+        EK != 0 && AK != 0
+    }
+}
+
+/// Quote：AK で PCR（mask）と nonce に署名する。(TPMS_ATTEST の長さ、TPMT_SIGNATURE の長さ) で、内容は out の先頭から続けて
+fn quote(mask: u64, nonce: &[]u8, out: &mut [928]u8) -> Option[(usize, usize)] {
+    if !keys_ready() { return None }
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    // SAFETY: 単一スレッド
+    tpm.quote(&mut c, unsafe { AK }, nonce, mask)
+    let (rc, n) = run(&c, &mut r)
+    if rc != 0 { io.puts("tpm: Quote failed (rc "); io.hex(rc); io.puts(")\n"); return None }
+    match tpm.quote_out(&r[0..n]) {
+        Some((a, al, s, sl)) => {
+            if al + sl > 928 { return None }
+            let mut i = 0
+            while i < al { out[i] = r[a + i]; i += 1 }
+            i = 0
+            while i < sl { out[al + i] = r[s + i]; i += 1 }
+            Some((al, sl))
+        }
+        None => None
+    }
+}
+
+/// ActivateCredential：EK のポリシー（PolicySecret(TPM_RH_ENDORSEMENT)）を満たしたセッションで、AK に宛てた資格情報を開く
+fn activate(blob: &[]u8, secret: &[]u8, out: &mut [928]u8) -> Option[usize] {
+    if !keys_ready() { return None }
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    let nonce: [16]u8 = [0x45; 16]
+    tpm.start_policy_session(&mut c, &nonce)
+    let (rc, n) = run(&c, &mut r)
+    if rc != 0 { return None }
+    let s = tpm.session_handle(&r[0..n])
+    tpm.policy_secret_endorsement(&mut c, s)
+    let (rc2, _) = run(&c, &mut r)
+    if rc2 != 0 { io.puts("tpm: PolicySecret failed (rc "); io.hex(rc2); io.puts(")\n"); tpm.flush_context(&mut c, s); run(&c, &mut r); return None }
+    // SAFETY: 単一スレッド
+    tpm.activate_credential(&mut c, unsafe { AK }, unsafe { EK }, s, blob, secret)
+    let (rc3, n3) = run(&c, &mut r)
+    if rc3 != 0 {
+        io.puts("tpm: ActivateCredential refused (rc ")
+        io.hex(rc3)
+        io.puts(")\n")
+        // 失敗したコマンドではセッションが残る
+        tpm.flush_context(&mut c, s)
+        run(&c, &mut r);
+        return None
+    }
+    match tpm.activate_out(&r[0..n3]) {
+        Some((a, l)) => {
+            if l > 928 { return None }
+            let mut i = 0
+            while i < l { out[i] = r[a + i]; i += 1 }
+            Some(l)
+        }
+        None => None
+    }
+}
+
+/// 遠隔証明の要求が許された badge か（許されなければ監査に記録する）
+fn attest_allowed(badge: u64, label: u64) -> bool {
+    if badge & kura_abi.TPM_BADGE_ATTEST != 0 { return true }
+    sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, label, badge, 0])
+    false
+}
+
 fn hex8(b: &[32]u8) {
     let d = "0123456789abcdef".as_bytes()
     let mut i = 0
@@ -209,7 +347,11 @@ extern "C" fn _start(info: u64) -> ! {
         closed = sealed_closed()
         io.puts(if closed { ", sealed secrets closed (PCR 8 capped)" } else { ", WARNING: sealed secrets are readable" })
         locked = owner_locked()
-        io.puts(if locked { ", owner and lockout authorization set\n" } else { ", WARNING: owner authorization is empty\n" })
+        io.puts(if locked { ", owner and lockout authorization set" } else { ", WARNING: owner authorization is empty" })
+        io.puts(", event log ")
+        io.dec(inf.tcg_log_len)
+        io.puts(" bytes\n")
+        flush_transients()
     } else {
         io.puts("tpm: no TPM; measured boot, sealing and rollback detection are off\n")
     }
@@ -239,6 +381,64 @@ extern "C" fn _start(info: u64) -> ! {
                         let rc = advance()
                         let (v, _, rc2) = counter()
                         if rc != 0 || rc2 != 0 { [kura_abi.E_FAILED_LOOKUP, rc, 0, 0] } else { [kura_abi.OK, v, 0, 0] }
+                    }
+                }
+                kura_abi.TPM_EVENT_LOG => {
+                    let total = inf.tcg_log_len
+                    if !attest_allowed(badge, kura_abi.TPM_EVENT_LOG) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else if total == 0 { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] } else {
+                        let pos = if r.mr(0) > total { total } else { r.mr(0) }
+                        let n = if total - pos > sys.BYTES_MAX { sys.BYTES_MAX } else { total - pos }
+                        // SAFETY: TCGLOG_VA..+total は root task が読取専用で写したイベントログ
+                        let log = unsafe { std.intrinsics.slice_from_raw_parts(server.TCGLOG_VA as *const u8, total as usize) }
+                        sys.put_bytes(&log[pos as usize..(pos + n) as usize])
+                        len = sys.words_for(n)
+                        [kura_abi.OK, n, total, 0]
+                    }
+                }
+                kura_abi.TPM_QUOTE => {
+                    let nl = r.mr(1)
+                    if !attest_allowed(badge, kura_abi.TPM_QUOTE) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                    else if nl == 0 || nl > 64 || r.mr(0) == 0 || r.mr(0) >> 24 != 0 { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                        let mut nonce: [64]u8 = [0; 64]
+                        let mut i: u64 = 0
+                        while i < nl { nonce[i as usize] = sys.get_byte(i); i += 1 }
+                        let mut out: [928]u8 = [0; 928]
+                        match quote(r.mr(0), &nonce[0..nl as usize], &mut out) {
+                            Some((al, sl)) => {
+                                sys.put_bytes(&out[0..al + sl])
+                                len = sys.words_for((al + sl) as u64)
+                                [kura_abi.OK, (al + sl) as u64, al as u64, sl as u64]
+                            }
+                            None => [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
+                        }
+                    }
+                }
+                kura_abi.TPM_PUBLIC => {
+                    if !attest_allowed(badge, kura_abi.TPM_PUBLIC) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                    else if r.mr(0) > 1 || !keys_ready() { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                        // SAFETY: 単一スレッド
+                        let n = unsafe { if r.mr(0) == 0 { sys.put_bytes(&AK_PUB[0..AK_PUB_LEN]) } else { sys.put_bytes(&EK_PUB[0..EK_PUB_LEN]) } }
+                        len = sys.words_for(n)
+                        [kura_abi.OK, n, 0, 0]
+                    }
+                }
+                kura_abi.TPM_ACTIVATE => {
+                    let bl = r.mr(0)
+                    let sl = r.mr(1)
+                    if !attest_allowed(badge, kura_abi.TPM_ACTIVATE) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                    else if bl == 0 || sl == 0 || bl + sl > 600 { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                        let mut inb: [600]u8 = [0; 600]
+                        let mut i: u64 = 0
+                        while i < bl + sl { inb[i as usize] = sys.get_byte(i); i += 1 }
+                        let mut out: [928]u8 = [0; 928]
+                        match activate(&inb[0..bl as usize], &inb[bl as usize..(bl + sl) as usize], &mut out) {
+                            Some(n) => {
+                                sys.put_bytes(&out[0..n])
+                                len = sys.words_for(n as u64)
+                                [kura_abi.OK, n as u64, 0, 0]
+                            }
+                            None => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
+                        }
                     }
                 }
                 kura_abi.TPM_STATUS => {

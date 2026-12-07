@@ -357,6 +357,21 @@ pub fn init(h: &Handoff) {
     bi.initrd_vaddr = INITRD_VA
     bi.initrd_len = h.initrd_len
 
+    // ---- TPM のイベントログ（遠隔証明）を読取専用の Frame として渡す（root task はマップせず、TPM サーバに写す） ----
+    bi.tcg_log_frames_start = cx.next
+    if h.tcg_log_len > 0 && h.tcg_log_len <= 256 * 1024 && h.tcg_log_phys & 4095 == 0 {
+        let lpages = (h.tcg_log_len + 4095) / 4096
+        k = 0
+        while k < lpages {
+            let s = cx.take()
+            cte(cx.slot(s)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_READ, 12, h.tcg_log_phys + k * 4096, 0)
+            cdt.init_root(cx.slot(s))
+            k += 1
+        }
+        bi.tcg_log_len = h.tcg_log_len
+    }
+    bi.tcg_log_frames_end = cx.next
+
     // ---- 残りのメモリをすべて Untyped として渡す ----
     let used_end = ut_base + untyped.watermark(&cte(bs).cap)
     bi.untyped_start = cx.next

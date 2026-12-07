@@ -155,6 +155,22 @@ caps = [
   { to = "keys", kind = "endpoint", rights = "W", badge = 2 },
 ]
 
+# 遠隔証明のエージェント（SR-07）：TCP の 7700 番の待受（検証者の要求）と、TPM サーバの遠隔証明の操作
+# （イベントログ・Quote・AK と EK の公開部分・ActivateCredential、TPM_BADGE_ATTEST）だけ。秘密は持たない
+[[server]]
+name = "attest"
+core = 3
+image = "attest.elf"
+priority = 120
+budget_us = 1000
+period_us = 10000
+memory_mib = 1
+restart = "always"
+caps = [
+  { to = "net",  kind = "endpoint", rights = "W", badge = 7700 },
+  { to = "tpm",  kind = "endpoint", rights = "W", badge = 2 },
+]
+
 # Linux 互換レイヤ（基本設計書 7.4）：Linux の静的な実行ファイル hello-linux を動かす。
 # アプリに渡すのは /srv/www の読取権・/data の読み書きの権限・8080 番の待受権（TCP と UDP、0x10000 | 8080）・乱数だけ
 [[server]]
@@ -235,4 +251,7 @@ caps = [
   { to = "net",   kind = "ring", badge = 443, slots = 1 },
   # NTP サーバ：同期の状態を問い合わせる（FR-26）
   { to = "ntp",   kind = "endpoint", rights = "W" },
+  # TPM サーバの遠隔証明の操作（TPM_BADGE_ATTEST）と、証明のエージェントの状態の問い合わせ
+  { to = "tpm",   kind = "endpoint", rights = "W", badge = 2 },
+  { to = "attest", kind = "endpoint", rights = "W" },
 ]

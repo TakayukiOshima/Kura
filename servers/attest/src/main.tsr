@@ -1,0 +1,211 @@
+//! 遠隔証明のエージェント（SR-07）。TCP の ATTEST_PORT（kura_abi.ATTEST_PORT）で検証者（tools/kura.py attest など）の要求を受け、
+//! TPM サーバに取り次ぐ：AK・EK の公開部分、ブートローダが渡したイベントログ、nonce を入れた Quote（AK の署名）、
+//! 検証者が EK に宛てて作った資格情報の ActivateCredential（AK が EK と同じ TPM にあることの証明）。
+//! 持つのはネットワークサーバへの送信権（ATTEST_PORT の待受だけ）と、TPM サーバへの遠隔証明の送信権（TPM_BADGE_ATTEST）だけ。
+//! 秘密は持たない：返すものはどれも TPM が署名したか、検証者が Quote と照らして確かめる公開の情報（判断は検証者がする）。
+//! 要求・応答の形は kura_abi.ATTEST_PORT の説明を参照。
+
+use kura_libos.{io, sys, server, rt}
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
+
+const CAP_NET: u64 = server.S_POLICY_CAPS
+const CAP_TPM: u64 = server.S_POLICY_CAPS + 1
+
+/// 1 つの要求・応答の送受信の待ち時間の上限
+const IO_TIMEOUT_NS: u64 = 20_000_000_000
+/// 要求の中身の最大（Activate の credentialBlob + secret がいちばん大きい）
+const REQ_MAX: usize = 700
+
+static mut SESSIONS: u64 = 0
+static mut QUOTES: u64 = 0
+static mut VERDICT: u64 = 0
+
+/// data を全部送る
+fn send_all(s: u64, data: &[]u8) -> bool {
+    let mut off: usize = 0
+    let t0 = sys.time_ns()
+    while off < data.len() {
+        let n = if data.len() - off > 900 { 900 } else { data.len() - off }
+        sys.put_bytes(&data[off..off + n])
+        let w = sys.call(CAP_NET, kura_abi.NET_SEND, sys.words_for(n as u64), [s, n as u64, 0, 0])
+        if w.mr(0) == kura_abi.OK && w.mr(1) > 0 { off += w.mr(1) as usize }
+        else if w.mr(0) == kura_abi.OK || w.mr(0) == kura_abi.E_TIMEOUT {
+            if sys.time_ns() - t0 > IO_TIMEOUT_NS { return false }
+            sys.yield_now()
+        } else { return false }
+    }
+    true
+}
+
+/// ちょうど n バイトを受け取る（相手が閉じたか時間切れなら false）
+fn recv_exact(s: u64, out: &mut []u8, n: usize) -> bool {
+    let mut got: usize = 0
+    let t0 = sys.time_ns()
+    while got < n {
+        let r = sys.call(CAP_NET, kura_abi.NET_RECV, 2, [s, (n - got) as u64, 0, 0])
+        if r.mr(0) == kura_abi.OK && r.mr(1) > 0 {
+            let mut k: u64 = 0
+            while k < r.mr(1) { out[got] = sys.get_byte(k); got += 1; k += 1 }
+        } else if r.mr(0) == kura_abi.E_TIMEOUT {
+            if sys.time_ns() - t0 > IO_TIMEOUT_NS { return false }
+            sys.yield_now()
+        } else { return false }
+    }
+    true
+}
+
+/// 応答の見出し（状態、長さ）
+fn send_head(s: u64, status: u8, len: u64) -> bool {
+    let h: [5]u8 = [status, (len >> 24) as u8, (len >> 16) as u8, (len >> 8) as u8, len as u8]
+    send_all(s, &h)
+}
+
+fn fail(s: u64) -> bool { send_head(s, 1, 0) }
+
+/// TPM サーバへの要求の応答（IPC バッファ）を buf の at から写す。写した数
+fn take(buf: &mut [1200]u8, at: usize, n: u64) -> usize {
+    let mut k: u64 = 0
+    while k < n && at + (k as usize) < 1200 { buf[at + k as usize] = sys.get_byte(k); k += 1 }
+    k as usize
+}
+
+/// 'P'：AK と EK の公開部分
+fn op_public(s: u64) -> bool {
+    let mut buf: [1200]u8 = [0; 1200]
+    let a = sys.call(CAP_TPM, kura_abi.TPM_PUBLIC, 1, [0, 0, 0, 0])
+    if a.mr(0) != kura_abi.OK { return fail(s) }
+    let al = a.mr(1)
+    buf[0] = (al >> 8) as u8
+    buf[1] = al as u8
+    take(&mut buf, 2, al);
+    let e = sys.call(CAP_TPM, kura_abi.TPM_PUBLIC, 1, [1, 0, 0, 0])
+    if e.mr(0) != kura_abi.OK { return fail(s) }
+    let el = e.mr(1)
+    let at = 2 + al as usize
+    buf[at] = (el >> 8) as u8
+    buf[at + 1] = el as u8
+    take(&mut buf, at + 2, el);
+    let n = at + 2 + el as usize
+    send_head(s, 0, n as u64) && send_all(s, &buf[0..n])
+}
+
+/// 'L'：イベントログ（TPM サーバから少しずつ受けて流す）
+fn op_log(s: u64) -> bool {
+    let first = sys.call(CAP_TPM, kura_abi.TPM_EVENT_LOG, 1, [0, 0, 0, 0])
+    if first.mr(0) != kura_abi.OK { return fail(s) }
+    let total = first.mr(2)
+    if !send_head(s, 0, total) { return false }
+    let mut pos: u64 = 0
+    while pos < total {
+        let r = sys.call(CAP_TPM, kura_abi.TPM_EVENT_LOG, 1, [pos, 0, 0, 0])
+        if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { return false }
+        let mut chunk: [928]u8 = [0; 928]
+        let mut k: u64 = 0
+        while k < r.mr(1) { chunk[k as usize] = sys.get_byte(k); k += 1 }
+        if !send_all(s, &chunk[0..r.mr(1) as usize]) { return false }
+        pos += r.mr(1)
+    }
+    true
+}
+
+/// 'Q'：u32 PCR の選択・nonce → u16 TPMS_ATTEST の長さ・TPMS_ATTEST・TPMT_SIGNATURE
+fn op_quote(s: u64, req: &[]u8) -> bool {
+    if req.len() < 5 || req.len() > 4 + 64 { return fail(s) }
+    let mask = ((req[0] as u64) << 24) | ((req[1] as u64) << 16) | ((req[2] as u64) << 8) | req[3] as u64
+    sys.put_bytes(&req[4..req.len()])
+    let q = sys.call(CAP_TPM, kura_abi.TPM_QUOTE, sys.words_for((req.len() - 4) as u64), [mask, (req.len() - 4) as u64, 0, 0])
+    if q.mr(0) != kura_abi.OK { return fail(s) }
+    let mut buf: [1200]u8 = [0; 1200]
+    let al = q.mr(2)
+    buf[0] = (al >> 8) as u8
+    buf[1] = al as u8
+    let n = 2 + take(&mut buf, 2, q.mr(1))
+    // SAFETY: 単一スレッド
+    unsafe { QUOTES += 1 }
+    send_head(s, 0, n as u64) && send_all(s, &buf[0..n])
+}
+
+/// 'A'：u16 credentialBlob の長さ・credentialBlob・secret → certInfo
+fn op_activate(s: u64, req: &[]u8) -> bool {
+    if req.len() < 3 { return fail(s) }
+    let bl = ((req[0] as u64) << 8) | req[1] as u64
+    if 2 + bl as usize >= req.len() { return fail(s) }
+    let sl = req.len() as u64 - 2 - bl
+    sys.put_bytes(&req[2..req.len()])
+    let a = sys.call(CAP_TPM, kura_abi.TPM_ACTIVATE, sys.words_for(bl + sl), [bl, sl, 0, 0])
+    if a.mr(0) != kura_abi.OK { return fail(s) }
+    let mut buf: [1200]u8 = [0; 1200]
+    let n = take(&mut buf, 0, a.mr(1))
+    send_head(s, 0, n as u64) && send_all(s, &buf[0..n])
+}
+
+/// 1 つの接続の要求を、相手が閉じるまで順に処理する
+fn serve(s: u64) {
+    // SAFETY: 単一スレッド
+    unsafe { SESSIONS += 1 }
+    loop {
+        let mut h: [3]u8 = [0; 3]
+        if !recv_exact(s, &mut h, 3) { break }
+        let n = ((h[1] as usize) << 8) | h[2] as usize
+        if n > REQ_MAX { fail(s); break }
+        let mut req: [700]u8 = [0; 700]
+        if n > 0 && !recv_exact(s, &mut req, n) { break }
+        let body = &req[0..n]
+        let ok = match h[0] {
+            0x50 => op_public(s)
+            0x4C => op_log(s)
+            0x51 => op_quote(s, body)
+            0x41 => op_activate(s, body)
+            0x44 => {
+                // SAFETY: 単一スレッド
+                unsafe { VERDICT = if n == 1 && body[0] == 1 { 1 } else { 2 } }
+                io.puts(if n == 1 && body[0] == 1 { "attest: the verifier accepted the quote and the event log\n" } else { "attest: the verifier REJECTED the attestation\n" })
+                send_head(s, 0, 0)
+            }
+            _ => fail(s)
+        }
+        if !ok { break }
+    }
+    sys.call(CAP_NET, kura_abi.NET_CLOSE, 1, [s, 0, 0, 0]);
+}
+
+fn status() -> [4]u64 {
+    // SAFETY: 単一スレッド
+    unsafe { [kura_abi.OK, SESSIONS, QUOTES, VERDICT] }
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    // ネットワークサーバが動き出すまで待受をやり直す
+    // 待受ソケットの番号は 0 もありうる
+    let mut l: u64 = 0
+    let mut listening = false
+    let mut tries = 0
+    loop {
+        let r = sys.call(CAP_NET, kura_abi.NET_LISTEN, 1, [kura_abi.ATTEST_PORT, 0, 0, 0])
+        if r.mr(0) == kura_abi.OK { l = r.mr(1); listening = true; break }
+        tries += 1
+        if tries > 200 { io.puts("attest: cannot listen; remote attestation is unavailable\n"); break }
+        sys.recv_timeout(server.S_SERVICE, server.S_REPLY, 50_000_000);
+    }
+    if listening {
+        io.puts("attest: listening on TCP port ")
+        io.dec(kura_abi.ATTEST_PORT)
+        io.puts(" (event log, Quote with the AK, ActivateCredential with the EK)\n")
+    }
+    loop {
+        // 状態の問い合わせを待ちながら（5 ms ごとに）接続を見る
+        let r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, 5_000_000)
+        if r.rax == kura_abi.OK {
+            let out = if r.label() == kura_abi.ATTEST_STATUS { status() } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+            sys.reply(server.S_REPLY, 0, 4, out);
+        }
+        if listening {
+            let a = sys.call(CAP_NET, kura_abi.NET_ACCEPT, 1, [l, 0, 0, 0])
+            if a.mr(0) == kura_abi.OK { serve(a.mr(1)) }
+        }
+    }
+}

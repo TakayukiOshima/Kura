@@ -469,6 +469,7 @@ fn spawn(ps: &[16]Server, n: usize, i: u64) {
     info.secure_boot = bi().secure_boot
     info.tpm = bi().tpm
     info.tpm_regs = if p.tpm && g.mmio { g.bar_va[0] } else { 0 }
+    info.tcg_log_len = if p.tpm { bi().tcg_log_len } else { 0 }
     let mut q = 0
     while q < p.ncaps {
         if eq(p.caps[q].kind, "shared") {
@@ -493,6 +494,18 @@ fn spawn(ps: &[16]Server, n: usize, i: u64) {
         while f < bi().initrd_frames_end {
             let d = b.take()
             check(inv.copy(ROOT_CN, d, ROOT_CN, f, kura_abi.R_READ), "copy initrd frame")
+            b.map(d, va, kura_abi.MAP_R)
+            va += 4096
+            f += 1
+        }
+    }
+    if p.tpm {
+        // TPM のイベントログを読取専用で写す（TPM サーバが遠隔証明の検証者に渡す）
+        let mut f = bi().tcg_log_frames_start
+        let mut va = server.TCGLOG_VA
+        while f < bi().tcg_log_frames_end {
+            let d = b.take()
+            check(inv.copy(ROOT_CN, d, ROOT_CN, f, kura_abi.R_READ), "copy event log frame")
             b.map(d, va, kura_abi.MAP_R)
             va += 4096
             f += 1
