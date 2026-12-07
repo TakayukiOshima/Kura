@@ -81,6 +81,8 @@ pub struct ServerInfo {
     /// 鍵用のメモリ（policy の key_kib、SR-10）：KEY_VA + 4096 から key_pages ページ（読み書き可）。key_stack = 1 ならスタックも鍵用のメモリ
     pub key_pages: u64
     pub key_stack: u64
+    /// このスレッドで有効な CET の機能（kura_abi.CET_IBT・CET_SHSTK、SR-05）。シャドースタックは SHSTK_VA の下に SHSTK_PAGES ページ
+    pub cet: u64
 }
 /// PCI デバイスの BAR をマップする位置（BAR i は DEV_VA + i × 1 MiB）
 pub const DEV_VA: u64 = 0x0000_7FFC_0000_0000
@@ -92,6 +94,9 @@ pub const RING_VA: u64 = 0x0000_7FF9_0000_0000
 /// 鍵用のメモリ（SR-10）：先頭のページは機械の秘密（has_machine_key のときだけ、読取専用）、その後ろに key_pages ページ。
 /// 前後のページはマップしない（あふれた読み書きはフォールトになる）
 pub const KEY_VA: u64 = 0x0000_7FF8_0000_0000
+/// シャドースタック（SR-05）：SHSTK_VA の直前の SHSTK_PAGES ページ（カーネルの MAP_SHSTK、ユーザからは読取専用に見える）
+pub const SHSTK_VA: u64 = 0x0000_7FF7_0000_0000
+pub const SHSTK_PAGES: u64 = 4
 /// test_privileges のサーバだけ：鍵用の Untyped（16 KiB、結合テストで鍵用の Frame の規則を確かめる）
 pub const S_KEY_UNTYPED: u64 = 12
 pub const S_IRQ: u64 = 10

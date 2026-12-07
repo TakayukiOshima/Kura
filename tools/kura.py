@@ -239,6 +239,71 @@ def ring_check(out, app):
     return ok
 
 
+def elf_cet(path):
+    """ELF の GNU property（PT_GNU_PROPERTY の NT_GNU_PROPERTY_TYPE_0、GNU_PROPERTY_X86_FEATURE_1_AND）の IBT・SHSTK の旗と、
+    入口の最初の 4 バイトが ENDBR64 か"""
+    d = open(path, "rb").read()
+    entry, phoff = struct.unpack_from("<QQ", d, 24)
+    phentsize, phnum = struct.unpack_from("<HH", d, 54)
+    feat, endbr = 0, False
+    for i in range(phnum):
+        typ, flags, off, va, pa, fsz, msz, al = struct.unpack_from("<IIQQQQQQ", d, phoff + i * phentsize)
+        if typ == 1 and va <= entry < va + fsz:
+            endbr = d[off + entry - va: off + entry - va + 4] == b"\xf3\x0f\x1e\xfa"
+        if typ == 0x6474e553:
+            p, end = off, off + fsz
+            while p + 12 <= end:
+                namesz, descsz, ntype = struct.unpack_from("<III", d, p)
+                name = d[p + 12:p + 12 + namesz]
+                q = p + 12 + namesz
+                q = (q + al - 1) & ~(al - 1) if al > 1 else q
+                if ntype == 5 and name == b"GNU\0":
+                    r = q
+                    while r + 8 <= q + descsz:
+                        pt, pdsz = struct.unpack_from("<II", d, r)
+                        if pt == 0xc0000002 and pdsz >= 4:
+                            feat |= struct.unpack_from("<I", d, r + 8)[0]
+                        r += 8 + ((pdsz + 7) & ~7)
+                p = q + descsz
+                p = (p + al - 1) & ~(al - 1) if al > 1 else p
+    return feat, endbr
+
+
+def cet_check():
+    """SR-05：ユーザのプログラムはすべて IBT・SHSTK の GNU property を持ち、入口が ENDBR64。カーネルはシステムコール・割込みの入口が
+    ENDBR64（カーネルの IBT（S_CET）では、これらが間接分岐の行き先になる）"""
+    bad = []
+    for name, d in PROGRAMS:
+        if name == "linux.elf":
+            continue  # Linux 互換レイヤは CET なしの Linux のプログラム（musl）を同じスレッドで動かすので、CET を宣言しない
+        path = os.path.join(KURA, d, "target", "release", "kura_" + os.path.basename(d))
+        feat, endbr = elf_cet(path)
+        if feat & 3 != 3 or not endbr:
+            bad.append("%s (property %#x, entry %s)" % (name, feat, "endbr64" if endbr else "no endbr64"))
+    kelf = os.path.join(KURA, "kernel", "target", "release", "kura_kernel")
+    tool = shutil.which("objdump") or shutil.which("llvm-objdump")
+    out = subprocess.run([tool, "-d", "--no-show-raw-insn", kelf], capture_output=True, text=True, check=True).stdout
+    # 入口の記号（同じアドレスに別名があることがあるので、nm のアドレスで探す）
+    syms = {}
+    for l in subprocess.run(["nm", kelf], capture_output=True, text=True, check=True).stdout.splitlines():
+        f = l.split()
+        if len(f) == 3 and re.fullmatch(r"kura_syscall_entry|isr\d+", f[2]):
+            syms[int(f[0], 16)] = f[2]
+    first = {}
+    for l in out.splitlines():
+        m = re.match(r"^\s*([0-9a-f]+):\s+(.*)$", l)
+        if m:
+            a = int(m.group(1), 16)
+            if a in syms and syms[a] not in first:
+                first[syms[a]] = m.group(2).startswith("endbr64")
+    missing = [k for k, v in first.items() if not v]
+    if "kura_syscall_entry" not in first or len(first) < 33 or missing:
+        bad.append("kernel entry stubs without endbr64: %s (%d found)" % (", ".join(missing[:5]) or "-", len(first)))
+    if bad:
+        return "CET-CHECK: FAIL " + "; ".join(bad)
+    return "CET-CHECK: PASS %d Kura ELFs have IBT+SHSTK properties and ENDBR64 entries (Linux compat excluded); kernel has %d ENDBR64 entry stubs" % (len(PROGRAMS) - 1, len(first))
+
+
 def check_indirect(elf):
     found = indirect_branches(elf)
     if found:
@@ -1210,7 +1275,9 @@ def main():
             print(dc[-1])
         ic = check_indirect(os.path.join(BUILD, "esp", "kura", "kernel.elf"))
         print(ic)
-        ok = ("KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
+        cc = cet_check()
+        print(cc)
+        ok = ("CET-CHECK: PASS" in cc and "KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
               and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux") and msi_check(out)

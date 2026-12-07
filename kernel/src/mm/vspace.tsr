@@ -14,6 +14,8 @@ pub const PTE_W: u64 = 2
 pub const PTE_U: u64 = 4
 pub const PTE_PS: u64 = 128
 pub const PTE_NX: u64 = 1 << 63
+/// Dirty。R/W = 0 と組み合わせるとシャドースタックのページ（Intel CET）
+pub const PTE_D: u64 = 64
 pub const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
 
 /// ASID から VSpace（PML4 の物理アドレス）への対応表。0 番は「未割当」（6.2）
@@ -107,6 +109,8 @@ pub fn pte_flags(perm: u64) -> u64 {
     match perm {
         kura_abi.MAP_R => PTE_P | PTE_U | PTE_NX
         kura_abi.MAP_RW => PTE_P | PTE_U | PTE_W | PTE_NX
+        // シャドースタック：R/W = 0、Dirty = 1（CET のない CPU ではただの読取専用のページ）
+        kura_abi.MAP_SHSTK => PTE_P | PTE_U | PTE_D | PTE_NX
         _ => PTE_P | PTE_U
     }
 }
@@ -117,7 +121,9 @@ pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm: u64) -> u64 {
     let size: u64 = 1u64 << f.size_bits()
     if vaddr & (size - 1) != 0 { return kura_abi.E_ALIGNMENT }
     if vaddr < kura_abi.USER_MIN || vaddr > kura_abi.USER_MAX - (size - 1) { return kura_abi.E_RANGE }
-    if perm > kura_abi.MAP_RX { return kura_abi.E_INVALID_ARGUMENT }
+    if perm > kura_abi.MAP_SHSTK { return kura_abi.E_INVALID_ARGUMENT }
+    // シャドースタックは CPU が書くので書込み権が要る。デバイスのメモリ・鍵用のメモリには置かない
+    if perm == kura_abi.MAP_SHSTK && (!f.has(kura_abi.R_WRITE) || is_device_pa(f.obj()) || keymem.contains(f.obj())) { return kura_abi.E_PERMISSION_DENIED }
     if perm == kura_abi.MAP_RX && !f.has(kura_abi.R_EXECUTE) { return kura_abi.E_PERMISSION_DENIED }
     // 鍵用の Frame は実行可でマップしない（SR-10）
     if perm == kura_abi.MAP_RX && keymem.contains(f.obj()) { return kura_abi.E_PERMISSION_DENIED }

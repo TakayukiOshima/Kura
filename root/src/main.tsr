@@ -423,6 +423,18 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         unsafe { MK_MAPPED = i + 1 }
     }
     b.map(ipcbuf, sys.IPC_BUFFER_VA, kura_abi.MAP_RW)
+    // ---- CET（SR-05）----
+    // ELF の GNU property が IBT・SHSTK を宣言し、CPU が対応していれば有効にする（Linux のアプリ（musl）は対象外）。
+    // シャドースタックの Frame は root の CSpace に残り、サーバを消すと Untyped の revoke で戻る
+    let cet = if linux { 0 } else { elf.cet_features(elfimg, &el) & bi().cet }
+    if cet & kura_abi.CET_SHSTK != 0 {
+        let mut ss: u64 = 0
+        while ss < server.SHSTK_PAGES {
+            let f = b.make(kura_abi.OBJ_FRAME, 12)
+            b.map(f, server.SHSTK_VA - (ss + 1) * 4096, kura_abi.MAP_SHSTK)
+            ss += 1
+        }
+    }
     // SAFETY: INFO_PAGE は root だけが使う一時領域
     let info = unsafe { &mut *(&mut INFO_PAGE as *mut [4096]u8 as *mut ServerInfo) }
     info.magic = server.INFO_MAGIC
@@ -453,6 +465,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.has_machine_key = if mk { 1 } else { 0 }
     info.key_pages = key_pages
     info.key_stack = if keyed { 1 } else { 0 }
+    info.cet = cet
     info.tpm = bi().tpm
     info.tpm_regs = if p.tpm && g.mmio { g.bar_va[0] } else { 0 }
     let mut q = 0
@@ -600,6 +613,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
     check(inv.sc_configure(sc, bi().sched_control_start + core, p.budget_us * 1000, p.period_us * 1000), "sc configure")
     check(inv.sc_bind(sc, tcb), "sc bind")
+    // 最初の命令より前に有効にする（シャドースタックは空の状態から始まる）
+    if cet != 0 { check(inv.tcb_set_cet(tcb, cet, if cet & kura_abi.CET_SHSTK != 0 { server.SHSTK_VA } else { 0 }), "enable CET") }
     check(inv.tcb_write_registers5(tcb, true, el.entry, STACK_TOP - 8, server.INFO_VA, 0), "start thread")
 }
 
@@ -642,6 +657,11 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     io.puts(" core, ")
     io.dec(b.numa_nodes)
     io.puts(" NUMA node)\n")
+    io.puts("root: CET: user IBT ")
+    io.puts(if b.cet & kura_abi.CET_IBT != 0 { "on" } else { "unavailable" })
+    io.puts(", user shadow stacks ")
+    io.puts(if b.cet & kura_abi.CET_SHSTK != 0 { "on" } else { "unavailable" })
+    io.puts("\n")
     if b.numa_nodes > 1 {
         let mut nd: u64 = 0
         while nd < b.numa_nodes {

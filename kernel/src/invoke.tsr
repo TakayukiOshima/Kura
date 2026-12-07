@@ -36,6 +36,7 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_BIND_NOTIFICATION) => (w, 0, 1)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_FOREIGN_ABI) => (w, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_TLS) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_CET) => (w, 2, 0)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => (w, 3, 1)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => (w, 1, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
@@ -264,6 +265,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             tcb(c.obj()).ctx[18] = a0
             kura_abi.OK
         }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_CET) => kura_kernel.arch.cet.set(c.obj(), a0, a1)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => {
             if a1 == 0 || a0 == 0 || a0 > a1 || a2 > types.MAX_REFILLS as u64 { return kura_abi.E_RANGE }
             let scp = c.obj()

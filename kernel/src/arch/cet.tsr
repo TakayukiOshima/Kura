@@ -1,0 +1,132 @@
+//! Intel CET（制御フロー保護、SR-05）。Linux と同じ範囲で使う：
+//!
+//! - カーネルの IBT：S_CET.ENDBR_EN。カーネルは `cf-protection = "branch"` でビルドし（関数の入口に endbr64）、
+//!   割込み・例外・syscall の入口（entry.S）にも endbr64 を置く。カーネルには間接分岐がない（retpoline、SR-06）ので、
+//!   IBT が実際に効くのはカーネルへの入口だけ。
+//! - ユーザのシャドースタックと IBT：スレッドごとに L_TCB_SET_CET で有効にする（一度有効にしたら外せない）。
+//!   U_CET と PL3_SSP はスレッドごとの値で、カーネルに入るときに TCB へ退避し、ユーザへ戻るときに書き戻す。
+//!   シャドースタックのページは Frame Map の MAP_SHSTK（ページ表の R/W = 0、Dirty = 1）でマップする。
+//!   root task は PT_GNU_PROPERTY に IBT・SHSTK のある実行ファイル（Kura のサーバ）にだけ有効にし、
+//!   シャドースタックの Frame のケイパビリティは自分が持つ（サーバは書き換えられるマップを作れない）。
+//! - カーネルのシャドースタック（S_CET.SH_STK_EN）は使わない（Linux も使っていない。コアごとのカーネルスタックと
+//!   割込みのスタックの切替えに、それぞれシャドースタックとトークンが要る）。
+//!
+//! CPU が CET を持たなければ何もしない（CPUID.7.0:ECX[7] = シャドースタック、EDX[20] = IBT）。
+
+use kura_kernel.arch.cpu
+use kura_kernel.console
+use kura_kernel.object.types.tcb
+use kura_abi
+
+const MSR_U_CET: u64 = 0x6A0
+const MSR_S_CET: u64 = 0x6A2
+const MSR_PL3_SSP: u64 = 0x6A7
+/// U_CET・S_CET のビット：シャドースタック、ENDBR の検査、旧来のコードの許可表（使わない）
+pub const SH_STK_EN: u64 = 1
+pub const ENDBR_EN: u64 = 4
+const CR4_CET: u64 = 1 << 23
+
+/// TCB の ctx の中の CET の状態（entry.S の context の 21・22 番目、ほかでは使わない）：U_CET の値と PL3_SSP
+pub const CTX_U_CET: usize = 21
+pub const CTX_SSP: usize = 22
+
+static mut SS: bool = false
+static mut IBT: bool = false
+/// コアごとに、いま U_CET に入っている値（CET を使わないスレッドの間では書き直さない）
+static mut LOADED: [64]u64 = [0; 64]
+
+/// CPU の機能を調べる（BSP で一度、コアの設定より前）
+pub fn init() {
+    let (max, _, _, _) = cpu.cpuid(0, 0)
+    let (_, _, c7, d7) = if max >= 7 { cpu.cpuid(7, 0) } else { (0, 0, 0, 0) }
+    // SAFETY: 起動処理（BSP だけが動いている）
+    unsafe {
+        SS = (c7 >> 7) & 1 == 1
+        IBT = (d7 >> 20) & 1 == 1
+    }
+    console.puts("kura: CET: shadow stack ")
+    console.puts(if shstk() { "available" } else { "not available" })
+    console.puts(", IBT ")
+    console.puts(if ibt() { "available (kernel IBT on; user shadow stacks and IBT per thread)\n" } else if shstk() { "not available (user shadow stacks per thread)\n" } else { "not available\n" })
+}
+
+pub fn shstk() -> bool {
+    // SAFETY: 起動時に決めた後は読むだけ
+    unsafe { SS }
+}
+
+pub fn ibt() -> bool {
+    // SAFETY: 同上
+    unsafe { IBT }
+}
+
+pub fn available() -> bool { shstk() || ibt() }
+
+/// コアごとの設定（CR0.WP を立てた後）：CR4.CET、カーネルの IBT、ユーザの CET は無効から始める
+pub fn init_core(ci: u64) {
+    if !available() { return }
+    cpu.write_cr4(cpu.read_cr4() | CR4_CET)
+    cpu.wrmsr(MSR_S_CET, if ibt() { ENDBR_EN } else { 0 })
+    cpu.wrmsr(MSR_U_CET, 0)
+    if shstk() { cpu.wrmsr(MSR_PL3_SSP, 0) }
+    // SAFETY: このコアの欄だけを触る
+    unsafe { LOADED[(ci % 64) as usize] = 0 }
+}
+
+/// カーネルに入ったとき：いまのスレッドの U_CET（IBT の追跡の状態を含む）と PL3_SSP を TCB へ退避する。
+/// 退避するのはこのコアに読み込んだ値だけ（動いている間に L_TCB_SET_CET で足した設定は残す）
+pub fn save(ci: u64, tp: u64) {
+    if tp == 0 || !available() { return }
+    // SAFETY: このコアの欄だけを読む（ビッグカーネルロックの内側）
+    let cur = unsafe { LOADED[(ci % 64) as usize] }
+    if cur == 0 { return }
+    let t = tcb(tp)
+    t.ctx[CTX_U_CET] = cpu.rdmsr(MSR_U_CET) | (t.ctx[CTX_U_CET] & (SH_STK_EN | ENDBR_EN))
+    if shstk() && cur & SH_STK_EN != 0 { t.ctx[CTX_SSP] = cpu.rdmsr(MSR_PL3_SSP) }
+}
+
+/// ユーザへ戻る前：次のスレッドの U_CET と PL3_SSP を書く（どちらも CET を使わなければ書かない）
+pub fn load(ci: u64, tp: u64) {
+    if !available() { return }
+    let t = tcb(tp)
+    let v = t.ctx[CTX_U_CET]
+    // SAFETY: このコアの欄だけを触る（ビッグカーネルロックの内側）
+    let cur = unsafe { LOADED[(ci % 64) as usize] }
+    if v == 0 && cur == 0 { return }
+    cpu.wrmsr(MSR_U_CET, v)
+    if shstk() { cpu.wrmsr(MSR_PL3_SSP, if v & SH_STK_EN != 0 { t.ctx[CTX_SSP] } else { 0 }) }
+    // SAFETY: 同上
+    unsafe { LOADED[(ci % 64) as usize] = v }
+}
+
+/// L_TCB_SET_CET：flags（kura_abi.CET_IBT・CET_SHSTK）を有効にする。ssp はシャドースタックの先頭（CET_SHSTK を新しく有効にするとき）。
+/// 一度有効にしたものは外せない（侵入されたスレッドが自分の保護を外せないように）
+pub fn set(tp: u64, flags: u64, ssp: u64) -> u64 {
+    if flags & !(kura_abi.CET_IBT | kura_abi.CET_SHSTK) != 0 { return kura_abi.E_INVALID_ARGUMENT }
+    if flags & kura_abi.CET_SHSTK != 0 && !shstk() { return kura_abi.E_ILLEGAL_OPERATION }
+    if flags & kura_abi.CET_IBT != 0 && !ibt() { return kura_abi.E_ILLEGAL_OPERATION }
+    let t = tcb(tp)
+    let old = t.ctx[CTX_U_CET]
+    let mut v = old
+    if flags & kura_abi.CET_SHSTK != 0 && old & SH_STK_EN == 0 {
+        // シャドースタックの先頭：8 バイト境界のユーザのアドレス（ページの種類は CPU が使うときに確かめる）
+        if ssp & 7 != 0 || ssp < kura_abi.USER_MIN || ssp > kura_abi.USER_MAX + 1 { return kura_abi.E_RANGE }
+        t.ctx[CTX_SSP] = ssp
+        v |= SH_STK_EN
+    }
+    if flags & kura_abi.CET_IBT != 0 { v |= ENDBR_EN }
+    t.ctx[CTX_U_CET] = v
+    kura_abi.OK
+}
+
+/// 制御保護例外（#CP、ベクタ 21）のエラーコードの名前
+pub fn cp_reason(err: u64) -> &'static str {
+    match err & 0x7FFF {
+        1 => "near return address mismatch (shadow stack)"
+        2 => "far return mismatch (shadow stack)"
+        3 => "indirect branch without endbr64 (IBT)"
+        4 => "shadow stack restore token"
+        5 => "shadow stack busy token"
+        _ => "other"
+    }
+}

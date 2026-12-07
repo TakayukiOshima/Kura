@@ -285,9 +285,9 @@ extern "C" fn _start(info: u64) -> ! {
     let f = new_obj(kura_abi.OBJ_FRAME, 12)
     let e1 = map(f, 0x0000_6000_0000_0000, kura_abi.MAP_RW)
     let e2 = map(f, 0x0000_6000_0001_0000, kura_abi.MAP_RX)
-    // W と X を同時に要求する値はそもそも存在しない（権限は R / RW / RX のみ）：3 は InvalidArgument
+    // W と X を同時に要求する値はそもそも存在しない（権限は R / RW / RX / SHSTK のみ）：それ以外は InvalidArgument
     let f2 = new_obj(kura_abi.OBJ_FRAME, 12)
-    let e3 = map(f2, 0x0000_6000_0002_0000, 3)
+    let e3 = map(f2, 0x0000_6000_0002_0000, kura_abi.MAP_SHSTK + 1)
     result("T-03", e1 == kura_abi.OK && e2 == kura_abi.E_ILLEGAL_OPERATION && e3 == kura_abi.E_INVALID_ARGUMENT, kura_abi.error_name(e2))
 
     // T-04：子を持つ Untyped を revoke し、同じ範囲を再 retype → 内容がすべて 0
@@ -510,6 +510,7 @@ extern "C" fn _start(info: u64) -> ! {
     }
 
     key_memory_tests()
+    cet_tests()
     tpm_tests()
     audit_tests()
 
@@ -587,6 +588,111 @@ fn key_memory_tests() {
     let ok4 = er == kura_abi.OK && rd(KEY_TEST_VA + 8) == 0
     inv.frame_unmap(g2)
     result("KM-4", ok4, "SR-10: key memory is wiped when freed and reused")
+}
+
+// ---------------- SR-05：CET（シャドースタック・IBT） ----------------
+
+const CET_TEST_VA: u64 = 0x0000_6B00_0000_0000
+
+/// 書く（シャドースタックのページへの普通の書込みはページフォールトになるはず）
+extern "C" fn writer(dst: u64, out: u64) {
+    wr(dst, 0x0BAD)
+    loop { wr(out, rd(out) + 1) }
+}
+
+/// ENDBR64 のない位置へ間接呼出しをする（IBT が有効なら #CP）。reader の先頭の ENDBR64（4 バイト）の次へ飛ぶ
+extern "C" fn bad_branch(src: u64, out: u64) {
+    // SAFETY: 試験のための不正な関数ポインタ。IBT がなければ reader の本体がそのまま動く
+    let f = unsafe { intrinsics.transmute[u64, extern "C" fn(u64, u64)](fnaddr2(reader) + 4) }
+    f(src, out)
+}
+
+/// スレッドを動かし、障害の通知（ラベル、mr0、mr1）か、時間切れなら out の回数を返す。cet != 0 なら開始前に CET を有効にする
+fn cet_thread(entry: u64, a0: u64, idx: u64, cet: u64, ssp: u64) -> (u64, u64, u64, u64) {
+    let fep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let rp = new_obj(kura_abi.OBJ_REPLY, 0)
+    let t = new_obj(kura_abi.OBJ_TCB, 0)
+    let ib = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(ib, sys.ipc_buffer_va(idx), kura_abi.MAP_RW)
+    let st = T2_STACK + 0x100000 * idx
+    let mut k: u64 = 0
+    while k < 2 {
+        let f = new_obj(kura_abi.OBJ_FRAME, 12)
+        map(f, st - (k + 1) * 4096, kura_abi.MAP_RW)
+        k += 1
+    }
+    let out = st - 2 * 4096
+    inv.tcb_configure(t, fep, sys.ipc_buffer_va(idx), CN, VS, ib)
+    inv.tcb_set_priority(t, server.S_TCB, 100, 100)
+    let ec = if cet != 0 { inv.tcb_set_cet(t, cet, ssp) } else { kura_abi.OK }
+    inv.tcb_write_registers5(t, false, entry, st - 8, a0, out)
+    let sc = new_obj(kura_abi.OBJ_SCHED_CONTEXT, 0)
+    inv.sc_configure(sc, server.S_SCHED_CONTROL, 1_000_000, 10_000_000)
+    inv.sc_bind(sc, t)
+    inv.tcb_resume(t)
+    let r = sys.recv_timeout(fep, rp, 2_000_000_000)
+    inv.tcb_suspend(t)
+    if ec != kura_abi.OK { return (0xFFFF, ec, 0, 0) }
+    if r.err() == kura_abi.OK { (r.label(), r.mr(0), r.mr(1), rd(out)) } else { (0, 0, 0, rd(out)) }
+}
+
+fn cet_tests() {
+    let inf = server.info()
+    // CET-1：シャドースタックのページ（MAP_SHSTK）は読めるが、普通の書込みはできない。書込み権のない Frame・鍵用の Frame はマップできない
+    let f = new_obj(kura_abi.OBJ_FRAME, 12)
+    let e1 = map(f, CET_TEST_VA, kura_abi.MAP_SHSTK)
+    let z = e1 == kura_abi.OK && rd(CET_TEST_VA) == 0
+    let w = cet_thread(fnaddr2(writer), CET_TEST_VA, 22, 0, 0)
+    let ro = slot()
+    inv.copy(CN, ro, CN, new_obj(kura_abi.OBJ_FRAME, 12), kura_abi.R_READ)
+    let e2 = map(ro, CET_TEST_VA + 4096, kura_abi.MAP_SHSTK)
+    // 鍵用のメモリが残っていなければ、この確認は省く
+    let kf = slot()
+    let ek = inv.retype(server.S_KEY_UNTYPED, kura_abi.OBJ_FRAME, 12, CN, kf, 1)
+    let e3 = if ek == kura_abi.OK { map(kf, CET_TEST_VA + 8192, kura_abi.MAP_SHSTK) } else { kura_abi.E_PERMISSION_DENIED }
+    let e4 = map(new_obj(kura_abi.OBJ_FRAME, 12), CET_TEST_VA + 12288, kura_abi.MAP_SHSTK + 1)
+    result("CET-1", z && w.0 == kura_abi.L_FAULT_PAGE && w.1 == CET_TEST_VA && w.2 & 2 != 0 && e2 == kura_abi.E_PERMISSION_DENIED
+        && e3 == kura_abi.E_PERMISSION_DENIED && e4 == kura_abi.E_INVALID_ARGUMENT,
+        "SR-05: shadow-stack pages are user-readable but not writable by normal stores; read-only, key and unknown mappings are refused")
+    // CET-2：L_TCB_SET_CET の引数の検査。CPU にない機能は IllegalOperation（root が起動情報に書いた値と一致）
+    let t = new_obj(kura_abi.OBJ_TCB, 0)
+    let eb = inv.tcb_set_cet(t, 4, 0)
+    let ei = inv.tcb_set_cet(t, kura_abi.CET_IBT, 0)
+    let es = inv.tcb_set_cet(t, kura_abi.CET_SHSTK, CET_TEST_VA + 4)
+    let ibt_hw = ei == kura_abi.OK
+    let ss_hw = es == kura_abi.E_RANGE
+    let mut hw: u64 = 0
+    if ibt_hw { hw |= kura_abi.CET_IBT }
+    if ss_hw { hw |= kura_abi.CET_SHSTK }
+    let consistent = (ei == kura_abi.OK || ei == kura_abi.E_ILLEGAL_OPERATION) && (es == kura_abi.E_RANGE || es == kura_abi.E_ILLEGAL_OPERATION) && inf.cet == hw
+    io.puts("KTEST: CET-2 hardware: IBT ")
+    io.puts(if ibt_hw { "yes" } else { "no" })
+    io.puts(", shadow stack ")
+    io.puts(if ss_hw { "yes" } else { "no" })
+    io.puts("; this thread: ")
+    io.hex(inf.cet)
+    io.puts("\n")
+    result("CET-2", eb == kura_abi.E_INVALID_ARGUMENT && consistent,
+        "SR-05: L_TCB_SET_CET checks its flags and shadow-stack pointer and refuses features the CPU lacks; root enabled what the CPU and ELF support")
+    // CET-3（CET のある CPU）：IBT の有効なスレッドの ENDBR64 のない位置への間接呼出しは #CP、シャドースタックの有効なスレッドは普通に動く
+    if !ibt_hw && !ss_hw {
+        io.puts("KTEST: CET-3 SKIP the CPU has no CET (runtime enforcement not exercised)\n")
+        return
+    }
+    let mut ok3 = true
+    if ibt_hw {
+        let b = cet_thread(fnaddr2(bad_branch), CET_TEST_VA, 23, kura_abi.CET_IBT, 0)
+        let b0 = cet_thread(fnaddr2(bad_branch), CET_TEST_VA, 24, 0, 0)
+        ok3 = ok3 && b.0 == kura_abi.L_FAULT_CONTROL && b.1 & 0x7FFF == 3 && b0.0 == 0 && b0.3 > 0
+    }
+    if ss_hw {
+        let ssf = new_obj(kura_abi.OBJ_FRAME, 12)
+        let ssva = CET_TEST_VA + 0x10000
+        map(ssf, ssva, kura_abi.MAP_SHSTK)
+        let r = cet_thread(fnaddr2(reader), CET_TEST_VA, 25, kura_abi.CET_SHSTK, ssva + 4096)
+        ok3 = ok3 && r.0 == 0 && r.3 > 0
+    }
+    result("CET-3", ok3, "SR-05: an indirect branch to a non-ENDBR64 target raises #CP under IBT, and shadow-stack threads run normally")
 }
 
 /// SR-07・SR-08：計測ブート・鍵の封印・巻き戻しの検知（TPM があるとき）

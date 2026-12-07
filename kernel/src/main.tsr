@@ -122,6 +122,7 @@ extern "C" fn kura_main(handoff: u64) {
     // Spectre v2 の対策と PCID：CPU の機能を調べて方針を決める（コアの設定で使う）
     kura_kernel.arch.spec.init()
     kura_kernel.arch.pcid.init()
+    kura_kernel.arch.cet.init()
     gdt.init_core(0)
     // SAFETY: 起動時に BSP だけが実行する。CLEAN_FPU は fxsave に必要な 16 バイト境界の 512 バイトの静的領域
     unsafe {
