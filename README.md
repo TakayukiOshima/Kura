@@ -63,9 +63,23 @@ python3 tools/kura.py test-loader-update
 python3 tools/kura.py test-nginx
 ```
 
+```bash
+python3 tools/kura.py test-secureboot
+```
+
 `build` は全パッケージをビルドし、initrd（サーバの ELF・policy.toml・/srv/www）を作り、カーネルと initrd のハッシュに開発用の鍵で
 Ed25519 署名した `boot.sig` を付けて `build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `keys/` に作られ、
 公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
+
+UEFI Secure Boot（FR-01）：`build` はブートローダ（`BOOTX64.EFI`）を Secure Boot の db の鍵で Authenticode 署名する（PKCS#7 SignedData、
+SHA-256・RSA 2048。`tools/secureboot.py` が Python の `cryptography` だけで作る）。鍵（PK・KEK・db、自己署名の証明書）は初回に `keys/secureboot/` に作られる。
+QEMU では Secure Boot 版の OVMF（`OVMF_CODE_4M.secboot.fd`、SMM が要るので `-machine q35,smm=on`）を使い、空の変数ストアに PK・KEK・db を
+書いて Secure Boot を有効にしたもの（`build/OVMF_VARS.fd`）で起動する（`KURA_SECUREBOOT=0` で通常の OVMF・Secure Boot なし）。
+ブートローダは起動時に `KURA-BOOT: UEFI Secure Boot: enabled` を表示し、状態を BootInfo・ServerInfo の `secure_boot` で渡す（ktest の SB-1）。
+`test-secureboot` は、db の鍵で署名したブートローダが動くこと、未署名・署名した後で 1 バイト変えたもの・db にない鍵（KEK）で署名したものを
+ファームウェアが拒む（Access Denied）こと、Secure Boot の下でブートローダが署名のない新しいブートローダへの更新を拒むことを確かめる。
+Authenticode のハッシュは署名を除いて計算されるので、署名しても PCR 4（TPM の封印）は変わらない。実機では、`keys/secureboot/` の証明書
+（`PK.crt`・`KEK.crt`・`db.crt`）をファームウェアの設定画面で登録する（または Setup Mode で書き込む）。
 
 結合テストでは、Linux の静的な実行ファイル（`tests/linux/hello.c` を clang でビルドしたもの）を Linux 互換レイヤの上で動かし、`LINUX-TEST: done, 0 failure(s)` で終わることも確かめる。
 同じ実行ファイルは Linux の上でもそのまま動く（`/srv/www/index.html` を用意して実行する）。
@@ -261,6 +275,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`） |
+| SB-1 | UEFI Secure Boot（PK・KEK・db を登録した OVMF）で起動（FR-01） | 合格（ブートローダは SecureBoot = 1・SetupMode = 0 を読み、root task・ktest まで状態が届く。`test-secureboot`：未署名・改ざん・db にない鍵のブートローダはファームウェアが Access Denied、署名のない更新はブートローダが拒否） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
 | T-12 | io_uring を使う nginx | 合格（`test-nginx`：上流の nginx 1.24.0 を musl で静的リンクしたものが、ホストからの HTTP 要求に virtio-net と TCP/IP スタック経由で答え（静的ファイル・sendfile・keep-alive・範囲の要求・404）、/data にアクセスログを書き、SIGTERM で正しく終わる。上流の nginx は io_uring を使わず epoll を使うため、io_uring は次の静的実行ファイルで確かめる。`tests/linux/hello.c`：ファイル・ソケット・epoll・sendfile・io_uring の読取り・clone と futex。`tests/linux/httpd.c`：ホストからの HTTP 要求に virtio-net と TCP/IP スタック経由で答え、256 KiB のファイルを壊さずに返す（TCG で 約 300 KiB/s）。対象外の io_uring の操作は -ENOSYS となり監査に記録される） |
@@ -343,7 +358,7 @@ SMP の試験（FR-10）：
 
 | 要件 | 状態 | 内容 |
 |---|---|---|
-| FR-01 | △ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 による計測ブートと鍵の封印に対応（SR-07）。UEFI Secure Boot でのローダ自身の検証は未対応（ローダは TPM の PCR 4 で計測され、違うローダには鍵が出ない） |
+| FR-01 | ○ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 による計測ブートと鍵の封印に対応（SR-07）。UEFI Secure Boot：ブートローダは db の鍵で Authenticode 署名され（`tools/secureboot.py`）、ファームウェアが確かめてから動く。信頼の連鎖はファームウェア → ブートローダ（Authenticode、RSA 2048・SHA-256）→ カーネル・initrd（Ed25519）→ root task。ブートローダは変数 SecureBoot・SetupMode を読んで状態を Handoff・BootInfo・ServerInfo で渡し（SB-1）、Secure Boot の下では署名のない新しいブートローダへの更新を拒む。ファームウェアが未署名・改ざん・db にない鍵のブートローダを拒むことは `test-secureboot` で確かめる。鍵は開発用（`keys/secureboot/`）で、dbx（失効）の運用・Microsoft の鍵との共存（shim）はない |
 | FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
 | FR-03 | ○ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）、CPU アフィニティの指定（policy.toml の core、TCB の SetAffinity） |
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
@@ -420,7 +435,7 @@ SMP の試験（FR-10）：
 ## 今後の作業
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、IOMMU の AMD-Vi・x2APIC の割込みの再マップ・非コヒーレントな VT-d 装置への対応、
-ファームウェアの更新（PCR 0）での再封印・TPM の測定ログ（イベントログ）を使った遠隔証明、UEFI Secure Boot、大きなファイル、NIC のマルチキュー（RSS）、UDP の共有リング、IPv6 の重複アドレス検出（DAD）と DHCPv6、
+ファームウェアの更新（PCR 0）での再封印・TPM の測定ログ（イベントログ）を使った遠隔証明、Secure Boot の dbx（失効した署名）の更新と本番の鍵の管理、大きなファイル、NIC のマルチキュー（RSS）、UDP の共有リング、IPv6 の重複アドレス検出（DAD）と DHCPv6、
 Linux 互換（nginx の master・worker の構成（fork）、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、Isabelle/HOL・Coq による証明、カバレッジに導かれたファジングの被験物を増やす（ブロックサーバのジャーナル、Linux 互換レイヤ、カーネルの IPC）、実機での性能測定。
 
 ## 履歴

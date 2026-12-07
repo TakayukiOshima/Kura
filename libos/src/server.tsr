@@ -83,6 +83,8 @@ pub struct ServerInfo {
     pub key_stack: u64
     /// このスレッドで有効な CET の機能（kura_abi.CET_IBT・CET_SHSTK、SR-05）。シャドースタックは SHSTK_VA の下に SHSTK_PAGES ページ
     pub cet: u64
+    /// UEFI Secure Boot の状態（kura_abi.boot.SB_* の旗、FR-01）
+    pub secure_boot: u64
 }
 /// PCI デバイスの BAR をマップする位置（BAR i は DEV_VA + i × 1 MiB）
 pub const DEV_VA: u64 = 0x0000_7FFC_0000_0000

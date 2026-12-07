@@ -466,6 +466,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.key_pages = key_pages
     info.key_stack = if keyed { 1 } else { 0 }
     info.cet = cet
+    info.secure_boot = bi().secure_boot
     info.tpm = bi().tpm
     info.tpm_regs = if p.tpm && g.mmio { g.bar_va[0] } else { 0 }
     let mut q = 0
@@ -657,6 +658,9 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     io.puts(" core, ")
     io.dec(b.numa_nodes)
     io.puts(" NUMA node)\n")
+    io.puts("root: UEFI Secure Boot ")
+    io.puts(if b.secure_boot & boot.SB_ENABLED != 0 { "enabled: the boot loader was verified by the firmware, the kernel and initrd by the boot loader\n" }
+        else { "not enabled: only the kernel and initrd were verified (by the boot loader)\n" })
     io.puts("root: CET: user IBT ")
     io.puts(if b.cet & kura_abi.CET_IBT != 0 { "on" } else { "unavailable" })
     io.puts(", user shadow stacks ")

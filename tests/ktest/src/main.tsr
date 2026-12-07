@@ -511,6 +511,14 @@ extern "C" fn _start(info: u64) -> ! {
 
     key_memory_tests()
     cet_tests()
+    // SB-1（FR-01）：UEFI Secure Boot で起動した（ファームウェアがブートローダの署名を db の鍵で確かめた）。
+    // 有効でない起動（KURA_SECUREBOOT=0）では SKIP。拒まれる場合（未署名・改ざん・別の鍵）は tools/kura.py test-secureboot が確かめる
+    let sbs = server.info().secure_boot
+    if sbs & boot.SB_ENABLED != 0 {
+        result("SB-1", sbs & boot.SB_SETUP_MODE == 0, "FR-01: booted with UEFI Secure Boot (the firmware verified the boot loader's signature against db)")
+    } else {
+        io.puts("KTEST: SB-1 SKIP UEFI Secure Boot is not enabled\n")
+    }
     tpm_tests()
     audit_tests()
 

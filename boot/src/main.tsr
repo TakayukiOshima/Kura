@@ -164,6 +164,30 @@ fn write_file(root: u64, name: &str, addr: u64, len: u64) -> bool {
     ok && fl
 }
 
+/// UEFI Secure Boot の状態（boot.SB_* の旗、FR-01）。efi_main の最初に決める
+static mut SECURE_BOOT: u64 = 0
+
+/// UEFI Secure Boot の状態を読む（EFI_GLOBAL_VARIABLE の SecureBoot・SetupMode）
+fn secure_boot_state(e: &Efi) -> u64 {
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    efi.guid(gp, 0x8be4df61, 0x93ca, 0x11d2, [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c])
+    let mut f: u64 = 0
+    match e.var_u8("SecureBoot", gp) { Some(1) => f |= boot.SB_ENABLED, _ => {} }
+    match e.var_u8("SetupMode", gp) { Some(1) => f |= boot.SB_SETUP_MODE, _ => {} }
+    f
+}
+
+/// PE の証明書の表（DataDirectory の 4 番、Authenticode の署名）の大きさ。PE32+ でなければ 0
+fn pe_cert_size(addr: u64, len: u64) -> u64 {
+    if len < 0x40 { return 0 }
+    let off = efi.rd32(addr + 0x3C) as u64
+    if off + 24 + 112 + 40 > len || efi.rd32(addr + off) != 0x4550 { return 0 }
+    let opt = addr + off + 24
+    if efi.rd32(opt) & 0xFFFF != 0x20B { return 0 }
+    efi.rd32(opt + 112 + 4 * 8 + 4) as u64
+}
+
 const UPDATE_SIG: &str = "\\kura\\update\\loader.sig"
 const UPDATE_EFI: &str = "\\kura\\update\\BOOTX64.EFI"
 const LOADER_PATH: &str = "\\EFI\\BOOT\\BOOTX64.EFI"
@@ -194,6 +218,12 @@ fn loader_update(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot
     let fh = sha256.hash(bytes(fa, fl))
     i = 0
     while i < 32 { if fh[i] != m[16 + i] { return update_refused(root, "BOOTX64.EFI does not match the signed hash") }; i += 1 }
+    // Secure Boot が有効なら、署名（Authenticode）のないブートローダは入れない（入れると次の起動でファームウェアに拒まれる）。
+    // 署名が db の鍵のものかはファームウェアが確かめる（このブートローダには RSA・X.509 の検証を持ち込まない）
+    // SAFETY: ブートローダは単一スレッド
+    if unsafe { SECURE_BOOT } & boot.SB_ENABLED != 0 && pe_cert_size(fa, fl) == 0 {
+        return update_refused(root, "the new boot loader has no Secure Boot signature")
+    }
     let mut app: [32]u8 = [0; 32]
     i = 0
     while i < 32 { app[i] = m[48 + i]; i += 1 }
@@ -304,6 +334,13 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     serial.puts("KURA-BOOT: Kura boot loader (written in Tsurugi), version ")
     serial.dec(version.LOADER_VERSION)
     serial.puts("\n")
+    // ---- 0. UEFI Secure Boot（FR-01）：有効なら、このブートローダはファームウェアが db の鍵で確かめた後で動いている ----
+    let sb = secure_boot_state(&e)
+    // SAFETY: ブートローダは単一スレッド
+    unsafe { SECURE_BOOT = sb }
+    serial.puts(if sb & boot.SB_ENABLED != 0 { "KURA-BOOT: UEFI Secure Boot: enabled (this boot loader was verified by the firmware)\n" }
+        else if sb & boot.SB_SETUP_MODE != 0 { "KURA-BOOT: UEFI Secure Boot: setup mode (no platform key; the boot loader was not verified)\n" }
+        else { "KURA-BOOT: UEFI Secure Boot: disabled (the boot loader was not verified by the firmware)\n" })
 
     // ---- 1. ファイルの読込み ----
     let mut g: [16]u8 = [0; 16]
@@ -503,6 +540,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     h.verified = 3
     h.image_version = iversion
     h.tpm = tpm_flags
+    h.secure_boot = sb
     if tpm_flags & boot.TPM_PRESENT != 0 {
         // TPM があれば、鍵は TPM に封印したものだけを使う（ESP のファイルの写しは消す）
         if tpm_flags & boot.TPM_KEY_SEALED != 0 {

@@ -52,6 +52,7 @@ integration() {
     python3 tools/kura.py test-persist
     python3 tools/kura.py test-tamper
     python3 tools/kura.py test-unsigned
+    python3 tools/kura.py test-secureboot
     python3 tools/kura.py test-tpm-seal
     python3 tools/kura.py test-rollback
     python3 tools/kura.py test-loader-update

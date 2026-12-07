@@ -210,7 +210,7 @@ pub const USER_MIN: u64 = 0x0000_0000_0010_0000
 pub const USER_MAX: u64 = 0x0000_7FFF_FFFF_FFFF
 
 // ---------------- BootInfo（8.1） ----------------
-pub const BOOTINFO_VERSION: u32 = 3
+pub const BOOTINFO_VERSION: u32 = 4
 pub const MAX_UNTYPED: usize = 192
 
 /// root task が最初から持つ固定スロット（8.1 fixed_caps）
@@ -282,6 +282,8 @@ pub struct BootInfo {
     pub key_bits: u64
     /// CPU が使える CET の機能（CET_IBT・CET_SHSTK の旗、SR-05）。L_TCB_SET_CET で有効にできるもの
     pub cet: u64
+    /// UEFI Secure Boot の状態（kura_abi.boot.SB_* の旗、ブートローダが調べたもの、FR-01）
+    pub secure_boot: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------
