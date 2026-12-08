@@ -95,6 +95,10 @@ pub const TPM_OWNER_AUTH: u64 = 0x200
 pub const TPM_KEY_RESEALED: u64 = 0x400
 /// この起動で、前のブートローダのための封印（もう一方の置き場）を消した（前のブートローダには鍵が出ない）
 pub const TPM_OLD_SEAL_REMOVED: u64 = 0x800
+/// この起動で、ファームウェアの更新の窓（次の 1 回の起動だけ PCR 0・2 を見ない封印）を開いた
+pub const TPM_FW_WINDOW_OPENED: u64 = 0x1000
+/// この起動は、ファームウェアの更新の窓の封印から鍵を取り出し、新しいファームウェアの PCR で封印し直した
+pub const TPM_FW_RESEALED: u64 = 0x2000
 
 // ---------------- ブートローダの更新（\kura\update\loader.sig、"KURALDR1"） ----------------
 // 署名する部分 80 バイト：magic（8）、新しいブートローダの版（8）、ファイルの SHA-256（32）、Authenticode の SHA-256（32、ファームウェアが PCR 4 に記録する値）。
@@ -102,6 +106,14 @@ pub const TPM_OLD_SEAL_REMOVED: u64 = 0x800
 pub const LOADER_UPDATE_MAGIC: u64 = 0x3152_444C_4152_554B
 pub const LOADER_UPDATE_SIGNED_LEN: usize = 80
 pub const LOADER_UPDATE_LEN: usize = 144
+
+// ---------------- ファームウェアの更新の申込み（\kura\fwupd.sig、"KURAFWU1"） ----------------
+// 署名する部分 80 バイト：magic（8）、外す PCR のマスク（8、tpm.FW_PCRS_MASK の部分集合）、今のファームウェアの PCR 0（32）・PCR 2（32）。
+// 続いて Ed25519 の署名（64）。鍵は boot.sig と同じ開発用の鍵。申込みは書かれた PCR 0・2 のファームウェアでだけ受け付ける
+// （更新した後のファームウェアでは使えない：古い申込みの使い回しを防ぐ）
+pub const FW_UPDATE_MAGIC: u64 = 0x3155_5746_4152_554B
+pub const FW_UPDATE_SIGNED_LEN: usize = 80
+pub const FW_UPDATE_LEN: usize = 144
 
 // ---------------- initrd（"KURAINRD"） ----------------
 // 先頭 16 バイト：magic（8）、件数（u32）、予約（u32）。続いて件数分のエントリ（各 64 バイト：名前 48、offset u64、len u64）。

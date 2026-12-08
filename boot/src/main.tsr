@@ -6,6 +6,8 @@
 //!   5. TPM があれば（boot/src/tpm.tsr）：イメージを PCR 9 に記録し、版の巻き戻しを TPM の記録で拒否し、
 //!      TPM に封印した機械の秘密を取り出し、最後に PCR 8 へ「終わり」を記録する（SR-07・SR-08）
 //!   6. ブートローダの更新（\kura\update\）：署名を確かめ、新しいブートローダのために機械の秘密を TPM に封印し直してから入れ替える
+//!   8. ファームウェアの更新（\kura\fwupd.sig）：署名した申込みで、次の 1 回の起動だけ PCR 0・2 を見ない封印を作り、
+//!      新しいファームウェアで初めて起動したら、その PCR で封印し直す
 //!   7. Secure Boot の失効リスト（dbx）の更新（\kura\dbx.upd、boot/src/dbx.tsr）：PCR 7 を予測して封印し直してから dbx に足す
 
 use kura_boot.efi
@@ -258,6 +260,48 @@ fn loader_update(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot
     flags
 }
 
+const FW_REQUEST: &str = "\\kura\\fwupd.sig"
+
+fn fw_refused(root: u64, why: &str) -> u64 {
+    serial.puts("KURA-BOOT: firmware update request refused: ")
+    serial.puts(why)
+    serial.puts("\n")
+    delete_file(root, FW_REQUEST);
+    0
+}
+
+/// ファームウェアの更新（8）：\kura\fwupd.sig（開発用の鍵で署名した申込み）があれば、書かれた PCR 0・2 が今のファームウェアの
+/// ものであることを確かめ、次の 1 回の起動だけ PCR 0・2（申込みのマスク）を見ない封印をもう一方の置き場に作る。Handoff.tpm に加える旗を返す
+fn fw_request(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot: usize) -> u64 {
+    let (a, n) = match read_file(e, root, FW_REQUEST) { Some(x) => x, None => return 0 }
+    let m = bytes(a, n)
+    if n as usize != boot.FW_UPDATE_LEN || le64(m, 0) != boot.FW_UPDATE_MAGIC { return fw_refused(root, "fwupd.sig is malformed") }
+    let mut sig: [64]u8 = [0; 64]
+    let mut i = 0
+    while i < 64 { sig[i] = m[boot.FW_UPDATE_SIGNED_LEN + i]; i += 1 }
+    if !ed25519.verify(&pubkey.PUBKEY, &m[0..boot.FW_UPDATE_SIGNED_LEN], &sig) { return fw_refused(root, "bad signature") }
+    let free = le64(m, 8)
+    if free == 0 || free & !kura_abi.tpm.FW_PCRS_MASK != 0 { return fw_refused(root, "only PCR 0 and 2 can be left out") }
+    let tp = match t { Some(x) => x, None => return fw_refused(root, "no TPM (nothing is sealed to the firmware)") }
+    if slot > 1 { return fw_refused(root, "the machine key is not available from the TPM (cannot reseal)") }
+    let mut p0: [32]u8 = [0; 32]
+    let mut p2: [32]u8 = [0; 32]
+    if !tp.pcr(0, &mut p0) || !tp.pcr(2, &mut p2) { return fw_refused(root, "cannot read PCR 0 and 2") }
+    i = 0
+    while i < 32 {
+        if p0[i] != m[16 + i] || p2[i] != m[48 + i] { return fw_refused(root, "it is for another firmware (PCR 0 / 2 differ: already updated, or another machine)") }
+        i += 1
+    }
+    serial.puts("KURA-BOOT: firmware update request: signature OK, PCR 0 and 2 match this firmware\n")
+    let auth = tpm.owner_auth(key)
+    let r = match tpm.open_window(tp, &auth, key, slot, free) {
+        Some(_) => boot.TPM_FW_WINDOW_OPENED
+        None => 0
+    }
+    delete_file(root, FW_REQUEST);
+    r
+}
+
 /// Secure Boot の dbx の更新（7）：\kura\dbx.upd があれば dbx に足す（boot/src/dbx.tsr）。Handoff.tpm に加える旗を返す
 fn dbx_update(e: &Efi, root: u64, sb: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot: usize) -> u64 {
     let (a, n) = match read_file(e, root, dbx.DBX_PATH) { Some(x) => x, None => return 0 }
@@ -395,6 +439,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
                 serial.puts("KURA-BOOT: TPM: measuring into PCR 9 failed\n")
             }
             tpm.show_loader_digest(&mut t);
+            tpm.show_firmware_pcrs(&mut t);
             let (ok, stored, exists) = tpm.check_version(&mut t, iversion)
             if !ok {
                 serial.puts("KURA-BOOT: TPM has seen image version ")
@@ -403,14 +448,31 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
                 refuse("image version is older than the version recorded in the TPM (rollback)")
             }
             tpm_flags |= boot.TPM_VERSION_CHECKED
-            let (kf, slot) = tpm.machine_key(&mut t, mkey, &mut tkey)
+            let (kf, slot0, wfree) = tpm.machine_key(&mut t, mkey, &mut tkey)
             tpm_flags |= kf
+            let mut slot = slot0
             if slot <= 1 {
                 // 鍵を取り出せた：所有者の認可で、版の記録を進め、カウンタを用意し、ブートローダの更新か前の封印の片付けをする
                 let auth = tpm.owner_auth(&tkey)
                 tpm.record_version(&mut t, &auth, iversion, stored, exists);
                 if tpm.disk_counter(&mut t, &auth) { tpm_flags |= boot.TPM_DISK_COUNTER }
-                let mut uf = loader_update(&e, root, Some(&mut t), &tkey, slot)
+                // ファームウェアの更新の窓から取り出した：新しいファームウェアの PCR で封印し直す（窓の置き場は下で消す）
+                if wfree != 0 {
+                    match tpm.reseal_after_window(&mut t, &auth, &tkey, slot) {
+                        Some(ns) => { slot = ns; tpm_flags |= boot.TPM_FW_RESEALED }
+                        None => serial.puts("KURA-BOOT: TPM: WARNING: the machine key is only in the firmware update window; it will not unseal on the next boot\n")
+                    }
+                }
+                let ff = fw_request(&e, root, Some(&mut t), &tkey, slot)
+                tpm_flags |= ff
+                let mut uf: u64 = 0
+                if ff & boot.TPM_FW_WINDOW_OPENED != 0 {
+                    // 窓を開いた起動では、ほかの封印し直し（ブートローダ・dbx の更新）は次の起動に回す（置き場は 2 つだけ）
+                    if read_file(&e, root, UPDATE_SIG).is_some() || read_file(&e, root, dbx.DBX_PATH).is_some() {
+                        serial.puts("KURA-BOOT: boot loader / dbx update postponed to the next boot (the firmware update window was opened in this boot)\n")
+                    }
+                } else {
+                uf = loader_update(&e, root, Some(&mut t), &tkey, slot)
                 // dbx の更新は、ブートローダの更新で封印し直していない起動で（封印し直せる置き場は 1 つだけ）
                 if uf & boot.TPM_KEY_RESEALED == 0 {
                     if tpm.remove_other_seal(&mut t, &auth, slot) { tpm_flags |= boot.TPM_OLD_SEAL_REMOVED }
@@ -418,12 +480,14 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
                 } else if read_file(&e, root, dbx.DBX_PATH).is_some() {
                     serial.puts("KURA-BOOT: dbx update postponed to the next boot (the boot loader update resealed the machine key in this boot)\n")
                 }
+                }
                 tpm_flags |= uf
             } else {
                 // 鍵がない：更新の申込みがあっても封印し直せないので受け付けない
                 let z: [32]u8 = [0; 32]
                 loader_update(&e, root, Some(&mut t), &z, 2);
                 dbx_update(&e, root, sb, Some(&mut t), &z, 2);
+                fw_request(&e, root, Some(&mut t), &z, 2);
             }
             if tpm.cap(&mut t) { tpm_flags |= boot.TPM_CAPPED } else { refuse("cannot extend PCR 8 to close the TPM secrets") }
             // 計測はここまで。イベントログを写す（ExitBootServices の記録は後で足す）
@@ -434,6 +498,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
             let z: [32]u8 = [0; 32]
             loader_update(&e, root, None, &z, 2);
             dbx_update(&e, root, sb, None, &z, 2);
+            fw_request(&e, root, None, &z, 2);
         }
     }
 
