@@ -1,11 +1,14 @@
 //! シグナル（FR-25）。保留・マスク・ハンドラの表は st にあり、ここでは配送の判断と、ユーザのスタック上の
 //! シグナルフレーム（Linux x86-64 の rt_sigframe：戻り先・ucontext・siginfo）の作成と、rt_sigreturn での復元を行う。
-//! 配送するのは、syscall を終えて戻るとき・待っている syscall を EINTR で終えるとき・例外（ページフォールトなど）のとき。
-//! syscall をせずに計算し続けているスレッドには、次の syscall まで届かない（README の「設計書との違い」）。
-//! FPU・SSE の状態はフレームに保存しない（ハンドラの中で使った値は戻った後も残る）。
+//! 配送するのは、syscall を終えて戻るとき・待っている syscall を EINTR で終えるとき・例外（ページフォールトなど）のとき・
+//! syscall をせずに計算し続けているスレッドをカーネルに止めてもらったとき（L_TCB_INTERRUPT → L_FAULT_INTERRUPT）。
+//! FPU・SSE の状態（FXSAVE の形、512 バイト）はフレームに保存して mcontext の fpstate から指し、ハンドラは初期状態の FPU で始まり
+//! （Linux と同じ）、rt_sigreturn で保存した状態に戻す（ハンドラが変えた XMM・MXCSR・x87 は中断した処理に漏れない）。
 
 use kura_linux.st
 use kura_linux.mem
+use kura_libos.sys
+use kura_abi
 
 pub const SIGILL: u64 = 4
 pub const SIGFPE: u64 = 8
@@ -25,8 +28,9 @@ pub const ACT_IGNORE: u64 = 0
 pub const ACT_TERM: u64 = 1
 pub const ACT_HANDLER: u64 = 2
 
-/// 1 + 4 + 304 + 128：戻り先、ucontext、siginfo の大きさ（バイト）
-const FRAME: u64 = 8 + 304 + 128
+/// 戻り先、ucontext、siginfo、FPU の状態（FXSAVE、512 バイト）の大きさ（バイト）。FPU の状態は 16 バイト境界に来る
+const FRAME: u64 = 8 + 304 + 128 + 512
+const FPSTATE_AT: u64 = 8 + 304 + 128
 
 pub fn bit(s: u64) -> u64 { if s == 0 || s > 64 { 0 } else { 1u64 << (s - 1) } }
 fn unblockable() -> u64 { bit(SIGKILL) | bit(SIGSTOP) }
@@ -95,10 +99,14 @@ pub fn build_frame(t: u64, s: u64, regs: &mut [18]u64, saved_mask: u64) -> bool 
     let th = *st.thr(t)
     let fault = (s == SIGSEGV || s == SIGILL || s == SIGFPE) && th.si_code != 0
     if fault {
-        // trapno・cr2
+        // trapno・cr2（gregs の REG_TRAPNO 20・REG_CR2 22）
         mem.w64(mc + 20 * 8, if s == SIGSEGV { 14 } else if s == SIGILL { 6 } else { 0 })
-        mem.w64(mc + 23 * 8, th.si_addr)
+        mem.w64(mc + 22 * 8, th.si_addr)
     }
+    // FPU の状態をフレームに保存し（fpstate、gregs の後の 23 番目のワード）、ハンドラは初期状態の FPU で始める
+    let fp = frame + FPSTATE_AT
+    if !save_fpu(th.tcb, fp) { return false }
+    mem.w64(mc + 23 * 8, fp)
     mem.w64(uc + 296, saved_mask)
     // siginfo：si_signo、si_errno、si_code。例外なら si_addr、そうでなければ送り元（kill：SI_USER、pid と uid）
     let info = frame + 8 + 304
@@ -125,7 +133,28 @@ pub fn build_frame(t: u64, s: u64, regs: &mut [18]u64, saved_mask: u64) -> bool 
     true
 }
 
-/// rt_sigreturn：syscall の時点の rsp（= ucontext、戻り先を ret で取り除いた後）からレジスタとマスクを戻す
+/// スレッドの FPU の状態をアプリのメモリ fp（512 バイト）へ写し、スレッドの FPU を初期状態にする
+fn save_fpu(tcb: u64, fp: u64) -> bool {
+    let r = sys.call(tcb, kura_abi.L_TCB_READ_FPU, 0, [0; 4])
+    if r.err() != kura_abi.OK { return false }
+    let mut w: [64]u64 = [0; 64]
+    let mut k: u64 = 0
+    while k < 64 { w[k as usize] = r.mr(k); k += 1 }
+    k = 0
+    while k < 64 { mem.w64(fp + 8 * k, w[k as usize]); k += 1 }
+    sys.call(tcb, kura_abi.L_TCB_WRITE_FPU, 1, [1, 0, 0, 0]).err() == kura_abi.OK
+}
+
+/// アプリのメモリ fp の FPU の状態をスレッドに戻す（fp = 0 なら初期状態。MXCSR の予約ビットはカーネルが落とす）
+fn restore_fpu(tcb: u64, fp: u64) -> bool {
+    if fp == 0 { return sys.call(tcb, kura_abi.L_TCB_WRITE_FPU, 1, [1, 0, 0, 0]).err() == kura_abi.OK }
+    if !mem.ok(fp, 512, false) { return false }
+    let mut k: u64 = 0
+    while k < 64 { sys.crate_ipcbuf_set(k + 1, mem.r64(fp + 8 * k)); k += 1 }
+    sys.call(tcb, kura_abi.L_TCB_WRITE_FPU, 65, [0, mem.r64(fp), mem.r64(fp + 8), mem.r64(fp + 16)]).err() == kura_abi.OK
+}
+
+/// rt_sigreturn：syscall の時点の rsp（= ucontext、戻り先を ret で取り除いた後）からレジスタ・マスク・FPU の状態を戻す
 pub fn sigreturn(t: u64, regs: &mut [18]u64) -> bool {
     let uc = regs[1]
     if !mem.ok(uc, 304, false) { return false }
@@ -134,6 +163,7 @@ pub fn sigreturn(t: u64, regs: &mut [18]u64) -> bool {
     while i < 17 { regs[SC_ORDER[i as usize]] = mem.r64(mc + i * 8); i += 1 }
     // ユーザの空間の外へは戻らない
     if regs[0] >= 0x0000_8000_0000_0000 || regs[1] >= 0x0000_8000_0000_0000 { return false }
+    if !restore_fpu(st.thr(t).tcb, mem.r64(mc + 23 * 8)) { return false }
     st.thr(t).sigmask = mem.r64(uc + 296) & !unblockable()
     true
 }

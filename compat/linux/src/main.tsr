@@ -230,6 +230,36 @@ fn continue_loop(now: u64) {
     }
 }
 
+/// 届けるシグナルがあるのに互換レイヤの中で待っていない（計算中の）スレッドを、カーネルに止めてもらう。
+/// 止まると L_FAULT_INTERRUPT が来るので、そこで finish がハンドラへ向ける
+fn kick_running() {
+    let mut t: u64 = 0
+    while t < st.NTHR as u64 {
+        let th = *st.thr(t)
+        if th.alive && !th.kicked && !waiting(t) {
+            let s = sig.deliverable(t)
+            if s != 0 {
+                if sig.action(s) == sig.ACT_IGNORE { sig.take(t, s) } else {
+                    let r = sys.call(th.tcb, kura_abi.L_TCB_INTERRUPT, 0, [0; 4])
+                    // MR1 = 0：すでにフォールト（syscall）で止まっている。その要求を受けたときに届ける
+                    if r.err() == kura_abi.OK && r.mr(1) == 1 { st.thr(t).kicked = true }
+                }
+            }
+        }
+        t += 1
+    }
+}
+
+/// スレッド t が互換レイヤの中で待っている（futex・sleep・読込みなど）か
+fn waiting(t: u64) -> bool {
+    let mut j: usize = 0
+    while j < st.NPEND {
+        if st.pend(j).kind != st.P_NONE && st.pend(j).thread == t { return true }
+        j += 1
+    }
+    false
+}
+
 fn service_queries() {
     // ktest などからのアプリの状態の問い合わせ（待たずに確かめる）と、アプリへのシグナルの依頼
     let q = sys.nbrecv(server.S_SERVICE, server.S_REPLY)
@@ -302,7 +332,14 @@ extern "C" fn _start(info: u64) -> ! {
         if reply == 0 { k.log("out of reply objects") }
         let r = sys.recv_timeout(ep, reply, 2_000_000)
         let now = sys.time_ns()
-        if r.err() == kura_abi.OK && r.label() == kura_abi.L_FAULT_SYSCALL {
+        if r.err() == kura_abi.OK && r.label() >= 0xF00 && r.label() < 0xF10 && r.badge() >= 1 {
+            // このスレッドはカーネルで止まった：割込みの依頼は果たされた（カーネルもフォールトを送るときに落とす）
+            st.thr(r.badge() - 1).kicked = false
+        }
+        if r.err() == kura_abi.OK && r.label() == kura_abi.L_FAULT_INTERRUPT {
+            // 計算中に止めた：届けるシグナルがあればハンドラへ向け（FPU の状態も保存）、なければそのまま再開させる
+            finish(r.badge() - 1, reply, 0, false, 0)
+        } else if r.err() == kura_abi.OK && r.label() == kura_abi.L_FAULT_SYSCALL {
             let t = r.badge() - 1
             // MR4 以降は IPC バッファにあるため、他の要求を出す前に読む
             let nr = r.mr(0)
@@ -354,5 +391,6 @@ extern "C" fn _start(info: u64) -> ! {
             calls.free_reply(reply)
         }
         continue_loop(now)
+        kick_running()
     }
 }

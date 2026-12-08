@@ -79,8 +79,10 @@ pub struct Thread {
     pub pending: u64
     pub si_code: u64
     pub si_addr: u64
+    /// 計算中のところをカーネルに止めてもらうよう頼んだ（L_TCB_INTERRUPT。次にこのスレッドから要求が来たら落とす）
+    pub kicked: bool
 }
-pub static mut THR: [16]Thread = [Thread { alive: false, tcb: 0, tid: 0, clear_tid: 0, fs: 0, sigmask: 0, pending: 0, si_code: 0, si_addr: 0 }; 16]
+pub static mut THR: [16]Thread = [Thread { alive: false, tcb: 0, tid: 0, clear_tid: 0, fs: 0, sigmask: 0, pending: 0, si_code: 0, si_addr: 0, kicked: false }; 16]
 pub fn thr(i: u64) -> &'static mut Thread {
     // SAFETY: 同上
     unsafe { &mut THR[(i as usize) & 15] }

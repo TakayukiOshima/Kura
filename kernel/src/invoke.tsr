@@ -37,6 +37,9 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_FOREIGN_ABI) => (w, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_TLS) => (w, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_CET) => (w, 2, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_FPU) => (kura_abi.R_READ, 0, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_FPU) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_INTERRUPT) => (w, 0, 0)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => (w, 3, 1)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => (w, 1, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
@@ -267,6 +270,54 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             kura_abi.OK
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_CET) => kura_kernel.arch.cet.set(c.obj(), a0, a1)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_FPU) => {
+            let tg = c.obj()
+            if sched.fpu_live(tg) { return kura_abi.E_ILLEGAL_OPERATION }
+            if tcb(tg).fpu_valid == 0 { sched.reset_fpu(tg) }
+            let mut k: u64 = 0
+            while k < 64 {
+                let v = phys.rd64(tg + types.TCB_FPU_OFFSET + 8 * k)
+                ipc.set_mr(t, k, v)
+                k += 1
+            }
+            t.ctx[ipc.RSI] = kura_abi.tag(0, 64, 0)
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_FPU) => {
+            let tg = c.obj()
+            if sched.fpu_live(tg) { return kura_abi.E_ILLEGAL_OPERATION }
+            if a0 > 1 || (a0 == 0 && len < 65) { return kura_abi.E_INVALID_ARGUMENT }
+            sched.reset_fpu(tg)
+            if a0 == 0 {
+                // MXCSR（バイト 24）の CPU が持たないビットを落とす（fxrstor の #GP を防ぐ）。MXCSR_MASK（バイト 28）は初期状態のまま
+                let base = tg + types.TCB_FPU_OFFSET
+                let w3 = phys.rd64(base + 24)
+                let mask = if w3 >> 32 == 0 { 0xFFBF } else { w3 >> 32 }
+                let mut k: u64 = 0
+                while k < 64 {
+                    let v = ipc.mr(t, k + 1)
+                    if k == 3 { phys.wr64(base + 24, (v & mask & 0xFFFF_FFFF) | (w3 & 0xFFFF_FFFF_0000_0000)) } else { phys.wr64(base + 8 * k, v) }
+                    k += 1
+                }
+            }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_INTERRUPT) => {
+            let tg = c.obj()
+            let st = tcb(tg).state
+            if (st != kura_abi.TS_READY && st != kura_abi.TS_RUNNING) || tcb(tg).has_fault != 0 {
+                ipc.set_mr(t, 1, 0)
+                return kura_abi.OK
+            }
+            tcb(tg).interrupt = 1
+            match sched.running_on(tg) {
+                Some(ci) => kura_kernel.arch.smp.kick(ci)
+                None => {}
+            }
+            ipc.set_mr(t, 1, 1)
+            t.ctx[ipc.RSI] = kura_abi.tag(0, 2, 0)
+            kura_abi.OK
+        }
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => {
             if a1 == 0 || a0 == 0 || a0 > a1 || a2 > types.MAX_REFILLS as u64 { return kura_abi.E_RANGE }
             let scp = c.obj()

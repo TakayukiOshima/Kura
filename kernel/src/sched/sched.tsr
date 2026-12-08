@@ -6,6 +6,7 @@ use kura_kernel.object.types
 use kura_kernel.object.types.{Tcb, tcb, SchedContext, sched_context}
 use kura_abi
 use kura_kernel.arch.smp
+use kura_kernel.mm.phys
 
 pub const MAX_CORES: usize = 64
 
@@ -382,4 +383,28 @@ pub fn next_deadline(ci: u64, now: u64) -> u64 {
     if c.release_head != 0 && sched_context(c.release_head).release_at < d { d = sched_context(c.release_head).release_at }
     if c.timeout_head != 0 && tcb(c.timeout_head).timeout_at < d { d = tcb(c.timeout_head).timeout_at }
     d
+}
+
+/// 新しいスレッドの FPU の初期状態（起動時に fninit してから退避したもの）
+@align(16)
+pub static mut CLEAN_FPU: [64]u64 = [0; 64]
+
+/// スレッド tp の FPU・SSE の退避先を初期状態にする
+pub fn reset_fpu(tp: u64) {
+    // SAFETY: CLEAN_FPU は起動時に書いた 512 バイトの領域
+    let src = unsafe { &CLEAN_FPU as *const [64]u64 as u64 }
+    phys.copy(tp + types.TCB_FPU_OFFSET, phys.pa_of(src), 512)
+    tcb(tp).fpu_valid = 1
+}
+
+/// スレッド tp の FPU の内容がどこかのコアのレジスタにあるか（そのコアで動いている。TCB の退避先は古い）
+pub fn fpu_live(tp: u64) -> bool {
+    let mut i: u64 = 0
+    // SAFETY: 起動時に書かれる
+    let n = unsafe { CORE_COUNT }
+    while i < n {
+        if core(i).fpu_owner == tp { return true }
+        i += 1
+    }
+    false
 }

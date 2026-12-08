@@ -128,6 +128,14 @@ pub const L_TCB_SET_TLS: u64 = 0x28
 /// Intel CET（SR-05）：MR0 の CET_IBT・CET_SHSTK を有効にする。MR1 はシャドースタックの先頭（CET_SHSTK を有効にするとき。
 /// MAP_SHSTK でマップしたページの終わり）。一度有効にしたものは外せない。CPU が持たない機能を求めれば IllegalOperation
 pub const L_TCB_SET_CET: u64 = 0x29
+/// FPU・SSE の状態（FXSAVE の形、512 バイト）を読む → MR0〜63。スレッドが止まっている（どのコアでも動いていない）ときだけ。
+/// まだ FPU を使っていなければ初期状態を返す。動いていれば IllegalOperation
+pub const L_TCB_READ_FPU: u64 = 0x2A
+/// FPU・SSE の状態を書く：MR0 = 0 なら MR1〜64 の 512 バイト（MXCSR の予約ビットは落とす）、1 なら初期状態に戻す。止まっているときだけ
+pub const L_TCB_WRITE_FPU: u64 = 0x2B
+/// 計算中のスレッドを止める：次にユーザへ戻る前に L_FAULT_INTERRUPT を fault_handler へ送らせる（すでにフォールトや IPC で
+/// 止まっていれば何もしない）。MR1 = 1 なら依頼した、0 なら止まっていた。動いているコアには再スケジュールを頼む
+pub const L_TCB_INTERRUPT: u64 = 0x2C
 pub const CET_IBT: u64 = 1
 pub const CET_SHSTK: u64 = 2
 pub const L_SC_CONFIGURE: u64 = 0x30
@@ -188,6 +196,8 @@ pub const L_FAULT_BAD_SYSCALL: u64 = 0xF06
 pub const L_FAULT_SYSCALL: u64 = 0xF07
 /// 制御保護例外（#CP、Intel CET）：MR0 = エラーコード（1 戻りアドレスがシャドースタックと違う、3 endbr64 のない行き先への間接分岐）
 pub const L_FAULT_CONTROL: u64 = 0xF08
+/// L_TCB_INTERRUPT で止めた：MR2 = 止まった rip。返信で再開する（レジスタは変えない）
+pub const L_FAULT_INTERRUPT: u64 = 0xF09
 
 // ---------------- メッセージタグ（2.2） ----------------
 pub const MSG_MAX_LEN: u64 = 120

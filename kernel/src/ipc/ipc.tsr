@@ -469,6 +469,8 @@ pub fn send_fault(tp: u64, label: u64, a: u64, b: u64, c: u64, now: u64) {
     let t = tcb(tp)
     t.has_fault = 1
     t.fault = [label, a, b, c]
+    // フォールトの処理者はこれで止まったスレッドを扱える（割込みの依頼は果たされた）
+    t.interrupt = 0
     let h = &t.fault_handler.cap
     if h.typ() != kura_abi.OBJ_ENDPOINT || !h.has(kura_abi.R_WRITE) {
         t.has_fault = 0
