@@ -104,6 +104,8 @@ fn key(va: u64) -> u64 { (va & !0xFFF) | proc() }
 fn h(kk: u64) -> usize { (((kk >> 12) ^ ((kk & 0xFFF) << 24)).wrapping_mul(0x9E37_79B9) % (NP as u64)) as usize }
 
 fn find_key(kk: u64) -> Option[usize] {
+    // ページ 0 はない（キー 0・1 は空きと削除の印なので、munmap(0, ..) などで探すと空きの欄に当たる。ファジングで見つけた）
+    if kk & !0xFFF == 0 { return None }
     let mut i = h(kk)
     let mut n = 0
     while n < NP {
@@ -120,6 +122,7 @@ fn find_key(kk: u64) -> Option[usize] {
 fn find(va: u64) -> Option[usize] { find_key(key(va)) }
 
 fn insert_key(kk: u64, slot: u64, prot: u64, g: u64, cow: bool) -> bool {
+    if kk & !0xFFF == 0 { return false }
     let mut i = h(kk)
     let mut n = 0
     while n < NP {

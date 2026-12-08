@@ -284,6 +284,9 @@ static void server_call(Regs *r, uint64_t label) {
     for (int i = 0; i < 920; i++) b[i] = (uint8_t)(v + i * 7);
     r->rax = K_OK;
     r->rdx = srv_err; r->r8 = m1; r->r9 = m2; r->r10 = m3;
+    /* 返事の長さ（タグ）は 4。FS_OPEN はときどき署名済み initrd のファイルとして長さ 5（MR4 = initrd の中の位置 + 1）で答える */
+    r->rsi = 4;
+    if (label == K_FS_OPEN && (v & 0x200)) { ((uint64_t *)K_IPC_BUFFER_VA)[4] = 1 + ((v >> 12) & 0xFF); r->rsi = 5; }
 }
 
 void target_call(Regs *r) {
