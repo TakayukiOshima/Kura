@@ -466,6 +466,8 @@ pub const FS_DIR_WWW: u64 = 1
 pub const FS_DIR_DATA: u64 = 2
 /// /srv/etc：署名済み initrd の etc/（アプリの設定ファイル、読取専用）
 pub const FS_DIR_ETC: u64 = 4
+/// /lib・/lib64・/bin：署名済み initrd の lib/・lib64/・bin/（Linux の動的リンカ・共有ライブラリ・実行ファイル、読取専用）
+pub const FS_DIR_SYS: u64 = 16
 /// /data/audit：監査ログ（FR-27）。監査サーバだけが持つ。追記専用（末尾への書込み・新しいセグメント・古いセグメントの削除だけ）
 pub const FS_DIR_AUDIT: u64 = 8
 /// Linux 互換レイヤへの問い合わせ：アプリの状態（MR1 = 1 なら終了済み、MR2 = 終了コード）

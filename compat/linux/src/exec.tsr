@@ -1,0 +1,372 @@
+//! プログラムの読込み（FR-25）：静的な実行ファイル・PIE・動的リンクの実行ファイル（PT_INTERP の動的リンカ、musl の
+//! ld-musl-x86_64.so.1・glibc の ld-linux-x86-64.so.2）。動的リンカはファイルサーバの /lib・/lib64（署名済み initrd）から読み、
+//! 共有ライブラリは動的リンカ自身が openat・mmap で読む。最初のスタックに argv・envp・補助ベクタ（AT_PHDR・AT_BASE・AT_ENTRY・
+//! AT_RANDOM など）を置く。execve はここで新しいイメージを検査してから、今のアプリのメモリを捨てて読み込む。
+
+use kura_linux.mem
+use kura_linux.st
+use kura_libos.{sys, server}
+use kura_abi
+use kura_abi.boot.{le64, le32, le16}
+
+const CAP_FS: u64 = server.S_POLICY_CAPS
+const CAP_KEYS: u64 = server.S_POLICY_CAPS + 2
+
+/// PIE（ET_DYN の実行ファイル）と動的リンカを置く位置
+pub const PIE_BASE: u64 = 0x0000_5555_5555_4000
+pub const INTERP_BASE: u64 = 0x0000_7F00_0000_0000
+/// アプリが使えない範囲（互換レイヤのイメージと、root task が写す領域・スタックの上）
+const RESERVED_LO: u64 = 0x4000_0000
+const RESERVED_HI: u64 = 0x10_0000_0000
+
+/// 読み込む元：initrd の中の範囲か、ファイルサーバのファイル（ハンドル）
+@derive(Clone, Copy)
+pub struct Src {
+    pub fsid: u64
+    pub off: u64
+    pub size: u64
+    pub initrd: bool
+}
+
+fn initrd() -> &'static []u8 {
+    let n = server.info().initrd_len
+    // SAFETY: root task が initrd を読取専用でマップしている
+    unsafe { std.intrinsics.slice_from_raw_parts(server.INITRD_VA as *const u8, n as usize) }
+}
+
+/// 元の pos から最大 n バイトを互換レイヤのバッファへ読む
+fn read_buf(src: &Src, pos: u64, buf: &mut [4096]u8, n: u64) -> u64 {
+    if pos >= src.size { return 0 }
+    let m = if n > src.size - pos { src.size - pos } else { n }
+    let m = if m > 4096 { 4096 } else { m }
+    if src.initrd {
+        let img = initrd()
+        let mut i: u64 = 0
+        while i < m { buf[i as usize] = img[(src.off + pos + i) as usize]; i += 1 }
+        return m
+    }
+    let mut done: u64 = 0
+    while done < m {
+        let want = if m - done > sys.BYTES_MAX { sys.BYTES_MAX } else { m - done }
+        let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [src.fsid, pos + done, 0, want])
+        if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { break }
+        let got = r.mr(1)
+        let mut i: u64 = 0
+        while i < got { buf[(done + i) as usize] = sys.get_byte(i); i += 1 }
+        done += got
+    }
+    done
+}
+
+/// 元の pos から n バイトをアプリのメモリ dst へ写す
+fn read_app(src: &Src, pos: u64, dst: u64, n: u64) -> bool {
+    if pos > src.size || n > src.size - pos { return false }
+    if src.initrd {
+        let img = initrd()
+        let mut i: u64 = 0
+        while i < n { mem.w8(dst + i, img[(src.off + pos + i) as usize]); i += 1 }
+        return true
+    }
+    let mut done: u64 = 0
+    while done < n {
+        let want = if n - done > sys.BYTES_MAX { sys.BYTES_MAX } else { n - done }
+        let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [src.fsid, pos + done, 0, want])
+        if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { return false }
+        let got = r.mr(1)
+        let mut i: u64 = 0
+        while i < got { mem.w8(dst + done + i, sys.get_byte(i)); i += 1 }
+        done += got
+    }
+    true
+}
+
+/// ファイルサーバのパスを開く（読取）。ファイルでなければ None
+pub fn open_path(p: &[]u8) -> Option[Src] {
+    let n = sys.put_bytes(p)
+    let r = sys.call(CAP_FS, kura_abi.FS_OPEN, sys.words_for(n), [n, 0, 0, 0])
+    if r.mr(0) != kura_abi.OK { return None }
+    if r.mr(3) != 1 {
+        sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [r.mr(1), 0, 0, 0]);
+        return None
+    }
+    Some(Src { fsid: r.mr(1), off: 0, size: r.mr(2), initrd: false })
+}
+
+pub fn close(src: &Src) {
+    if !src.initrd { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [src.fsid, 0, 0, 0]); }
+}
+
+/// 検査済みの ELF の要点
+@derive(Clone, Copy)
+pub struct Image {
+    pub dynamic: bool
+    pub entry: u64
+    pub phoff: u64
+    pub phnum: u64
+    /// PT_PHDR の仮想アドレス（なければ phoff を含む PT_LOAD から求める、0 は不明）
+    pub phdr: u64
+    pub interp_len: usize
+    pub interp: [256]u8
+    /// PT_LOAD の最低・最高の仮想アドレス（ベースを足す前）
+    pub lo: u64
+    pub hi: u64
+}
+
+/// ヘッダとプログラムヘッダを検査する（x86-64 の ELF64、ET_EXEC か ET_DYN、プログラムヘッダは先頭 4 KiB の中、
+/// PT_LOAD は W^X で、ファイルの範囲の中。置く位置が互換レイヤの領域と重ならない）
+pub fn inspect(src: &Src, base: u64) -> Option[Image] {
+    let mut h: [4096]u8 = [0; 4096]
+    let n = read_buf(src, 0, &mut h, 4096)
+    if n < 64 || h[0] != 0x7f || h[1] != 0x45 || h[2] != 0x4c || h[3] != 0x46 || h[4] != 2 || h[5] != 1 { return None }
+    let et = le16(&h, 16)
+    if (et != 2 && et != 3) || le16(&h, 18) != 62 || le16(&h, 54) != 56 { return None }
+    let phoff = le64(&h, 32)
+    let phnum = le16(&h, 56) as u64
+    if phnum == 0 || phnum > 64 || phoff > n || phnum * 56 > n - phoff { return None }
+    let b = if et == 3 { base } else { 0 }
+    let mut img = Image { dynamic: et == 3, entry: le64(&h, 24), phoff: phoff, phnum: phnum, phdr: 0, interp_len: 0, interp: [0; 256], lo: 0xFFFF_FFFF_FFFF_FFFF, hi: 0 }
+    let mut i: u64 = 0
+    while i < phnum {
+        let o = (phoff + i * 56) as usize
+        let kind = le32(&h, o)
+        let flags = le32(&h, o + 4)
+        let off = le64(&h, o + 8)
+        let va = le64(&h, o + 16)
+        let fsz = le64(&h, o + 32)
+        let msz = le64(&h, o + 40)
+        if kind == 1 {
+            if flags & 2 != 0 && flags & 1 != 0 { return None }
+            if fsz > msz || off > src.size || fsz > src.size - off { return None }
+            if msz > kura_abi.USER_MAX || va > kura_abi.USER_MAX - msz || b > kura_abi.USER_MAX - (va + msz) { return None }
+            let lo = (b + va) & !0xFFF
+            let hi = b + va + msz
+            if lo < 0x1000 || (hi > RESERVED_LO && lo < RESERVED_HI) || hi > mem.STACK_TOP - 0x10_0000 { return None }
+            if va < img.lo { img.lo = va }
+            if va + msz > img.hi { img.hi = va + msz }
+            if off <= phoff && phoff < off + fsz && img.phdr == 0 { img.phdr = va + phoff - off }
+        } else if kind == 3 {
+            // PT_INTERP：動的リンカのパス（NUL を含む）
+            if fsz < 2 || fsz > 255 || off > src.size || fsz > src.size - off { return None }
+            let mut p: [4096]u8 = [0; 4096]
+            if read_buf(src, off, &mut p, fsz) != fsz { return None }
+            let mut k: usize = 0
+            while k < (fsz - 1) as usize && p[k] != 0 { img.interp[k] = p[k]; k += 1 }
+            img.interp_len = k
+        } else if kind == 6 {
+            img.phdr = va
+        }
+        i += 1
+    }
+    if img.hi == 0 { return None }
+    Some(img)
+}
+
+/// PT_LOAD をアプリのメモリに置く（ページは読み書き可で作って写し、最後にセグメントの権限にする）
+pub fn load(src: &Src, img: &Image, base: u64) -> bool {
+    let b = if img.dynamic { base } else { 0 }
+    let mut h: [4096]u8 = [0; 4096]
+    let n = read_buf(src, 0, &mut h, 4096)
+    let mut i: u64 = 0
+    while i < img.phnum {
+        let o = (img.phoff + i * 56) as usize
+        if o + 56 > n as usize { return false }
+        if le32(&h, o) == 1 {
+            let off = le64(&h, o + 8)
+            let va = b + le64(&h, o + 16)
+            let fsz = le64(&h, o + 32)
+            let msz = le64(&h, o + 40)
+            let mut p = va & !0xFFF
+            while p < va + msz {
+                if !mem.new_page(p, mem.PROT_READ | mem.PROT_WRITE) { return false }
+                // 既にあったページ（前のセグメントと共有するページ）も書けるようにする
+                if mem.protect(p, 4096, mem.PROT_READ | mem.PROT_WRITE) != 0 { return false }
+                p += 4096
+            }
+            if fsz > 0 && !read_app(src, off, va, fsz) { return false }
+        }
+        i += 1
+    }
+    i = 0
+    while i < img.phnum {
+        let o = (img.phoff + i * 56) as usize
+        if le32(&h, o) == 1 {
+            let flags = le32(&h, o + 4)
+            let va = b + le64(&h, o + 16)
+            let msz = le64(&h, o + 40)
+            let mut prot = mem.PROT_READ
+            if flags & 2 != 0 { prot |= mem.PROT_WRITE }
+            if flags & 1 != 0 { prot |= mem.PROT_EXEC }
+            let lo = va & !0xFFF
+            let hi = (va + msz + 0xFFF) & !0xFFF
+            if mem.protect(lo, hi - lo, prot) != 0 { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+// ---------------- 引数と環境 ----------------
+pub const ARG_MAX: usize = 8192
+pub const NARG: usize = 128
+/// argv と envp の文字列（NUL 区切り）。ARGC 個が argv、続く ENVC 個が envp
+pub static mut ARGS: [8192]u8 = [0; 8192]
+pub static mut ARGS_LEN: usize = 0
+pub static mut ARGC: usize = 0
+pub static mut ENVC: usize = 0
+
+fn push_arg(s: &[]u8) -> bool {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe {
+        if ARGS_LEN + s.len() + 1 > ARG_MAX || ARGC + ENVC >= NARG { return false }
+        let mut i: usize = 0
+        while i < s.len() { ARGS[ARGS_LEN + i] = s[i]; i += 1 }
+        ARGS[ARGS_LEN + s.len()] = 0
+        ARGS_LEN += s.len() + 1
+    }
+    true
+}
+
+pub fn set_args_simple(argv0: &[]u8) {
+    // SAFETY: 同上
+    unsafe { ARGS_LEN = 0; ARGC = 0; ENVC = 0 }
+    push_arg(argv0);
+    // SAFETY: 同上
+    unsafe { ARGC = 1 }
+}
+
+/// アプリのメモリの NULL 終端のポインタの列（argv・envp）を ARGS に写す。envp なら ENVC、そうでなければ ARGC を数える
+pub fn collect(list: u64, env: bool) -> bool {
+    if list == 0 { return true }
+    let mut i: u64 = 0
+    loop {
+        if i >= NARG as u64 || !mem.ok(list + 8 * i, 8, false) { return false }
+        let p = mem.r64(list + 8 * i)
+        if p == 0 { return true }
+        // 長い文字列は 4 KiB まで読む
+        let mut buf: [4096]u8 = [0; 4096]
+        let mut n: usize = 0
+        while n < 4095 {
+            if !mem.ok(p + n as u64, 1, false) { return false }
+            let c = mem.bytes(p + n as u64, 1)[0]
+            if c == 0 { break }
+            buf[n] = c
+            n += 1
+        }
+        if !push_arg(&buf[0..n]) { return false }
+        // SAFETY: 同上
+        unsafe { if env { ENVC += 1 } else { ARGC += 1 } }
+        i += 1
+    }
+}
+
+/// 最初のスタック：argc、argv、envp、補助ベクタ。戻り値はスタックポインタ（0 は失敗）
+pub fn stack(main: &Image, main_base: u64, at_base: u64) -> u64 {
+    let top = mem.STACK_TOP
+    let mut va = top - 0x10_0000
+    while va < top {
+        if !mem.new_page(va, mem.PROT_READ | mem.PROT_WRITE) { return 0 }
+        va += 4096
+    }
+    let b = if main.dynamic { main_base } else { 0 }
+    // SAFETY: 互換レイヤは単一スレッド
+    let (alen, argc, envc) = unsafe { (ARGS_LEN, ARGC, ENVC) }
+    // 文字列を上端に写し、それぞれの位置を覚える
+    let strs = (top - 64 - alen as u64) & !0xF
+    let mut ptrs: [128]u64 = [0; 128]
+    let mut k: usize = 0
+    let mut j: usize = 0
+    let mut start = true
+    while j < alen {
+        if start { ptrs[k] = strs + j as u64; k += 1 }
+        // SAFETY: 同上
+        let c = unsafe { ARGS[j] }
+        mem.w8(strs + j as u64, c)
+        start = c == 0
+        j += 1
+    }
+    let plat = strs - 16
+    let pn = "x86_64".as_bytes()
+    let mut q: usize = 0
+    while q < pn.len() { mem.w8(plat + q as u64, pn[q]); q += 1 }
+    mem.w8(plat + pn.len() as u64, 0)
+    let rnd = plat - 16
+    sys.call(CAP_KEYS, kura_abi.KEYS_RANDOM, 1, [16, 0, 0, 0]);
+    q = 0
+    while q < 16 { mem.w8(rnd + q as u64, sys.get_byte(q as u64)); q += 1 }
+    let execfn = if argc > 0 { ptrs[0] } else { plat }
+    let phdr = if main.phdr != 0 { b + main.phdr } else { 0 }
+    let aux: [36]u64 = [3, phdr, 4, 56, 5, main.phnum, 6, 4096, 7, at_base, 8, 0, 9, b + main.entry,
+                        11, 1000, 12, 1000, 13, 1000, 14, 1000, 15, plat, 16, 0, 17, 100, 23, 0, 25, rnd, 26, 0, 31, execfn]
+    // argc、argv（argc 個と NULL）、envp（envc 個と NULL）、補助ベクタ（36 ワードと AT_NULL の 2 ワード）
+    let words = 1 + argc as u64 + 1 + envc as u64 + 1 + 36 + 2
+    let sp = (rnd - words * 8) & !0xF
+    mem.w64(sp, argc as u64)
+    let mut w = sp + 8
+    let mut x: usize = 0
+    while x < argc { mem.w64(w, ptrs[x]); w += 8; x += 1 }
+    mem.w64(w, 0)
+    w += 8
+    while x < argc + envc { mem.w64(w, ptrs[x]); w += 8; x += 1 }
+    mem.w64(w, 0)
+    w += 8
+    let mut y: usize = 0
+    while y < 36 { mem.w64(w, aux[y]); w += 8; y += 1 }
+    mem.w64(w, 0)
+    mem.w64(w + 8, 0)
+    sp
+}
+
+/// 実行ファイル src（検査済みの main）を読み込み、動的リンカがあればそれも読み込んで、最初のスタックを作る。
+/// 戻り値は（入口、スタックポインタ）。brk の始まりも決める。失敗なら None（アプリのメモリは途中まで作られている）
+pub fn start(src: &Src, main: &Image) -> Option[(u64, u64)] {
+    if !load(src, main, PIE_BASE) { return None }
+    let b = if main.dynamic { PIE_BASE } else { 0 }
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe {
+        mem.BRK_START = (b + main.hi + 0xFFF) & !0xFFF
+        mem.BRK = mem.BRK_START
+    }
+    let mut entry = b + main.entry
+    let mut at_base: u64 = 0
+    if main.interp_len > 0 {
+        let isrc = open_path(&main.interp[0..main.interp_len])?
+        let ok = match inspect(&isrc, INTERP_BASE) {
+            Some(ii) => {
+                if ii.interp_len != 0 || !ii.dynamic || !load(&isrc, &ii, INTERP_BASE) { false } else {
+                    entry = INTERP_BASE + ii.entry
+                    at_base = INTERP_BASE
+                    true
+                }
+            }
+            None => false
+        }
+        close(&isrc)
+        if !ok { return None }
+    }
+    let sp = stack(main, PIE_BASE, at_base)
+    if sp == 0 { return None }
+    Some((entry, sp))
+}
+
+/// 実行できるか（ELF として正しく、動的リンカがあれば開けて ELF として正しい）を確かめる。execve でメモリを捨てる前に使う
+pub fn check(src: &Src) -> Option[Image] {
+    let img = inspect(src, PIE_BASE)?
+    if img.interp_len > 0 {
+        let isrc = open_path(&img.interp[0..img.interp_len])?
+        let ok = match inspect(&isrc, INTERP_BASE) { Some(ii) => ii.dynamic && ii.interp_len == 0, None => false }
+        close(&isrc)
+        if !ok { return None }
+    }
+    Some(img)
+}
+
+pub fn initrd_src(off: u64, len: u64) -> Src { Src { fsid: 0, off: off, size: len, initrd: true } }
+
+/// 実行のための FD の後始末（O_CLOEXEC）。閉じるのは呼出し側（calls.close）
+pub fn cloexec_fds(out: &mut [64]bool) {
+    let mut i: usize = 0
+    while i < st.NFD {
+        out[i] = st.fd(i as u64).kind != st.F_NONE && st.fd(i as u64).cloexec
+        i += 1
+    }
+}

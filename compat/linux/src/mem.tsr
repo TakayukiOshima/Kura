@@ -231,6 +231,32 @@ pub fn mmap_anon(len: u64, prot: u64) -> i64 {
     base as i64
 }
 
+/// [addr, addr+len) にアプリのページを置いてよいか（互換レイヤの領域・スタックの上と重ならない）
+pub fn app_range(addr: u64, len: u64) -> bool {
+    if addr < 0x1000 || bad_range(addr, len) { return false }
+    let hi = addr + len
+    !(hi > 0x4000_0000 && addr < 0x10_0000_0000) && hi <= STACK_TOP
+}
+
+/// アプリのページをすべて外す（execve）。brk と mmap の位置も最初に戻す
+pub fn unmap_all() {
+    let mut i: usize = 0
+    while i < NP {
+        // SAFETY: 互換レイヤは単一スレッド
+        let v = unsafe { PVA[i] }
+        if v > 1 { free_page(v) }
+        i += 1
+    }
+    // SAFETY: 同上
+    unsafe {
+        let mut j: usize = 0
+        while j < NP { PVA[j] = 0; j += 1 }
+        MMAP_NEXT = 0x0000_0010_0000_0000
+        BRK_START = 0
+        BRK = 0
+    }
+}
+
 pub fn munmap(addr: u64, len: u64) -> i64 {
     if addr & 0xFFF != 0 || bad_range(addr, len) { return -22 }
     if len / 4096 > NP as u64 {

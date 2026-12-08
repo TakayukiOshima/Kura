@@ -8,6 +8,7 @@ use kura_linux.st
 use kura_linux.st.{Fd, fd, F_NONE, F_CONSOLE, F_FILE, F_DIR, F_SOCK, F_LISTEN, F_STREAM, F_EPOLL, F_URING, F_UDP, F_PIPE, F_EVENTFD}
 use kura_linux.sig
 use kura_linux.ring
+use kura_linux.exec
 use kura_libos.{io, sys, inv, server}
 use kura_abi
 
@@ -51,6 +52,8 @@ pub const ESRCH: i64 = 3
 pub const EINTR: i64 = 4
 pub const EMSGSIZE: i64 = 90
 pub const EDESTADDRREQ: i64 = 89
+pub const E2BIG: i64 = 7
+pub const ENOEXEC: i64 = 8
 
 pub const PID: u64 = 1000
 
@@ -227,7 +230,10 @@ fn pipe_ref(f: &Fd, d: i64) {
     }
 }
 
-fn dup_fd(f: Fd) -> i64 {
+fn dup_fd(f0: Fd) -> i64 {
+    // 複製した記述子は FD_CLOEXEC を持たない（F_DUPFD_CLOEXEC・dup3 の O_CLOEXEC は mark_cloexec が付ける）
+    let mut f = f0
+    f.cloexec = false
     let r = st.alloc_fd(f)
     if r >= 0 { pipe_ref(&f, 1) }
     r
@@ -1163,11 +1169,14 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             let prot = a[2]
             let flags = a[3]
             let fdn = a[4] as i64
-            if flags & 0x20 != 0 {
-                if flags & 0x10 != 0 && a[0] != 0 {
+            let fixed = flags & (0x10 | 0x10_0000) != 0
+            if fixed && (a[0] & 0xFFF != 0 || len == 0 || len > 0x200_0000 || !mem.app_range(a[0], len)) { -EINVAL }
+            else if flags & 0x20 == 0 && a[5] & 0xFFF != 0 { -EINVAL }
+            else if flags & 0x20 != 0 {
+                if fixed {
                     // MAP_FIXED：その場所に作り直す
-                    if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else if len == 0 || len > 0x200_0000 || a[0] > kura_abi.USER_MAX - len { -EINVAL } else {
-                        mem.munmap(a[0] & !0xFFF, len)
+                    if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else {
+                        mem.munmap(a[0], len)
                         let mut va = a[0] & !0xFFF
                         let mut ok = true
                         while va < a[0] + len { if !mem.new_page(va, if prot == 0 { 1 } else { prot }) { ok = false }; va += 4096 }
@@ -1178,11 +1187,19 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 let u = st.ur(fd(a[4]).id)
                 if a[5] == 0x1000_0000 { u.sqes as i64 } else { u.ring as i64 }
             } else if st.valid(fdn) && fd(a[4]).kind == F_FILE {
-                // ファイルの読取専用の写像：内容を写した私的なページ
-                if prot & 2 != 0 && flags & 1 != 0 { -EACCES } else {
-                    let b = mem.mmap_anon(len, 3)
+                // ファイルの写像：内容を写した私的なページ（MAP_FIXED なら指定の場所に。動的リンカが共有ライブラリを置く）
+                if prot & 2 != 0 && flags & 1 != 0 { -EACCES } else if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else {
+                    let b = if fixed {
+                        mem.munmap(a[0], len)
+                        let mut va = a[0]
+                        let mut ok = true
+                        while va < a[0] + len { if !mem.new_page(va, 3) { ok = false }; va += 4096 }
+                        if ok { a[0] as i64 } else { -ENOMEM }
+                    } else { mem.mmap_anon(len, 3) }
                     if b < 0 { b } else {
-                        fs_read_into(fd(a[4]).id, a[5], b as u64, len)
+                        let sz = fd(a[4]).size
+                        let n = if a[5] >= sz { 0 } else if sz - a[5] < len { sz - a[5] } else { len }
+                        if n > 0 { fs_read_into(fd(a[4]).id, a[5], b as u64, n); }
                         let pr = mem.protect(b as u64, len, if prot == 0 { 1 } else { prot })
                         if pr < 0 { pr } else { b }
                     }
@@ -1496,6 +1513,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             return Res.Gone
         }
         61 => -ECHILD
+        59 => return execve(t, a[0], a[1], a[2])
         63 => {
             if !mem.ok(a[0], 390, true) { -EFAULT } else {
                 let fields: [6]&str = ["Linux", "kura", "6.1.0-kura", "#1 SMP Kura (Tsurugi)", "x86_64", "(none)"]
@@ -1514,7 +1532,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             if !st.valid(i0) { -EBADF } else {
                 match a[1] {
                     0 | 1030 => dup_fd(*fd(a[0]))
-                    1 | 2 => 0
+                    1 => if fd(a[0]).cloexec { 1 } else { 0 }
+                    2 => { fd(a[0]).cloexec = a[2] & 1 != 0; 0 }
                     3 => if fd(a[0]).nonblock { 0x802 } else { 2 }
                     4 => { fd(a[0]).nonblock = a[2] & 0x800 != 0; 0 }
                     _ => -EINVAL
@@ -2091,7 +2110,102 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             -ENOSYS
         }
     }
+    mark_cloexec(nr, a, r)
     Res.Done(r)
+}
+
+/// execve：新しいプログラムを検査してから、他のスレッド・O_CLOEXEC の記述子・ハンドラ・アプリのメモリを捨てて読み込む。
+/// 検査で失敗すれば今のプログラムのまま（ENOENT・ENOEXEC など）、読込みの途中で失敗すれば SIGSEGV で終わる
+fn execve(t: u64, path: u64, argv: u64, envp: u64) -> Res {
+    let mut p: [256]u8 = [0; 256]
+    let n = match path_arg(-100, path, &mut p) { Some(n) => n, None => return Res.Done(-EFAULT) }
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe { exec.ARGS_LEN = 0; exec.ARGC = 0; exec.ENVC = 0 }
+    if !exec.collect(argv, false) || !exec.collect(envp, true) { return Res.Done(-E2BIG) }
+    let src = match exec.open_path(&p[0..n]) { Some(s) => s, None => return Res.Done(-ENOENT) }
+    let img = match exec.check(&src) {
+        Some(i) => i
+        None => { exec.close(&src); return Res.Done(-ENOEXEC) }
+    }
+    // ここからは戻れない：他のスレッドとその待ち、O_CLOEXEC の記述子、ハンドラ、アプリのメモリを捨てる
+    let mut j: usize = 0
+    while j < st.NPEND {
+        let q = *st.pend(j)
+        if q.kind != st.P_NONE && q.thread != t {
+            st.pend(j).kind = st.P_NONE
+            free_reply(q.reply)
+        }
+        j += 1
+    }
+    let mut i: u64 = 0
+    while i < st.NTHR as u64 {
+        if i != t && st.thr(i).alive {
+            inv.tcb_suspend(st.thr(i).tcb)
+            st.thr(i).alive = false
+        }
+        i += 1
+    }
+    let mut ce: [64]bool = [false; 64]
+    exec.cloexec_fds(&mut ce)
+    let mut f: u64 = 0
+    while f < st.NFD as u64 { if ce[f as usize] { close(f as i64); }; f += 1 }
+    let mut sgn: u64 = 1
+    while sgn <= 64 { if st.sa(sgn).handler > 1 { *st.sa(sgn) = st.SigAct { handler: 0, flags: 0, mask: 0, restorer: 0 } }; sgn += 1 }
+    let mut u: u64 = 0
+    while u < 4 { st.ur(u).used = false; u += 1 }
+    mem.unmap_all()
+    let started = exec.start(&src, &img)
+    exec.close(&src)
+    match started {
+        Some((entry, sp)) => {
+            let th = st.thr(t)
+            th.clear_tid = 0
+            th.fs = 0
+            // レジスタ：rip・rsp だけを決め、他は 0（rax は返信の 0）
+            let mut k: u64 = 0
+            while k < 18 { sys.crate_ipcbuf_set(k + 1, 0); k += 1 }
+            sys.crate_ipcbuf_set(1, entry)
+            sys.crate_ipcbuf_set(2, sp)
+            if sys.call(th.tcb, kura_abi.L_TCB_WRITE_REGISTERS, 19, [0, entry, sp, 0]).err() != kura_abi.OK {
+                exit_group(128 + sig.SIGSEGV)
+                return Res.Gone
+            }
+            Res.Done(0)
+        }
+        None => {
+            k.log("execve: cannot load the new program; terminating")
+            exit_group(128 + sig.SIGSEGV)
+            Res.Gone
+        }
+    }
+}
+
+/// O_CLOEXEC（SOCK_CLOEXEC・EPOLL_CLOEXEC・EFD_CLOEXEC も同じ 0x80000）で作った記述子に FD_CLOEXEC を付ける
+fn mark_cloexec(nr: u64, a: [6]u64, r: i64) {
+    if r < 0 { return }
+    let f: u64 = match nr {
+        2 => a[1]
+        257 => a[2]
+        41 => a[1]
+        288 => a[3]
+        291 => a[0]
+        290 => a[1]
+        292 => a[2]
+        72 => if a[1] == 1030 { 0x80000 } else { 0 }
+        293 | 53 => {
+            let arr = if nr == 293 { a[0] } else { a[3] }
+            let fl = a[1]
+            if fl & 0x80000 != 0 && mem.ok(arr, 8, false) {
+                let x = mem.r32(arr) as u64
+                let y = mem.r32(arr + 4) as u64
+                if x < st.NFD as u64 { fd(x).cloexec = true }
+                if y < st.NFD as u64 { fd(y).cloexec = true }
+            }
+            0
+        }
+        _ => 0
+    }
+    if f & 0x80000 != 0 && (r as u64) < st.NFD as u64 { fd(r as u64).cloexec = true }
 }
 
 /// 待ちの要求を進める。完了したら返信の値を返す

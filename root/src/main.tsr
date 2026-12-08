@@ -18,18 +18,40 @@ const ROOT_CN: u64 = kura_abi.SLOT_CNODE
 const ROOT_VS: u64 = kura_abi.SLOT_VSPACE
 const AUDIT_RING_SLOT: u64 = 7
 /// root task 自身の Endpoint（フォールトとサーバからの要求を受ける）と Reply
-const SLOT_ROOT_EP: u64 = 900
-const SLOT_ROOT_REPLY: u64 = 901
-const SLOT_SCRATCH: u64 = 902
+const SLOT_ROOT_EP: u64 = 2900
+const SLOT_ROOT_REPLY: u64 = 2901
+const SLOT_SCRATCH: u64 = 2902
 /// サーバ i の Untyped（予算）とサービス Endpoint
-fn slot_untyped(i: u64) -> u64 { 920 + i }
-fn slot_service(i: u64) -> u64 { 940 + i }
+fn slot_untyped(i: u64) -> u64 { 2920 + i }
+fn slot_service(i: u64) -> u64 { 2940 + i }
 /// サーバ i の Notification（自分では待ち、policy で許した他のサーバは signal できる）
-fn slot_ntfn(i: u64) -> u64 { 960 + i }
+fn slot_ntfn(i: u64) -> u64 { 2960 + i }
 /// サーバ i の鍵用の Untyped（鍵用の領域から切り出す、SR-10）
-fn slot_key(i: u64) -> u64 { 980 + i }
-/// サーバ i のオブジェクトを置くスロットの範囲（512 個ずつ）
-fn slot_base(i: u64) -> u64 { 1024 + 1024 * i }
+fn slot_key(i: u64) -> u64 { 2980 + i }
+/// サーバ i のオブジェクトを置くスロットの範囲 [slot_base, slot_end)（1024 個と、initrd を写すサーバにはそのページの数。手前の 2900 個までは起動時のケイパビリティ：initrd のページなど）
+fn slot_base(i: u64) -> u64 {
+    // SAFETY: root task は単一スレッド。起動時に set_slot_ranges が一度だけ書く
+    unsafe { SLOT_BASES[(i as usize) & 15] }
+}
+fn slot_end(i: u64) -> u64 {
+    // SAFETY: 同上
+    unsafe { SLOT_BASES[((i as usize) & 15) + 1] }
+}
+static mut SLOT_BASES: [17]u64 = [0; 17]
+/// サーバごとの範囲を決める：1024 個と、initrd を写すサーバにはそのページの数
+fn set_slot_ranges(ps: &[16]Server, n: usize) {
+    let pages = bi().initrd_frames_end - bi().initrd_frames_start
+    let mut base: u64 = 3072
+    let mut i: usize = 0
+    while i < 16 {
+        // SAFETY: 同上
+        unsafe { SLOT_BASES[i] = base }
+        base += 1024 + if i < n && ps[i].initrd { pages } else { 0 }
+        i += 1
+    }
+    // SAFETY: 同上
+    unsafe { SLOT_BASES[16] = base }
+}
 const SCRATCH_VA: u64 = 0x0000_5000_0000_0000
 const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
 const STACK_PAGES: u64 = 16
@@ -129,7 +151,7 @@ impl Builder {
     fn take(&mut self) -> u64 {
         let s = self.next
         self.next += 1
-        if self.next > slot_base(self.id) + 1024 { panic("server slot range exhausted") }
+        if self.next > slot_end(self.id) { panic("server slot range exhausted") }
         s
     }
     fn make(&mut self, typ: u64, bits: u64) -> u64 {
@@ -170,7 +192,7 @@ impl Builder {
             // root の空間に一時用の表を作る（初回のみ）
             let mut k = 0
             while e == kura_abi.E_FAILED_LOOKUP && k < 3 {
-                let pt = 903 + k
+                let pt = SLOT_SCRATCH + 1 + k
                 check(alloc_general(kura_abi.OBJ_PAGE_TABLE, 0, pt), "scratch page table")
                 inv.pt_map(pt, ROOT_VS, SCRATCH_VA)
                 e = inv.frame_map(SLOT_SCRATCH, ROOT_VS, SCRATCH_VA, kura_abi.MAP_RW)
@@ -650,7 +672,7 @@ fn destroy(i: u64) {
     }
     check(inv.revoke(ROOT_CN, slot_untyped(i)), "revoke server untyped")
     let mut s = slot_base(i)
-    while s < slot_base(i) + 1024 {
+    while s < slot_end(i) {
         inv.delete(ROOT_CN, s)
         s += 1
     }
@@ -699,7 +721,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             nd += 1
         }
     }
-    if b.empty_start > 900 { panic("too many boot capabilities") }
+    if b.empty_start > 2900 { panic("too many boot capabilities (initrd pages)") }
     // サーバのスロット範囲（slot_base）がデバイス用の範囲（dev.SLOT_START〜）と重ならないこと
     // ポリシー（initrd 内、ブートローダが署名を検証済み）
     let img = initrd()
@@ -714,7 +736,8 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             sys.halt(4)
         }
     }
-    if slot_base(n as u64) > dev.SLOT_START { panic("too many servers for the root CNode") }
+    set_slot_ranges(&ps, n)
+    if slot_base(n as u64) > dev.SLOT_START { panic("too many servers (or too large an initrd) for the root CNode") }
     make_rings(&ps, n)
     check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, SLOT_ROOT_EP), "root endpoint")
     check(alloc_general(kura_abi.OBJ_REPLY, 0, SLOT_ROOT_REPLY), "root reply")
