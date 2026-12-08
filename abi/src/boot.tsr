@@ -3,7 +3,7 @@
 
 /// Handoff.magic（"KURAHAND"）
 pub const HANDOFF_MAGIC: u64 = 0x444E_4148_4152_554B
-pub const HANDOFF_VERSION: u64 = 2
+pub const HANDOFF_VERSION: u64 = 3
 pub const MAX_MEM_REGIONS: usize = 128
 
 /// 物理メモリ領域の種別
@@ -59,6 +59,10 @@ pub struct Handoff {
     pub tpm: u64
     /// UEFI Secure Boot の状態（SB_* の旗、FR-01）
     pub secure_boot: u64
+    /// TPM のイベントログ（TCG2 の crypto agile の形式、遠隔証明）：ブートローダが ExitBootServices の後に、ファームウェアの
+    /// ログの写しに最終イベントの表（ExitBootServices の記録など）の続きを足したもの。ページ境界から、MEM_LOADER の領域。なければ長さ 0
+    pub tcg_log_phys: u64
+    pub tcg_log_len: u64
 }
 
 // ---------------- UEFI Secure Boot の状態（Handoff.secure_boot・BootInfo.secure_boot・ServerInfo.secure_boot、FR-01） ----------------

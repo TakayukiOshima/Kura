@@ -11,6 +11,10 @@
   python3 tools/kura.py test-loader-update  # ブートローダの更新：古いブートローダが鍵を封印し直して入れ替え、新しいブートローダが読めること
   python3 tools/kura.py test-rollback    # ディスク全体を古い写しに戻すと検知すること、古い版のイメージを拒むこと（TPM）
   python3 tools/kura.py test-secureboot  # UEFI Secure Boot：未署名・改ざん・db にない鍵で署名したブートローダをファームウェアが拒むこと（FR-01）
+  python3 tools/kura.py test-dbx         # dbx の更新：KEK で署名した失効をブートローダが PCR 7 を予測して封印し直してから足し、失効したブートローダが拒まれること
+
+TPM を使う起動では毎回、ホストの検証者（tools/attest.py）がゲストの証明のエージェント（TCP 7700、ホストの KURA_ATTEST_PORT）に
+Quote・イベントログ・AK と EK の結び付きを問い合わせて確かめる（ATTEST-CHECK、SR-07 の遠隔証明）。
 
 QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
 
@@ -66,7 +70,7 @@ def machine_key():
 IMAGE_VERSION = int(os.environ.get("KURA_IMAGE_VERSION", "1"))
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("tpm.elf", "servers/tpm"), ("ntp.elf", "servers/ntp"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
+            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("tpm.elf", "servers/tpm"), ("ntp.elf", "servers/ntp"), ("attest.elf", "servers/attest"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html"), ("etc/ntp.conf", "rootfs/etc/ntp.conf")]  # (initrd 内の名前, ファイル)
 
 
@@ -832,12 +836,14 @@ def disk_check():
 
 NGINX_MODE = False
 HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
+# 証明のエージェント（servers/attest、ゲストの 7700 番）へのホストの転送先（SR-07 の遠隔証明）
+ATTEST_PORT = int(os.environ.get("KURA_ATTEST_PORT", "17700"))
 
 
 def net_args():
     """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する。
     デバイスはバス 0 の外に置く（SR-03）：virtio-blk は PCIe のルートポートの下、virtio-net はルートポート → スイッチ（上流・下流ポート）の下"""
-    return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % HTTP_PORT,
+    return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80,hostfwd=tcp:127.0.0.1:%d-:7700" % (HTTP_PORT, ATTEST_PORT),
             "-device", "intel-iommu,intremap=on,eim=off",
             "-device", "pcie-root-port,id=rp1,chassis=1,bus=pcie.0,addr=0x10",
             "-device", "pcie-root-port,id=rp2,chassis=2,bus=pcie.0,addr=0x11",
@@ -1067,10 +1073,16 @@ def key_check(out):
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 
 
-def firmware_args(vars_fd, sb):
-    """OVMF の引数。sb なら Secure Boot 版（SMM が要る）と、PK・KEK・db を登録した変数ストア"""
+# 真なら OVMF の変数ストアを起動のたびに作り直さない（test-dbx：dbx の更新が次の起動に残ることを確かめる）
+KEEP_VARS = False
+
+
+def firmware_args(vars_fd, sb, enroll=True):
+    """OVMF の引数。sb なら Secure Boot 版（SMM が要る）と、PK・KEK・db を登録した変数ストア。
+    enroll が偽か、KEEP_VARS で変数ストアがあれば、そのまま使う"""
     if sb:
-        secureboot.enroll(OVMF_VARS, vars_fd, secureboot.keys(SB_KEYS))
+        if enroll and not (KEEP_VARS and os.path.exists(vars_fd)):
+            secureboot.enroll(OVMF_VARS, vars_fd, secureboot.keys(SB_KEYS))
         return ["-global", "driver=cfi.pflash01,property=secure,value=on",
                 "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
                 "-drive", "if=pflash,format=raw,file=" + vars_fd]
@@ -1115,6 +1127,14 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
     out = bytearray()
     host_lines = []
     started = False
+    attested = False
+    # 遠隔証明の参照値は起動するイメージから（起動の途中でブートローダが ESP を書き換える前に）
+    ref = attest_reference() if use_tpm() else None
+
+    def attest_report(ok, msg):
+        line = "ATTEST-CHECK: %s %s" % ("PASS" if ok else "FAIL", msg)
+        host_lines.append(line)
+        print("\n" + line, flush=True)
 
     def report(msg):
         line = "HOST-HTTP: " + msg
@@ -1137,6 +1157,10 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
                 started = True
                 import threading
                 threading.Thread(target=host_http_test, args=(report,), daemon=True).start()
+            if ref is not None and not attested and b"attest: listening" in out and b"KTEST: N-7" in out:
+                attested = True
+                import threading
+                threading.Thread(target=attest_remote, args=(ref, attest_report), daemon=True).start()
             sys.stdout.write(b.decode("utf-8", "replace").replace("\x1b", ""))
             sys.stdout.flush()
     finally:
@@ -1151,6 +1175,27 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
     global QEMU_SPAN
     QEMU_SPAN = (start, time.time())
     return p.returncode, out.decode("utf-8", "replace") + "\n" + "\n".join(host_lines)
+
+
+def attest_reference():
+    """遠隔証明の参照値（tools/attest.py）：これから起動する ESP のカーネル・initrd・署名ファイル・ブートローダ"""
+    import attest
+    return attest.reference(fat_read(ESP_IMAGE) if ESP_IMAGE else os.path.join(BUILD, "esp"), authenticode)
+
+
+def attest_remote(ref, report):
+    """ホストの検証者として、ゲストの証明のエージェントに Quote・イベントログ・AK と EK の結び付きを問い合わせて確かめる"""
+    import attest
+    try:
+        ok = attest.verify("127.0.0.1", ATTEST_PORT, ref, report, secure_boot=use_secureboot())
+        report(ok, "remote attestation %s" % ("verified" if ok else "NOT verified"))
+    except Exception as ex:
+        report(False, "remote attestation failed: %r" % ex)
+
+
+def attest_ok(out):
+    """TPM を使う起動で、遠隔証明が全部通ったか"""
+    return not use_tpm() or ("ATTEST-CHECK: PASS remote attestation verified" in out and "ATTEST-CHECK: FAIL" not in out and "KTEST: AT-4 PASS" in out)
 
 
 def pcr9_check(out):
@@ -1389,9 +1434,18 @@ def stage_loader_update(files, efi, version, corrupt=False):
     return authenticode(efi)
 
 
-def sb_probe(name, loader, stage=None, timeout=90):
+def probe_vars(name, vars_from):
+    p = os.path.join(BUILD, "sb", name + "-vars.fd")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    if vars_from is not None:
+        shutil.copy(vars_from, p)
+    return p
+
+
+def sb_probe(name, loader, stage=None, timeout=90, vars_from=None, until=None):
     """Secure Boot の OVMF で、build/esp のブートローダを loader に替えて起動し、ブートローダが動き出したか・拒まれたかが分かるまでの出力を返す
-    （ネットワーク・TPM なし）。stage は ESP に足すファイル {相対パス: 中身}"""
+    （ネットワーク・TPM なし）。stage は ESP に足すファイル {相対パス: 中身}。vars_from があればその変数ストアの写しで起動する
+    （鍵を登録し直さない）。until は止める合図の正規表現（ブートローダの出力）"""
     d = os.path.join(BUILD, "sb", name)
     shutil.rmtree(d, ignore_errors=True)
     shutil.copytree(os.path.join(BUILD, "esp"), d)
@@ -1400,7 +1454,7 @@ def sb_probe(name, loader, stage=None, timeout=90):
         os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
         open(os.path.join(d, rel), "wb").write(data)
     cmd = (["qemu-system-x86_64", "-machine", "q35,smm=on", "-cpu", "max", "-m", "512", "-nographic", "-no-reboot", "-net", "none"]
-           + firmware_args(os.path.join(BUILD, "sb", name + "-vars.fd"), True)
+           + firmware_args(probe_vars(name, vars_from), True, enroll=vars_from is None)
            + ["-drive", "format=raw,file=fat:rw:" + d, "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"])
     if os.path.exists("/dev/kvm"):
         cmd[1:1] = ["-enable-kvm"]
@@ -1416,7 +1470,9 @@ def sb_probe(name, loader, stage=None, timeout=90):
                 break
             out += b
         # ファームウェアが拒んだ、またはブートローダが署名の検証（または更新の判断）まで進んだら止める
-        if b"Access Denied" in out or b"No bootable option" in out or b"signature OK (Ed25519)" in out and (stage is None or re.search(rb"boot loader update[^\n]*\n", out)):
+        if until is not None and re.search(until, out):
+            break
+        if b"Access Denied" in out or b"No bootable option" in out or until is None and b"signature OK (Ed25519)" in out and (stage is None or re.search(rb"boot loader update[^\n]*\n", out)):
             break
     p.kill()
     p.wait()
@@ -1457,7 +1513,7 @@ def main():
         ok = ("CET-CHECK: PASS" in cc and "KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
-              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and ring_check(out, "httpd-linux") and msi_check(out)
+              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and attest_ok(out) and ring_check(out, "httpd-linux") and msi_check(out)
               and key_check(out) and "AUDIT-CHECK: PASS" in dc and clock_check(out)
               and (not use_secureboot() or ("KURA-BOOT: UEFI Secure Boot: enabled" in out and "KTEST: SB-1 PASS" in out)))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
@@ -1614,7 +1670,7 @@ def main():
                and "KTEST: ALL PASSED" in out2 and installed)
         ok3 = ("boot loader (written in Tsurugi), version 2" in out3 and "machine key unsealed from slot B" in out3
                and "measured in PCR 4 as " + a2.hex() in out3
-               and "removed the machine key sealed for the previous boot loader (slot A)" in out3
+               and "removed the previous seal of the machine key (slot A)" in out3
                and "update refused: not newer than the running boot loader" in out3
                and "KTEST: F-0 PASS" in out3 and "KTEST: ALL PASSED" in out3)
         ok4 = ("version 1" in out4 and "update refused: bad signature" in out4 and "TPM refused to unseal the machine key" in out4
@@ -1623,6 +1679,76 @@ def main():
               % tuple("ok" if x else "NG" for x in (ok1, ok2, ok3, ok4)))
         ok = ok1 and ok2 and ok3 and ok4
         print("kura: boot loader update", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-dbx":
+        # FR-01（運用）：Secure Boot の失効リスト（dbx）の更新。KEK で署名した更新（\\kura\\dbx.upd）をブートローダが
+        # SetVariable で dbx に足す。dbx は PCR 7 に計測されるので、ブートローダはイベントログから新しい PCR 7 を予測して
+        # 機械の秘密を封印し直してから書く。変数ストアは起動をまたいで残す（KEEP_VARS）。ESP は本物の FAT16 のイメージ
+        if not use_tpm() or not use_secureboot():
+            sys.exit("kura: test-dbx needs swtpm and the Secure Boot OVMF")
+        global KEEP_VARS
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        KEEP_VARS = True
+        vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
+        if os.path.exists(vars_fd):
+            os.remove(vars_fd)
+        ESP_IMAGE = os.path.join(BUILD, "esp.img")
+        L = "EFI/BOOT/BOOTX64.EFI"
+        D = "KURA/DBX.UPD"
+        files = esp_files()
+        cur = files[L]
+        # 失効させる別のブートローダ（正しく署名された、1 バイト違うもの）
+        b = bytearray(cur)
+        i = b.find(b"Kura boot loader")
+        b[i + 15] = ord("R")
+        old = sign_loader(secureboot.strip(bytes(b)))
+        ka = authenticode(old)
+        k = secureboot.keys(SB_KEYS)
+        try:
+            # 1. 失効させる前：別のブートローダもファームウェアに受け入れられる
+            o0 = sb_probe("dbx-before", old)
+            # 2. 初回の起動（鍵を封印）
+            fat_build(files, ESP_IMAGE)
+            rc1, out1 = qemu(timeout=t)
+            # 3. KEK で署名した更新を置いて起動：封印し直して dbx に足す
+            files = fat_read(ESP_IMAGE)
+            files[D] = secureboot.dbx_auth([ka], *k["KEK"])
+            fat_build(files, ESP_IMAGE)
+            print("\nkura: staged a dbx update (signed by the KEK) revoking a signed boot loader (Authenticode %s..)" % ka.hex()[:16])
+            rc2, out2 = qemu(timeout=t)
+            files = fat_read(ESP_IMAGE)
+            removed = D not in files
+            # 4. 次の起動：新しい置き場から鍵が出て、前の置き場は消える。PCR 7 は新しい dbx
+            files.pop("KURA/MACHINE.KEY", None)
+            fat_build(files, ESP_IMAGE)
+            rc3, out3 = qemu(timeout=t)
+            # 5. 失効させたブートローダはファームウェアが拒む。今のブートローダは動く
+            o1 = sb_probe("dbx-revoked", old, vars_from=vars_fd)
+            o2 = sb_probe("dbx-current", cur, vars_from=vars_fd)
+            # 6. 拒む更新：KEK でない鍵（db）の署名・自分を失効させる・すでに入っている
+            until = rb"dbx update (refused|: all)[^\n]*\n|dbx updated[^\n]*\n"
+            other = hashlib.sha256(b"kura: another revoked loader").digest()
+            o3 = sb_probe("dbx-forged", cur, stage={"kura/dbx.upd": secureboot.dbx_auth([other], *k["db"])}, vars_from=vars_fd, until=until)
+            o4 = sb_probe("dbx-self", cur, stage={"kura/dbx.upd": secureboot.dbx_auth([other, authenticode(cur)], *k["KEK"])}, vars_from=vars_fd, until=until)
+            o5 = sb_probe("dbx-again", cur, stage={"kura/dbx.upd": secureboot.dbx_auth([ka], *k["KEK"])}, vars_from=vars_fd, until=until)
+        finally:
+            ESP_IMAGE = None
+            KEEP_VARS = False
+        ok0 = "KURA-BOOT" in o0 and "Access Denied" not in o0
+        ok1 = "sealed to PCR 0, 2, 4, 7, 8 in slot A" in out1 and "KTEST: ALL PASSED" in out1 and attest_ok(out1)
+        ok2 = ("machine key resealed in slot B for the new dbx" in out2 and "dbx updated: 1 boot loader hash(es) revoked" in out2
+               and "KTEST: ALL PASSED" in out2 and attest_ok(out2) and removed)
+        ok3 = ("machine key unsealed from slot B" in out3 and "removed the previous seal of the machine key (slot A)" in out3
+               and "dbx update" not in out3 and "KTEST: F-0 PASS" in out3 and "KTEST: ALL PASSED" in out3 and attest_ok(out3))
+        ok4 = "Access Denied" in o1 and "KURA-BOOT" not in o1 and "signature OK (Ed25519)" in o2
+        ok5 = ("dbx update refused: the firmware rejected it: security violation" in o3 and "dbx update refused: it revokes" in o4
+               and "1 hash(es) are already in dbx; nothing to do" in o5)
+        print("\nkura: other loader boots before %s / provision %s / reseal for PCR 7 + dbx updated %s / unseal from the new slot %s"
+              " / revoked loader denied %s / forged, self-revoking, repeated updates refused %s" % tuple("ok" if x else "NG" for x in (ok0, ok1, ok2, ok3, ok4, ok5)))
+        ok = ok0 and ok1 and ok2 and ok3 and ok4 and ok5
+        print("kura: dbx update", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-rollback":
         # SR-08：(1) ディスク全体を前の起動の後の写しに戻すと、ブロックサーバが TPM のカウンタとの違いで検知する。

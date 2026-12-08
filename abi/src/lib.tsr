@@ -301,6 +301,10 @@ pub struct BootInfo {
     pub cet: u64
     /// UEFI Secure Boot の状態（kura_abi.boot.SB_* の旗、ブートローダが調べたもの、FR-01）
     pub secure_boot: u64
+    /// TPM のイベントログ（遠隔証明）を格納した読取専用の Frame のスロット範囲と、ログの長さ（なければ 0）。root task は TPM サーバに写す
+    pub tcg_log_frames_start: u64
+    pub tcg_log_frames_end: u64
+    pub tcg_log_len: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------
@@ -530,6 +534,28 @@ pub const TPM_COUNTER: u64 = 0x801
 pub const TPM_ADVANCE: u64 = 0x802
 pub const TPM_STATUS: u64 = 0x803
 pub const TPM_BADGE_COUNTER: u64 = 1
+// 遠隔証明（TPM_BADGE_ATTEST が要る。持つのは証明のエージェント servers/attest と ktest）：
+//   EventLog  MR0 位置 → MR1 返した長さ（IPC バッファ）、MR2 ログ全体の長さ（ブートローダが渡した TCG2 の形式のイベントログ）
+//   Quote     MR0 PCR の選択（ビット i = PCR i、SHA-256 のバンク）、MR1 nonce の長さ（1〜64、IPC バッファ）
+//             → MR1 全体の長さ、MR2 TPMS_ATTEST の長さ、MR3 TPMT_SIGNATURE の長さ。IPC バッファに TPMS_ATTEST、続いて TPMT_SIGNATURE
+//   Public    MR0 0 = AK、1 = EK → MR1 長さ。IPC バッファに TPMT_PUBLIC（名前は nameAlg || SHA-256(TPMT_PUBLIC)）
+//   Activate  MR0 credentialBlob の長さ、MR1 secret の長さ（IPC バッファに続けて、どちらも TPM2B の中身）→ MR1 長さ、IPC バッファに certInfo
+pub const TPM_EVENT_LOG: u64 = 0x804
+pub const TPM_QUOTE: u64 = 0x805
+pub const TPM_PUBLIC: u64 = 0x806
+pub const TPM_ACTIVATE: u64 = 0x807
+pub const TPM_BADGE_ATTEST: u64 = 2
+
+/// 遠隔証明のエージェント（servers/attest）：TCP の ATTEST_PORT で検証者の要求を受け、TPM サーバに取り次ぐ。
+/// 要求は op（1 バイト）・長さ（u16、big endian）・中身、応答は状態（1 バイト、0 なら成功）・長さ（u32）・中身：
+///   'P' → u16 AK の長さ、AK の TPMT_PUBLIC、u16 EK の長さ、EK の TPMT_PUBLIC
+///   'L' → イベントログ全体（TCG2 の形式）
+///   'Q' u32 PCR の選択・nonce → u16 TPMS_ATTEST の長さ、TPMS_ATTEST、TPMT_SIGNATURE
+///   'A' u16 credentialBlob の長さ・credentialBlob・secret → certInfo（ActivateCredential）
+///   'D' 検証の結果（1 バイト、1 = 合格）→ 空（検証者が終わりを知らせる。試験用に状態として覚える）
+/// Status（IPC）→ MR1 受けた接続の数、MR2 Quote の数、MR3 検証者が知らせた結果（0 まだ、1 合格、2 不合格）
+pub const ATTEST_PORT: u64 = 7700
+pub const ATTEST_STATUS: u64 = 0xA00
 /// TPM_STATUS の MR1 に TPM サーバが加える旗：封印した鍵を PolicyPCR で読もうとして TPM に拒まれた（PCR 8 が閉じている）
 pub const TPM_SEALED_CLOSED: u64 = 0x100
 /// TPM_STATUS の MR1 に TPM サーバが加える旗：TPM が所有者とロックアウトの認可が設定済みと答えた（空の認可では Kura の NV を消せない）

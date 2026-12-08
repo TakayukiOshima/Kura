@@ -20,7 +20,7 @@ fi
 export TSR
 
 PACKAGES="abi boot compat/linux crypto kernel libos root servers/audit servers/blk servers/drv servers/fs servers/keys
-servers/net servers/ntp servers/tpm servers/vblk servers/vnet tests/fuzz tests/ktest"
+servers/attest servers/net servers/ntp servers/tpm servers/vblk servers/vnet tests/fuzz tests/ktest"
 
 unit() {
     for p in kernel abi crypto; do
@@ -57,6 +57,7 @@ integration() {
     python3 tools/kura.py test-tpm-seal
     python3 tools/kura.py test-rollback
     python3 tools/kura.py test-loader-update
+    python3 tools/kura.py test-dbx
     python3 tools/kura.py test-nginx
     KURA_SMP=1 python3 tools/kura.py test
     KURA_SMP=2 python3 tools/kura.py test

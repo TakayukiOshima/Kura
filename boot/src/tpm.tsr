@@ -33,8 +33,15 @@ const EV_SEPARATOR: u64 = 0x4
 const EV_EFI_BOOT_SERVICES_APPLICATION: u64 = 0x8000_0003
 /// EFI_TCG2_EVENT_LOG_FORMAT_TCG_2（crypto agile の形式）
 const LOG_FORMAT_TCG2: u64 = 2
-/// PCR 4 のイベントの数の上限
-const MAX_PCR4_EVENTS: usize = 64
+/// EV_NO_ACTION（PCR を変えない。ログの見出し・StartupLocality など）
+const EV_NO_ACTION: u64 = 0x3
+/// EV_EFI_VARIABLE_DRIVER_CONFIG（PCR 7 の Secure Boot の変数：SecureBoot・PK・KEK・db・dbx）
+const EV_EFI_VARIABLE_DRIVER_CONFIG: u64 = 0x8000_0001
+/// 1 つの PCR のイベントの数の上限
+const MAX_PCR_EVENTS: usize = 64
+/// Tpm.replay の差し替えの相手
+pub const SUBST_LAST_APP: u64 = 1
+pub const SUBST_DBX: u64 = 2
 
 pub struct Tpm {
     pub p: u64
@@ -121,16 +128,17 @@ impl Tpm {
     }
 
     /// 封印のポリシー（PCR 0・2・4・7・8 の今の値での PolicyPCR）の policyDigest
-    pub fn seal_policy(&mut self) -> Option[[32]u8] { self.seal_policy_with(None) }
+    pub fn seal_policy(&mut self) -> Option[[32]u8] { self.seal_policy_with(None, None) }
 
-    /// pcr4 を与えれば PCR 4 だけその値（新しいブートローダの予測値）にした policyDigest
-    pub fn seal_policy_with(&mut self, pcr4: Option[[32]u8]) -> Option[[32]u8] {
+    /// pcr4・pcr7 を与えれば、PCR 4（新しいブートローダ）・PCR 7（新しい dbx）だけその予測値にした policyDigest
+    pub fn seal_policy_with(&mut self, pcr4: Option[[32]u8], pcr7: Option[[32]u8]) -> Option[[32]u8] {
         let mut vals: [160]u8 = [0; 160]
         let mut k = 0
         while k < 5 {
             let mut v: [32]u8 = [0; 32]
             if !self.pcr(tpm.SEAL_PCRS[k], &mut v) { return None }
             if tpm.SEAL_PCRS[k] == 4 { match pcr4 { Some(p) => v = p, None => {} } }
+            if tpm.SEAL_PCRS[k] == 7 { match pcr7 { Some(p) => v = p, None => {} } }
             let mut j = 0
             while j < 32 { vals[k * 32 + j] = v[j]; j += 1 }
             k += 1
@@ -256,9 +264,8 @@ impl Tpm {
         }
     }
 
-    /// ファームウェアのイベントログ（TCG2 の形式）から PCR 4 を再生する。
-    /// 戻り値：(ログどおりの値、最後に起動したアプリ（このブートローダ）の計測値を app に差し替えた値、このブートローダの計測値)
-    pub fn replay_pcr4(&mut self, app: &[32]u8) -> Option[([32]u8, [32]u8, [32]u8)] {
+    /// ファームウェアのイベントログ（TCG2 の形式）：(書式, ログの先頭, 最初の crypto agile のイベント, 最後のイベントの先頭)
+    pub fn log_info(&mut self) -> Option[(LogFmt, u64, u64, u64)] {
         let mut loc: u64 = 0
         let mut last: u64 = 0
         let mut trunc: u64 = 0
@@ -270,70 +277,188 @@ impl Tpm {
         if hsize < 28 || hsize > 4096 { return None }
         let nalg = rd32(spec + 24) as u64
         if nalg == 0 || nalg > 8 { return None }
-        let mut algs: [8]u64 = [0; 8]
-        let mut sizes: [8]u64 = [0; 8]
+        let mut f = LogFmt { nalg: nalg, algs: [0; 8], sizes: [0; 8] }
         let mut a: u64 = 0
         while a < nalg {
             let v = rd32(spec + 28 + a * 4) as u64
-            algs[a as usize] = v & 0xFFFF
-            sizes[a as usize] = v >> 16
+            f.algs[a as usize] = v & 0xFFFF
+            f.sizes[a as usize] = v >> 16
+            if f.sizes[a as usize] > 64 { return None }
             a += 1
         }
-        // PCR 4 のイベントの SHA-256 と種類を集める
+        Some((f, loc, spec + hsize, last))
+    }
+
+    /// ログを辿って PCR pcr を再生する。subst = SUBST_LAST_APP なら最後に起動したアプリ（このブートローダ）の、
+    /// SUBST_DBX なら変数 dbx（EV_EFI_VARIABLE_DRIVER_CONFIG）の計測値を d に差し替えた値も計算する。
+    /// 戻り値：(ログどおりの値、差し替えた値、差し替えたイベントのログの計測値)。差し替える相手がなければ None
+    pub fn replay(&mut self, pcr: u64, subst: u64, d: &[32]u8) -> Option[([32]u8, [32]u8, [32]u8)] {
+        let (f, _, first, last) = match self.log_info() { Some(x) => x, None => return None }
+        // PCR のイベントの SHA-256 と、差し替えの対象か
         let mut ds: [64][32]u8 = [[0; 32]; 64]
-        let mut ty: [64]u64 = [0; 64]
+        let mut hit: [64]bool = [false; 64]
         let mut n: usize = 0
-        let mut p = spec + hsize
+        let mut p = first
         let mut guard = 0
         while p <= last && guard < 100000 {
             guard += 1
-            let pcr = rd32(p) as u64
-            let typ = rd32(p + 4) as u64
-            let cnt = rd32(p + 8) as u64
-            if cnt > 8 { return None }
-            let mut q = p + 12
-            let mut d: [32]u8 = [0; 32]
-            let mut have = false
-            let mut k: u64 = 0
-            while k < cnt {
-                let alg = (rd32(q) & 0xFFFF) as u64
-                let mut sz: u64 = 0xFFFF
-                let mut x: u64 = 0
-                while x < nalg { if algs[x as usize] == alg { sz = sizes[x as usize] }; x += 1 }
-                if sz > 64 { return None }
-                if alg == tpm.ALG_SHA256 && sz == 32 {
-                    let mut j: u64 = 0
-                    while j < 32 { d[j as usize] = b8(q + 2 + j); j += 1 }
-                    have = true
-                }
-                q += 2 + sz
-                k += 1
-            }
-            let esz = rd32(q) as u64
-            if esz > 0x10_0000 { return None }
-            if pcr == 4 {
-                if !have || n >= MAX_PCR4_EVENTS { return None }
-                ds[n] = d
-                ty[n] = typ
+            let ev = match parse_event(&f, p) { Some(x) => x, None => return None }
+            if ev.pcr == pcr && ev.typ != EV_NO_ACTION {
+                if !ev.has || n >= MAX_PCR_EVENTS { return None }
+                ds[n] = ev.d
+                hit[n] = if subst == SUBST_LAST_APP { ev.typ == EV_EFI_BOOT_SERVICES_APPLICATION }
+                    else if subst == SUBST_DBX { ev.typ == EV_EFI_VARIABLE_DRIVER_CONFIG && is_dbx(ev.data, ev.dlen) } else { false }
                 n += 1
             }
-            p = q + 4 + esz
+            p += ev.len
         }
-        // 最後のアプリ（このブートローダ）のイベント
-        let mut me: usize = MAX_PCR4_EVENTS
+        // 最後のアプリ（このブートローダ）は最後の EV_EFI_BOOT_SERVICES_APPLICATION、dbx は 1 つだけのはず
+        let mut me: usize = MAX_PCR_EVENTS
         let mut i: usize = 0
-        while i < n { if ty[i] == EV_EFI_BOOT_SERVICES_APPLICATION { me = i }; i += 1 }
-        if me == MAX_PCR4_EVENTS { return None }
+        while i < n { if hit[i] { if subst == SUBST_DBX && me != MAX_PCR_EVENTS { return None }; me = i }; i += 1 }
+        if subst != 0 && me == MAX_PCR_EVENTS { return None }
         let mut actual: [32]u8 = [0; 32]
         let mut pred: [32]u8 = [0; 32]
         i = 0
         while i < n {
             extend(&mut actual, &ds[i])
-            if i == me { extend(&mut pred, app) } else { extend(&mut pred, &ds[i]) }
+            if i == me { extend(&mut pred, d) } else { extend(&mut pred, &ds[i]) }
             i += 1
         }
-        Some((actual, pred, ds[me]))
+        let old = if me == MAX_PCR_EVENTS { [0; 32] } else { ds[me] }
+        Some((actual, pred, old))
     }
+
+    /// ファームウェアのイベントログ（TCG2 の形式）から PCR 4 を再生する。
+    /// 戻り値：(ログどおりの値、最後に起動したアプリ（このブートローダ）の計測値を app に差し替えた値、このブートローダの計測値)
+    pub fn replay_pcr4(&mut self, app: &[32]u8) -> Option[([32]u8, [32]u8, [32]u8)] { self.replay(4, SUBST_LAST_APP, app) }
+}
+
+/// イベントログの書式（Spec ID Event03 のアルゴリズムとハッシュの長さ）
+pub struct LogFmt {
+    pub nalg: u64
+    pub algs: [8]u64
+    pub sizes: [8]u64
+}
+
+/// ログの 1 つのイベント（TCG_PCR_EVENT2）
+pub struct Event {
+    pub pcr: u64
+    pub typ: u64
+    /// SHA-256 の計測値があるか、その値
+    pub has: bool
+    pub d: [32]u8
+    /// イベントのデータの位置と長さ
+    pub data: u64
+    pub dlen: u64
+    /// イベント全体の長さ
+    pub len: u64
+}
+
+/// p のイベントを読む（ファームウェアのメモリ。形がおかしければ None）
+pub fn parse_event(f: &LogFmt, p: u64) -> Option[Event] {
+    let pcr = rd32(p) as u64
+    let typ = rd32(p + 4) as u64
+    let cnt = rd32(p + 8) as u64
+    if cnt > 8 || pcr > 31 { return None }
+    let mut q = p + 12
+    let mut ev = Event { pcr: pcr, typ: typ, has: false, d: [0; 32], data: 0, dlen: 0, len: 0 }
+    let mut k: u64 = 0
+    while k < cnt {
+        let alg = (rd32(q) & 0xFFFF) as u64
+        let mut sz: u64 = 0xFFFF
+        let mut x: u64 = 0
+        while x < f.nalg { if f.algs[x as usize] == alg { sz = f.sizes[x as usize] }; x += 1 }
+        if sz > 64 { return None }
+        if alg == tpm.ALG_SHA256 && sz == 32 {
+            let mut j: u64 = 0
+            while j < 32 { ev.d[j as usize] = b8(q + 2 + j); j += 1 }
+            ev.has = true
+        }
+        q += 2 + sz
+        k += 1
+    }
+    let esz = rd32(q) as u64
+    if esz > 0x10_0000 { return None }
+    ev.data = q + 4
+    ev.dlen = esz
+    ev.len = q + 4 + esz - p
+    Some(ev)
+}
+
+/// EV_EFI_VARIABLE_DRIVER_CONFIG のデータ（UEFI_VARIABLE_DATA：GUID、名前の文字数、データの長さ、名前（UTF-16）、データ）が
+/// EFI_IMAGE_SECURITY_DATABASE の dbx か
+fn is_dbx(a: u64, n: u64) -> bool {
+    if n < 32 + 6 || rd32(a) != 0xd719b2cb || rd(a + 16) != 3 { return false }
+    rd32(a + 32) == 0x0062_0064 && (rd32(a + 36) & 0xFFFF) == 0x78
+}
+
+/// イベントログの写し（遠隔証明でカーネルに渡す）。ExitBootServices の前に、ファームウェアのログをブートローダの領域に写し、
+/// その時点の最終イベントの表（EFI_TCG2_FINAL_EVENTS_TABLE）の件数を覚える。ExitBootServices の後で、その後に表に足された
+/// イベント（ExitBootServices の記録など）を写しの後ろに足す（Linux の EFI スタブと同じやり方）
+pub struct LogCopy {
+    pub buf: u64
+    pub len: u64
+    pub cap: u64
+    fin: u64
+    pre: u64
+    fmt: LogFmt
+}
+
+/// 写しの領域にはログの大きさに加えてこれだけの余裕をとる（ExitBootServices の後は確保できないため）
+const LOG_SLACK: u64 = 64 * 1024
+
+pub fn log_copy(t: &mut Tpm, e: &Efi) -> Option[LogCopy] {
+    let r = log_copy1(t, e)
+    match r {
+        Some(_) => serial.puts("KURA-BOOT: TPM: event log copied for remote attestation\n")
+        None => serial.puts("KURA-BOOT: TPM: cannot copy the event log; remote attestation has no log\n")
+    }
+    r
+}
+
+fn log_copy1(t: &mut Tpm, e: &Efi) -> Option[LogCopy] {
+    let (f, loc, _, last) = match t.log_info() { Some(x) => x, None => return None }
+    let ev = match parse_event(&f, last) { Some(x) => x, None => return None }
+    let len = last + ev.len - loc
+    if len > 192 * 1024 { return None }
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    // EFI_TCG2_FINAL_EVENTS_TABLE_GUID
+    efi.guid(gp, 0x1e2ed096, 0x30e2, 0x4254, [0xbd, 0x89, 0x86, 0x3b, 0xbe, 0xf8, 0x23, 0x25])
+    let fin = e.config_table(gp)
+    let pre = if fin != 0 { rd(fin + 8) } else { 0 }
+    let cap = (len + LOG_SLACK + 4095) & !4095
+    let buf = e.alloc_pages(cap / 4096)
+    if buf == 0 { return None }
+    let mut i: u64 = 0
+    // SAFETY: loc..loc+len はファームウェアのログ、buf..buf+cap は確保した領域
+    while i < len { unsafe { *((buf + i) as *mut u8) = b8(loc + i) }; i += 1 }
+    Some(LogCopy { buf: buf, len: len, cap: cap, fin: fin, pre: pre, fmt: f })
+}
+
+/// ExitBootServices の後：最終イベントの表の、写したときより後のイベントを写しに足す。足した数
+pub fn log_finish(c: &mut LogCopy) -> u64 {
+    if c.fin == 0 { return 0 }
+    let n = rd(c.fin + 8)
+    if n > 4096 || n < c.pre { return 0 }
+    let mut p = c.fin + 16
+    let mut k: u64 = 0
+    let mut added: u64 = 0
+    while k < n {
+        let ev = match parse_event(&c.fmt, p) { Some(x) => x, None => return added }
+        if k >= c.pre {
+            if c.len + ev.len > c.cap { return added }
+            let mut i: u64 = 0
+            // SAFETY: 写しの領域の中（上で確かめた）と、ファームウェアの表
+            while i < ev.len { unsafe { *((c.buf + c.len + i) as *mut u8) = b8(p + i) }; i += 1 }
+            c.len += ev.len
+            added += 1
+        }
+        p += ev.len
+        k += 1
+    }
+    added
 }
 
 fn put_le(b: &mut [128]u8, at: usize, v: u64, n: usize) {
@@ -516,7 +641,7 @@ pub fn reseal_for_loader(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize,
     let mut same = true
     while i < 32 { if me[i] != app[i] { same = false }; i += 1 }
     if same { serial.puts("KURA-BOOT: TPM: the update is the boot loader that is running; nothing to reseal\n"); return None }
-    let policy = match t.seal_policy_with(Some(pred)) { Some(p) => p, None => return None }
+    let policy = match t.seal_policy_with(Some(pred), None) { Some(p) => p, None => return None }
     let ns = 1 - slot
     let rc = seal_into(t, owner, ns, &policy, key)
     if rc != 0 { serial.puts("KURA-BOOT: TPM: resealing failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
@@ -528,13 +653,33 @@ pub fn reseal_for_loader(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize,
     Some(ns)
 }
 
+/// dbx を更新した後の PCR 7（pcr7、イベントログの再生で予測した値）のために、もう一方の置き場へ機械の秘密を封印し直す。
+/// 封印した置き場（0・1）を返す
+pub fn reseal_for_pcr7(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, pcr7: &[32]u8) -> Option[usize] {
+    let policy = match t.seal_policy_with(None, Some(*pcr7)) { Some(p) => p, None => return None }
+    let ns = 1 - slot
+    let rc = seal_into(t, owner, ns, &policy, key)
+    if rc != 0 { serial.puts("KURA-BOOT: TPM: resealing failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
+    serial.puts("KURA-BOOT: TPM: machine key resealed in slot ")
+    serial.puts(slot_name(ns))
+    serial.puts(" for the new dbx (predicted PCR 7 ")
+    hex4(pcr7)
+    serial.puts(".. from the event log)\n")
+    Some(ns)
+}
+
+/// 置き場 s の封印を消す（dbx の更新をファームウェアが拒んだときの後始末）
+pub fn remove_seal(t: &mut Tpm, owner: &[32]u8, s: usize) {
+    if t.nv_attrs(tpm.NV_KEY_SLOTS[s]).is_some() { t.nv_undefine(owner, tpm.NV_KEY_SLOTS[s]); }
+}
+
 /// 取り出した置き場でない方の置き場（前のブートローダのための封印）を消す。消したら true
 pub fn remove_other_seal(t: &mut Tpm, owner: &[32]u8, slot: usize) -> bool {
     let o = tpm.NV_KEY_SLOTS[1 - slot]
     if t.nv_attrs(o).is_none() { return false }
     let rc = t.nv_undefine(owner, o)
     if rc != 0 { serial.puts("KURA-BOOT: TPM: cannot remove the other seal (rc "); serial.hex(rc); serial.puts(")\n"); return false }
-    serial.puts("KURA-BOOT: TPM: removed the machine key sealed for the previous boot loader (slot ")
+    serial.puts("KURA-BOOT: TPM: removed the previous seal of the machine key (slot ")
     serial.puts(slot_name(1 - slot))
     serial.puts("); it can no longer unseal\n")
     true

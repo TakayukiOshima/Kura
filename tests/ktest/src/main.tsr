@@ -5,6 +5,7 @@ use kura_libos.{io, sys, inv, server, rt, netring}
 use kura_libos.netring.Ring
 use kura_abi
 use kura_abi.boot
+use kura_crypto.sha256
 use std.intrinsics
 
 @panic_handler
@@ -48,6 +49,9 @@ const CAP_VNET_MSI: u64 = server.S_POLICY_CAPS + 15
 const CAP_FS_AUDIT: u64 = CAP_FS
 /// NTP サーバ（FR-26）：同期の状態
 const CAP_NTP: u64 = server.S_POLICY_CAPS + 18
+/// TPM サーバの遠隔証明の操作（TPM_BADGE_ATTEST）と、証明のエージェント（servers/attest）
+const CAP_TPM_ATTEST: u64 = server.S_POLICY_CAPS + 19
+const CAP_ATTEST: u64 = server.S_POLICY_CAPS + 20
 /// root task から見たブロックサーバの番号（policy.toml の順）
 const BLK_ID: u64 = 7
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
@@ -561,7 +565,9 @@ extern "C" fn _start(info: u64) -> ! {
         io.puts("KTEST: SB-1 SKIP UEFI Secure Boot is not enabled\n")
     }
     tpm_tests()
+    attest_tests()
     audit_tests()
+    attest_remote_wait()
 
     // T-13（NUMA）：2 ノード以上のとき、自分のメモリ（root task が配った Untyped）が自分のコアのノードにある
     let inf = server.info()
@@ -779,6 +785,161 @@ fn tpm_tests() {
     io.puts("\n")
     result("TPM-3", a.mr(0) == kura_abi.E_PERMISSION_DENIED && c.mr(0) == kura_abi.OK && c.mr(2) == 0 && c.mr(1) > 0,
            "only the block server may advance the disk counter; the counter has been used by commits")
+}
+
+/// TPM サーバから読んだイベントログ（遠隔証明の試験）
+static mut TCGLOG: [262144]u8 = [0; 262144]
+
+fn le32(b: &[]u8, at: usize) -> u64 { (b[at] as u64) | (b[at + 1] as u64) << 8 | (b[at + 2] as u64) << 16 | (b[at + 3] as u64) << 24 }
+fn be16(b: &[]u8, at: usize) -> u64 { (b[at] as u64) << 8 | b[at + 1] as u64 }
+
+/// イベントログ（TCG2 の crypto agile の形式）から PCR 0〜9 の SHA-256 の値を再生する。PCR 0 の初期値は StartupLocality の値。
+/// 戻り値は（イベントの数、PCR の値）。形がおかしければイベントの数は 0
+fn replay_log(log: &[]u8, pcrs: &mut [10][32]u8) -> u64 {
+    let n = log.len()
+    if n < 32 || le32(log, 4) != 3 { return 0 }
+    let hsize = le32(log, 28) as usize
+    let spec = 32
+    if spec + hsize > n || hsize < 28 { return 0 }
+    let nalg = le32(log, spec + 24) as usize
+    if nalg == 0 || nalg > 8 { return 0 }
+    let mut algs: [8]u64 = [0; 8]
+    let mut sizes: [8]u64 = [0; 8]
+    let mut a = 0
+    while a < nalg { algs[a] = le32(log, spec + 28 + a * 4) & 0xFFFF; sizes[a] = le32(log, spec + 28 + a * 4) >> 16; a += 1 }
+    let mut p = spec + hsize
+    let mut count: u64 = 0
+    while p + 12 <= n {
+        let pcr = le32(log, p) as usize
+        let typ = le32(log, p + 4)
+        let cnt = le32(log, p + 8) as usize
+        if cnt > 8 { return 0 }
+        let mut q = p + 12
+        let mut d: [32]u8 = [0; 32]
+        let mut k = 0
+        while k < cnt {
+            if q + 2 > n { return 0 }
+            let alg = (log[q] as u64) | (log[q + 1] as u64) << 8
+            let mut sz: u64 = 0xFFFF
+            let mut x = 0
+            while x < nalg { if algs[x] == alg { sz = sizes[x] }; x += 1 }
+            if sz > 64 || q + 2 + sz as usize > n { return 0 }
+            if alg == 0x000B { let mut j = 0; while j < 32 { d[j] = log[q + 2 + j]; j += 1 } }
+            q += 2 + sz as usize
+            k += 1
+        }
+        if q + 4 > n { return 0 }
+        let esz = le32(log, q) as usize
+        if q + 4 + esz > n { return 0 }
+        if typ == 3 {
+            // EV_NO_ACTION：PCR は変えない。StartupLocality なら PCR 0 の初期値がその locality
+            let ev = &log[q + 4..q + 4 + esz]
+            if pcr == 0 && esz == 17 && ev[0] == 0x53 && ev[7] == 0x75 { pcrs[0] = [0; 32]; pcrs[0][31] = ev[16] }
+        } else if pcr < 10 {
+            let mut m: [64]u8 = [0; 64]
+            let mut j = 0
+            while j < 32 { m[j] = pcrs[pcr][j]; m[32 + j] = d[j]; j += 1 }
+            pcrs[pcr] = sha256.hash(&m)
+        }
+        count += 1
+        p = q + 4 + esz
+    }
+    if p != n { return 0 }
+    count
+}
+
+/// 遠隔証明の試験（SR-07）：イベントログ・Quote・権限、ホストの検証者による Quote の検証
+fn attest_tests() {
+    let st = sys.call(CAP_TPM, kura_abi.TPM_STATUS, 0, [0; 4])
+    if st.err() != kura_abi.OK || st.mr(1) & boot.TPM_PRESENT == 0 {
+        io.puts("KTEST: AT-1 SKIP no TPM (KURA_TPM=0)\n")
+        return
+    }
+    // AT-1：イベントログ全体を読み、PCR 0〜9 を再生して、TPM の今の値と全部一致すること
+    // （ExitBootServices の間の記録（PCR 5）は、ブートローダが最終イベントの表から足したもの）
+    let first = sys.call(CAP_TPM_ATTEST, kura_abi.TPM_EVENT_LOG, 1, [0, 0, 0, 0])
+    let total = first.mr(2)
+    let mut got: u64 = 0
+    // SAFETY: 単一スレッド
+    let log = unsafe { &mut TCGLOG }
+    while first.mr(0) == kura_abi.OK && got < total && total <= 262144 {
+        let r = sys.call(CAP_TPM_ATTEST, kura_abi.TPM_EVENT_LOG, 1, [got, 0, 0, 0])
+        if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { break }
+        let mut k: u64 = 0
+        while k < r.mr(1) { log[(got + k) as usize] = sys.get_byte(k); k += 1 }
+        got += r.mr(1)
+    }
+    let mut pcrs: [10][32]u8 = [[0; 32]; 10]
+    let events = if got == total && total > 0 { replay_log(&log[0..total as usize], &mut pcrs) } else { 0 }
+    let mut same: u64 = 0
+    let mut cat: [320]u8 = [0; 320]
+    let mut i: u64 = 0
+    while i < 10 {
+        let p = sys.call(CAP_TPM, kura_abi.TPM_PCR_READ, 1, [i, 0, 0, 0])
+        let mut eq = p.mr(0) == kura_abi.OK
+        let mut j: u64 = 0
+        while j < 32 { let b = sys.get_byte(j); cat[(i * 32 + j) as usize] = b; if b != pcrs[i as usize][j as usize] { eq = false }; j += 1 }
+        if eq { same += 1 } else { io.puts("KTEST: AT-1 PCR "); io.dec(i); io.puts(" does not match the event log\n") }
+        i += 1
+    }
+    io.puts("KTEST: AT-1 event log ")
+    io.dec(total)
+    io.puts(" bytes, ")
+    io.dec(events)
+    io.puts(" events; PCRs reproduced ")
+    io.dec(same)
+    io.puts(" of 10\n")
+    result("AT-1", events > 0 && same == 10, "the TPM event log handed over by the boot loader replays PCR 0-9 (including the ExitBootServices events)")
+    // AT-2：nonce を入れた Quote（PCR 0〜9）。TPMS_ATTEST の nonce と PCR のダイジェストが合うこと（署名はホストの検証者が確かめる）
+    let mut nonce: [32]u8 = [0; 32]
+    let t = sys.time_ns()
+    i = 0
+    while i < 32 { nonce[i as usize] = (t >> ((i % 8) * 8)) as u8 ^ ((i * 37) & 0xFF) as u8; i += 1 }
+    sys.put_bytes(&nonce)
+    let q = sys.call(CAP_TPM_ATTEST, kura_abi.TPM_QUOTE, sys.words_for(32), [0x3FF, 32, 0, 0])
+    let mut at: [928]u8 = [0; 928]
+    i = 0
+    while i < q.mr(1) && i < 928 { at[i as usize] = sys.get_byte(i); i += 1 }
+    let al = q.mr(2) as usize
+    let mut qok = q.mr(0) == kura_abi.OK && al > 10 && be16(&at, 4) == 0x8018 && at[0] == 0xFF && at[1] == 0x54 && at[2] == 0x43 && at[3] == 0x47
+    if qok {
+        // qualifiedSigner・extraData（nonce）・clockInfo（17）・firmwareVersion（8）・TPML_PCR_SELECTION（10）・pcrDigest
+        let mut o = 6 + 2 + be16(&at, 6) as usize
+        qok = be16(&at, o) == 32
+        let mut j = 0
+        while j < 32 && qok { if at[o + 2 + j] != nonce[j] { qok = false }; j += 1 }
+        o += 2 + 32 + 17 + 8 + 10
+        let want = sha256.hash(&cat)
+        qok = qok && be16(&at, o) == 32
+        j = 0
+        while j < 32 && qok { if at[o + 2 + j] != want[j] { qok = false }; j += 1 }
+        qok = qok && o + 34 == al && q.mr(3) > 0
+    }
+    result("AT-2", qok, "Quote of PCR 0-9 by the AK carries the verifier's nonce and the digest of the current PCR values")
+    // AT-3：遠隔証明の権限（TPM_BADGE_ATTEST）のない送信権では Quote もイベントログも拒まれる
+    sys.put_bytes(&nonce)
+    let d1 = sys.call(CAP_TPM, kura_abi.TPM_QUOTE, sys.words_for(32), [0x3FF, 32, 0, 0]).mr(0)
+    let d2 = sys.call(CAP_TPM, kura_abi.TPM_EVENT_LOG, 1, [0, 0, 0, 0]).mr(0)
+    result("AT-3", d1 == kura_abi.E_PERMISSION_DENIED && d2 == kura_abi.E_PERMISSION_DENIED, "Quote and the event log need the attestation badge")
+}
+
+/// AT-4：ホストの検証者（tools/kura.py）が TCP でエージェントに問い合わせ、Quote の署名・nonce・イベントログの再生・
+/// 期待するイメージの計測値・ActivateCredential（AK が EK と同じ TPM にある）を確かめ、結果を知らせるまで待つ（最大 180 秒）
+fn attest_remote_wait() {
+    let st = sys.call(CAP_TPM, kura_abi.TPM_STATUS, 0, [0; 4])
+    if st.err() != kura_abi.OK || st.mr(1) & boot.TPM_PRESENT == 0 { return }
+    let t0 = sys.time_ns()
+    let mut s = sys.call(CAP_ATTEST, kura_abi.ATTEST_STATUS, 0, [0; 4])
+    while s.mr(3) == 0 && sys.time_ns() - t0 < 180_000_000_000 {
+        busy_ns(100_000_000)
+        s = sys.call(CAP_ATTEST, kura_abi.ATTEST_STATUS, 0, [0; 4])
+    }
+    io.puts("KTEST: AT-4 attestation agent: ")
+    io.dec(s.mr(1))
+    io.puts(" connection(s), ")
+    io.dec(s.mr(2))
+    io.puts(" quote(s)\n")
+    result("AT-4", s.mr(0) == kura_abi.OK && s.mr(3) == 1 && s.mr(2) >= 1, "a remote verifier (host, over TCP) verified the quote signature, nonce, event log and AK/EK binding")
 }
 
 /// 監査ログの記録を読む → （エラー、通し番号、起動の番号、送り手、種別、内容 a）
