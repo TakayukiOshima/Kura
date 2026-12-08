@@ -437,7 +437,8 @@ pub const NET_POLL_ERR: u64 = 8
 // ファイルサーバ（FR-24）。/srv/www は署名済み initrd の読取専用、/data は virtio-blk の上の KuraFS（読み書き）。
 // 公開ディレクトリは badge の下位 12 ビットのビット（FS_DIR_*）、読取・書込の権限は FS_BADGE_READ・WRITE。
 // ハンドルは開いた相手（badge）だけが使える。パスは IPC バッファ（MR4 以降）に置く。
-//   Open     MR0 パスの長さ、MR1 FS_O_* → MR1 ハンドル、MR2 大きさ、MR3 種別（1 ファイル、2 ディレクトリ）
+//   Open     MR0 パスの長さ、MR1 FS_O_* → MR1 ハンドル、MR2 大きさ、MR3 種別（1 ファイル、2 ディレクトリ）。署名済み initrd のファイル（変わらない）なら
+//            長さ 5 で MR4 = initrd の中の位置 + 1（同じ内容のページを共有する鍵）
 //   Read     MR0 ハンドル、MR1 位置、MR3 最大長 → MR1 長さ、データは IPC バッファ
 //   Write    MR0 ハンドル、MR1 位置、MR2 長さ、データは IPC バッファ → MR1 書いた長さ
 //   Stat     MR0 ハンドル → MR1 大きさ、MR2 更新時刻（ns）、MR3 種別

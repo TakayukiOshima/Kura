@@ -311,6 +311,9 @@ extern "C" fn _start(info: u64) -> ! {
                 }
                 Res.Gone => calls.free_reply(reply)
             }
+        } else if r.err() == kura_abi.OK && r.label() == kura_abi.L_FAULT_PAGE && r.mr(1) & 2 != 0 && r.badge() >= 1 && mem.cow_fault(r.mr(0)) {
+            // 共有中（fork の後・共有ライブラリ）のページへの書込み：そのページを私的にしたので、同じ命令から再開する
+            finish(r.badge() - 1, reply, 0, false, 0)
         } else if r.err() == kura_abi.OK && r.label() >= 0xF00 && r.label() < 0xF10 && fault_signal(r.badge() - 1, r.label(), r.mr(0), r.mr(1), r.mr(2), reply) {
             // 例外をシグナル（SIGSEGV・SIGILL・SIGFPE）のハンドラへ届けた
         } else if r.err() == kura_abi.OK && r.label() >= 0xF00 && r.label() < 0xF10 {

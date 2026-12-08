@@ -42,11 +42,13 @@ pub struct Fd {
     pub oflags: u64
     /// FD_CLOEXEC（execve で閉じる）
     pub cloexec: bool
+    /// 署名済み initrd のファイルなら initrd の中の位置 + 1（ページを共有する鍵）、そうでなければ 0
+    pub ro: u64
 }
 
-pub fn none_fd() -> Fd { Fd { kind: F_NONE, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false } }
+pub fn none_fd() -> Fd { Fd { kind: F_NONE, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false, ro: 0 } }
 
-pub static mut FDS: [64]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false }; 64]
+pub static mut FDS: [64]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false, ro: 0 }; 64]
 
 pub fn fd(i: u64) -> &'static mut Fd {
     // SAFETY: 互換レイヤは単一スレッド。i < 64 を呼出し元が確認する

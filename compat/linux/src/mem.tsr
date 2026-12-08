@@ -3,9 +3,16 @@
 //! 最初のプロセス（0 番）は互換レイヤと同じアドレス空間にあり、そのまま読み書きする。fork で作ったプロセスは自分の VSpace を持ち、
 //! 互換レイヤはそのページの Frame の複製を自分の空間の「窓」（WIN）にマップして読み書きする（要求ごとに作り直す）。
 //! 外した Frame は捨てずに取っておき、ゼロにして使い回す（カーネルの Untyped は切り出すだけで、解放しても戻らないため）。
+//!
+//! ページは物理ページの記録（元の Frame のケイパビリティと参照の数）を指し、プロセスの空間には元の Frame の複製をマップする
+//! （元の Frame は複製がある間は消せないため記録が持つ）。fork は書込み時の複製（COW）：ページを写さずに親子で共有し、
+//! 書ける私的なページは両方とも読取専用でマップする。書込みのフォールト（と互換レイヤ自身の書込み）で、まだ共有していれば
+//! そのページだけを写し、最後の 1 つなら書けるようにマップし直す。署名済み initrd のファイル（/lib・/lib64・/bin など。
+//! ファイルサーバが initrd の中の位置を返す）のページは、内容ごとのキャッシュから全プロセスで同じ Frame を共有する
+//! （共有ライブラリ・動的リンカ・実行ファイル。書けば COW で私的なページになる）。
 
 use kura_linux.k
-use kura_libos.inv
+use kura_libos.{inv, server}
 use kura_abi
 use std.intrinsics
 
@@ -19,6 +26,32 @@ const NP: usize = 16384
 static mut PVA: [16384]u64 = [0; 16384]
 static mut PSLOT: [16384]u64 = [0; 16384]
 static mut PPROT: [16384]u8 = [0; 16384]
+/// ページの物理ページの記録の番号と、共有のため書込みを外してマップしているか（PROT_WRITE なのに読取専用＝COW）
+static mut PPG: [16384]u16 = [0; 16384]
+static mut PCOW: [16384]bool = [false; 16384]
+
+/// 物理ページの記録：元の Frame（使う側はその複製か、元の Frame 自身をマップする）と参照の数（ページ・キャッシュ）
+const NPG: usize = 16384
+static mut PG_M: [16384]u64 = [0; 16384]
+static mut PG_REF: [16384]u32 = [0; 16384]
+static mut PG_FREE: [16384]u16 = [0; 16384]
+static mut PG_NFREE: usize = 0
+static mut PG_NEXT: usize = 1
+
+/// 署名済み initrd のファイルのページのキャッシュ（キー = initrd の中の位置 + 1 と有効な長さ → 物理ページ）。消さない
+const NC: usize = 1024
+static mut CKEY: [1024]u64 = [0; 1024]
+static mut CLEN: [1024]u16 = [0; 1024]
+static mut CPG: [1024]u16 = [0; 1024]
+/// 共有したキャッシュのページの数（ktest・試験の表示用）
+pub static mut SHARED_MAPS: u64 = 0
+/// fork で写さずに共有したページと、COW で写したページの数
+pub static mut COW_SHARED: u64 = 0
+pub static mut COW_COPIED: u64 = 0
+/// initrd のファイルのページをキャッシュから共有した数（2 つ目以降のプロセスが同じ共有ライブラリを読んだとき）
+pub static mut CACHE_HITS: u64 = 0
+/// 最後に「共有していない」と確かめた書込み先のページ（キー）。共有を作るたびに 0 にする
+static mut LAST_W: u64 = 0
 
 /// 今のプロセス（proc が切り替える）とその VSpace
 static mut CURP: u64 = 0
@@ -86,7 +119,7 @@ fn find_key(kk: u64) -> Option[usize] {
 
 fn find(va: u64) -> Option[usize] { find_key(key(va)) }
 
-fn insert_key(kk: u64, slot: u64, prot: u64) -> bool {
+fn insert_key(kk: u64, slot: u64, prot: u64, g: u64, cow: bool) -> bool {
     let mut i = h(kk)
     let mut n = 0
     while n < NP {
@@ -96,6 +129,9 @@ fn insert_key(kk: u64, slot: u64, prot: u64) -> bool {
                 PVA[i] = kk
                 PSLOT[i] = slot
                 PPROT[i] = prot as u8
+                PPG[i] = g as u16
+                PCOW[i] = cow
+                if cow { LAST_W = 0 }
                 return true
             }
         }
@@ -107,6 +143,58 @@ fn insert_key(kk: u64, slot: u64, prot: u64) -> bool {
 
 fn perm_of(prot: u64) -> u64 {
     if prot & PROT_EXEC != 0 { kura_abi.MAP_RX } else if prot & PROT_WRITE != 0 { kura_abi.MAP_RW } else { kura_abi.MAP_R }
+}
+/// 共有しているページの権限（書込みを外す）
+fn ro_perm(prot: u64) -> u64 { if prot & PROT_EXEC != 0 { kura_abi.MAP_RX } else { kura_abi.MAP_R } }
+
+// ---------------- 物理ページの記録 ----------------
+
+/// Frame f（元の Frame）の新しい記録（参照 1）。番号を使い切ったら 0
+fn pg_new(f: u64) -> u64 {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe {
+        let g = if PG_NFREE > 0 { PG_NFREE -= 1; PG_FREE[PG_NFREE] as usize } else if PG_NEXT < NPG { PG_NEXT += 1; PG_NEXT - 1 } else { return 0 }
+        PG_M[g] = f
+        PG_REF[g] = 1
+        g as u64
+    }
+}
+
+/// 記録 g の参照を 1 つ減らす。最後なら元の Frame を外して使い回しに回す（複製と窓は先に消してあること）
+fn pg_put(g: u64) {
+    // SAFETY: 同上
+    unsafe {
+        let x = g as usize
+        PG_REF[x] -= 1
+        if PG_REF[x] == 0 {
+            release(PG_M[x])
+            PG_M[x] = 0
+            PG_FREE[PG_NFREE] = g as u16
+            PG_NFREE += 1
+        }
+    }
+}
+
+/// 記録 g の元の Frame の複製を作る（プロセスの空間にマップする用）。失敗なら 0
+fn pg_dup(g: u64) -> u64 {
+    let s = k.slot()
+    if s == 0 { return 0 }
+    // SAFETY: 同上
+    let m = unsafe { PG_M[g as usize] }
+    if inv.copy(k.CN, s, k.CN, m, kura_abi.R_ALL) != kura_abi.OK { k.free_slot(s); return 0 }
+    // SAFETY: 同上
+    unsafe { PG_REF[g as usize] += 1 }
+    s
+}
+
+/// 表の i 番のページのマップを外し、物理ページへの参照を返す（複製なら消し、元の Frame なら記録に残す）
+fn drop_map(i: usize) {
+    // SAFETY: 同上
+    let (s, g) = unsafe { (PSLOT[i], PPG[i] as u64) }
+    inv.frame_unmap(s)
+    // SAFETY: 同上
+    if s != unsafe { PG_M[g as usize] } { k.free_slot(s) }
+    pg_put(g)
 }
 
 /// Frame を空間 vs の va にマップする。途中の表がなければ作る
@@ -173,11 +261,14 @@ pub fn new_page(va: u64, prot: u64) -> bool {
     if find(va).is_some() { return true }
     let f = frame()
     if f == 0 { return false }
+    let g = pg_new(f)
+    if g == 0 { release(f); return false }
     if map_page(f, va, perm_of(prot)) != kura_abi.OK {
-        release(f)
+        pg_put(g)
         return false
     }
-    insert_key(key(va), f, prot)
+    if !insert_key(key(va), f, prot, g, false) { inv.frame_unmap(f); pg_put(g); return false }
+    true
 }
 
 /// 内容付きのページ：一時的に互換レイヤの空間にマップして写し、最終の権限でアプリの空間にマップする
@@ -195,21 +286,22 @@ pub fn new_page_with(va: u64, prot: u64, data: &[]u8, off: u64) -> bool {
         i += 1
     }
     inv.frame_unmap(f)
+    let g = pg_new(f)
+    if g == 0 { release(f); return false }
     if map_page(f, va, perm_of(prot)) != kura_abi.OK {
-        release(f)
+        pg_put(g)
         return false
     }
-    insert_key(key(va), f, prot)
+    if !insert_key(key(va), f, prot, g, false) { inv.frame_unmap(f); pg_put(g); return false }
+    true
 }
 
 pub fn free_page(va: u64) {
     match find(va) {
         Some(i) => {
-            // 窓に複製があれば先に捨てる（同じアドレスに別のページが来たとき古い内容を見ないように）
+            // 窓に複製があれば先に捨てる（同じアドレスに別のページが来たとき古い内容を見ないように。元の Frame の子を消すためにも）
             win_reset()
-            // SAFETY: 互換レイヤは単一スレッド
-            let s = unsafe { PSLOT[i] }
-            release(s)
+            drop_map(i)
             // SAFETY: 同上（削除の印 1）
             unsafe { PVA[i] = 1 }
         }
@@ -227,11 +319,18 @@ pub fn protect(addr: u64, len: u64, prot: u64) -> i64 {
         match find(va) {
             Some(i) => {
                 // SAFETY: 同上
-                let s = unsafe { PSLOT[i] }
-                inv.frame_unmap(s)
-                if map_page(s, va, perm_of(prot)) != kura_abi.OK { return -12 }
+                let (s, g) = unsafe { (PSLOT[i], PPG[i] as usize) }
+                // 共有しているページは書込みを外したまま（書くときに COW で写す）
                 // SAFETY: 同上
-                unsafe { PPROT[i] = prot as u8 }
+                let shared = unsafe { PG_REF[g] } > 1
+                inv.frame_unmap(s)
+                if map_page(s, va, if shared { ro_perm(prot) } else { perm_of(prot) }) != kura_abi.OK { return -12 }
+                // SAFETY: 同上
+                unsafe {
+                    PPROT[i] = prot as u8
+                    PCOW[i] = shared && prot & PROT_WRITE != 0
+                    if PCOW[i] { LAST_W = 0 }
+                }
             }
             None => return -12
         }
@@ -255,6 +354,9 @@ pub fn ok(addr: u64, len: u64, write: bool) -> bool {
                 let p = unsafe { PPROT[i] } as u64
                 if p & PROT_READ == 0 { return false }
                 if write && p & PROT_WRITE == 0 { return false }
+                // 書くページが共有中なら、ここで私的にしておく（写せなければ書けない）
+                // SAFETY: 同上
+                if write && unsafe { PCOW[i] } && !unshare(i, va) { return false }
             }
             None => return false
         }
@@ -319,8 +421,9 @@ fn at(addr: u64, len: u64) -> u64 {
         let i = match find(va) { Some(x) => x, None => return 0 }
         let s = k.slot()
         if s == 0 { return 0 }
+        // 元の Frame から複製する（ページ自身のケイパビリティは消すことがあるので、その子にしない）
         // SAFETY: 同上
-        let src = unsafe { PSLOT[i] }
+        let src = unsafe { PG_M[PPG[i] as usize] }
         if inv.copy(k.CN, s, k.CN, src, kura_abi.R_ALL) != kura_abi.OK { k.free_slot(s); return 0 }
         if k.map(s, WIN + (((base + j) as u64) << 12), kura_abi.MAP_RW) != kura_abi.OK { k.free_slot(s); return 0 }
         // SAFETY: 同上
@@ -348,7 +451,8 @@ pub fn bytes(addr: u64, len: u64) -> &'static []u8 {
     unsafe { intrinsics.slice_from_raw_parts(at(addr, len) as *const u8, len as usize) }
 }
 pub fn bytes_mut(addr: u64, len: u64) -> &'static mut []u8 {
-    // SAFETY: 同上（書込み可を検査済み）
+    wprep(addr, len)
+    // SAFETY: 同上（書込み可を検査済み。共有していたページは wprep で私的にした）
     unsafe { intrinsics.slice_from_raw_parts_mut(at(addr, len) as *mut u8, len as usize) }
 }
 pub fn r64(addr: u64) -> u64 {
@@ -360,18 +464,22 @@ pub fn r32(addr: u64) -> u32 {
     unsafe { intrinsics.volatile_load(at(addr, 4) as *const u32) }
 }
 pub fn w64(addr: u64, v: u64) {
+    wprep(addr, 8)
     // SAFETY: 同上
     unsafe { intrinsics.volatile_store(at(addr, 8) as *mut u64, v) }
 }
 pub fn w32(addr: u64, v: u32) {
+    wprep(addr, 4)
     // SAFETY: 同上
     unsafe { intrinsics.volatile_store(at(addr, 4) as *mut u32, v) }
 }
 pub fn w16(addr: u64, v: u16) {
+    wprep(addr, 2)
     // SAFETY: 同上
     unsafe { intrinsics.volatile_store(at(addr, 2) as *mut u16, v) }
 }
 pub fn w8(addr: u64, v: u8) {
+    wprep(addr, 1)
     // SAFETY: 同上
     unsafe { intrinsics.volatile_store(at(addr, 1) as *mut u8, v) }
 }
@@ -487,48 +595,203 @@ pub fn munmap(addr: u64, len: u64) -> i64 {
     0
 }
 
-/// fork：今のプロセスのページをすべて、プロセス child（VSpace vs）の同じアドレスに写す（書込み時の複製はしない）。
+/// fork：今のプロセスのページをすべて、プロセス child（VSpace vs）の同じアドレスで共有する（書込み時の複製）。
+/// 書ける私的なページは親子とも書込みを外してマップし、書くときに写す。
 /// 失敗なら false（途中まで作ったページは child の表に残るので、呼出し側が child を片付ける）
 pub fn copy_to(child: u64, vs: u64) -> bool {
     win_reset()
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe { LAST_W = 0 }
     let mut i: usize = 0
     while i < NP {
         match mine(i) {
             Some(va) => {
-                // SAFETY: 互換レイヤは単一スレッド
-                let (src, prot) = unsafe { (PSLOT[i], PPROT[i] as u64) }
-                let f = frame()
-                if f == 0 { return false }
-                if !scratch(f, 0) { release(f); return false }
-                // 0 番のプロセスのページは互換レイヤの空間で読める（PROT_NONE も読取専用でマップしている）。他は複製を SCRATCH の 2 ページ目に置く
-                let mut tmp: u64 = 0
-                if proc() != 0 {
-                    tmp = k.slot()
-                    if tmp == 0 || inv.copy(k.CN, tmp, k.CN, src, kura_abi.R_ALL) != kura_abi.OK || !scratch(tmp, 4096) {
-                        if tmp != 0 { k.free_slot(tmp) }
-                        inv.frame_unmap(f)
-                        release(f)
-                        return false
-                    }
+                // SAFETY: 同上
+                let (s, prot, g, cow) = unsafe { (PSLOT[i], PPROT[i] as u64, PPG[i] as u64, PCOW[i]) }
+                let c = pg_dup(g)
+                if c == 0 { return false }
+                // 親のページが書けるマップなら、書込みを外してマップし直す
+                if prot & PROT_WRITE != 0 && !cow {
+                    inv.frame_unmap(s)
+                    if map_page(s, va, ro_perm(prot)) != kura_abi.OK { k.free_slot(c); pg_put(g); return false }
+                    // SAFETY: 同上
+                    unsafe { PCOW[i] = true }
                 }
-                let from = if tmp == 0 { va } else { SCRATCH + 4096 }
-                let mut o: u64 = 0
-                while o < 4096 {
-                    // SAFETY: 写し先は SCRATCH にマップ済み、写し元は読めるアプリのページか、その複製
-                    unsafe { intrinsics.volatile_store((SCRATCH + o) as *mut u64, intrinsics.volatile_load((from + o) as *const u64)) }
-                    o += 8
-                }
-                if tmp != 0 {
-                    inv.frame_unmap(tmp)
-                    k.free_slot(tmp)
-                }
-                inv.frame_unmap(f)
-                if map_in(vs, f, va, perm_of(prot)) != kura_abi.OK { release(f); return false }
-                if !insert_key(va | child, f, prot) { release(f); return false }
+                if map_in(vs, c, va, ro_perm(prot)) != kura_abi.OK { k.free_slot(c); pg_put(g); return false }
+                if !insert_key(va | child, c, prot, g, prot & PROT_WRITE != 0) { inv.frame_unmap(c); k.free_slot(c); pg_put(g); return false }
+                // SAFETY: 同上
+                unsafe { COW_SHARED += 1 }
             }
             None => {}
         }
         i += 1
     }
     true
+}
+
+// ---------------- 書込み時の複製 ----------------
+
+/// 表の i 番（今のプロセスの va）のページを書けるようにする：まだ共有していれば内容を新しい Frame に写して差し替え、
+/// 最後の 1 つなら書込みを戻してマップし直す。失敗（メモリ不足）なら false
+fn unshare(i: usize, va: u64) -> bool {
+    // SAFETY: 互換レイヤは単一スレッド
+    let (s, prot, g) = unsafe { (PSLOT[i], PPROT[i] as u64, PPG[i] as u64) }
+    // SAFETY: 同上
+    if unsafe { PG_REF[g as usize] } == 1 {
+        inv.frame_unmap(s)
+        if map_page(s, va, perm_of(prot)) != kura_abi.OK { return false }
+        // SAFETY: 同上
+        unsafe { PCOW[i] = false }
+        return true
+    }
+    // 窓には古い内容の複製があるので捨てる
+    win_reset()
+    let f = frame()
+    if f == 0 { return false }
+    if !scratch(f, 0) { release(f); return false }
+    // 写し元：0 番のプロセスなら互換レイヤの空間の va（読めるマップ）、他は元の Frame の複製を SCRATCH の 2 ページ目に
+    let mut tmp: u64 = 0
+    if proc() != 0 {
+        tmp = k.slot()
+        // SAFETY: 同上
+        let m = unsafe { PG_M[g as usize] }
+        if tmp == 0 || inv.copy(k.CN, tmp, k.CN, m, kura_abi.R_READ) != kura_abi.OK || k.map(tmp, SCRATCH + 4096, kura_abi.MAP_R) != kura_abi.OK {
+            if tmp != 0 { k.free_slot(tmp) }
+            release(f)
+            return false
+        }
+    }
+    let from = if tmp == 0 { va & !0xFFF } else { SCRATCH + 4096 }
+    let mut o: u64 = 0
+    while o < 4096 {
+        // SAFETY: 写し先は SCRATCH にマップ済み、写し元は読めるアプリのページか、その複製
+        unsafe { intrinsics.volatile_store((SCRATCH + o) as *mut u64, intrinsics.volatile_load((from + o) as *const u64)) }
+        o += 8
+    }
+    if tmp != 0 {
+        inv.frame_unmap(tmp)
+        k.free_slot(tmp)
+    }
+    inv.frame_unmap(f)
+    let ng = pg_new(f)
+    if ng == 0 { release(f); return false }
+    drop_map(i)
+    // SAFETY: 同上
+    unsafe {
+        PSLOT[i] = f
+        PPG[i] = ng as u16
+        PCOW[i] = false
+        COW_COPIED += 1
+    }
+    map_page(f, va & !0xFFF, perm_of(prot)) == kura_abi.OK
+}
+
+/// 互換レイヤがアプリのメモリ [addr, addr+len) へ書く前に、共有中のページを私的にする
+fn wprep(addr: u64, len: u64) {
+    if len == 0 { return }
+    let first = addr & !0xFFF
+    // SAFETY: 同上
+    if first == (addr + len - 1) & !0xFFF && key(first) == unsafe { LAST_W } { return }
+    let mut va = first
+    while va < addr + len {
+        match find(va) {
+            Some(i) => {
+                // SAFETY: 同上
+                if unsafe { PCOW[i] } { unshare(i, va); }
+            }
+            None => {}
+        }
+        va += 4096
+    }
+    // SAFETY: 同上
+    unsafe { LAST_W = if first == (addr + len - 1) & !0xFFF { key(first) } else { 0 } }
+}
+
+/// アプリの書込みのフォールト（va）：共有のため書込みを外していたページなら私的にして true（スレッドを再開してよい）
+pub fn cow_fault(va: u64) -> bool {
+    match find(va) {
+        Some(i) => {
+            // SAFETY: 同上
+            if unsafe { PCOW[i] } && unsafe { PPROT[i] } as u64 & PROT_WRITE != 0 { unshare(i, va & !0xFFF) } else { false }
+        }
+        None => false
+    }
+}
+
+/// va にページがあるか
+pub fn present(va: u64) -> bool { find(va).is_some() }
+
+// ---------------- 署名済み initrd のファイルのページの共有 ----------------
+
+fn initrd_len() -> u64 { server.info().initrd_len }
+
+/// initrd の中の位置 at（ファイルの先頭 + ファイルの中の位置）から n バイト（4096 まで）を内容とするページを、
+/// 今のプロセスの va に prot でマップする。同じ内容のページはキャッシュから共有する（書込みは COW）。
+/// at・n が initrd の外なら false
+pub fn map_initrd_page(va: u64, prot: u64, at: u64, n: u64) -> bool {
+    if n == 0 || n > 4096 || at > initrd_len() || n > initrd_len() - at { return false }
+    if find(va).is_some() { free_page(va) }
+    let ck = at + 1
+    let mut ci = ((ck >> 12) ^ ck).wrapping_mul(0x9E37_79B9) as usize % NC
+    let mut tries: usize = 0
+    let mut g: u64 = 0
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe {
+        while tries < NC {
+            if CKEY[ci] == ck && CLEN[ci] as u64 == n { g = CPG[ci] as u64; CACHE_HITS += 1; break }
+            if CKEY[ci] == 0 { break }
+            ci = (ci + 1) % NC
+            tries += 1
+        }
+    }
+    if g == 0 {
+        // 新しいページに写す。キャッシュに空きがあれば入れる（キャッシュが参照を 1 つ持つ）
+        let f = frame()
+        if f == 0 { return false }
+        if !scratch(f, 0) { release(f); return false }
+        let mut o: u64 = 0
+        while o < n {
+            // SAFETY: SCRATCH は読み書き可でマップした 4 KiB。initrd は root task が読取専用でマップしている（範囲は上で確かめた）
+            unsafe { *((SCRATCH + o) as *mut u8) = *((server.INITRD_VA + at + o) as *const u8) }
+            o += 1
+        }
+        inv.frame_unmap(f)
+        g = pg_new(f)
+        if g == 0 { release(f); return false }
+        // SAFETY: 同上
+        let cached = tries < NC && unsafe { CKEY[ci] } == 0
+        if cached {
+            // SAFETY: 同上
+            unsafe {
+                CKEY[ci] = ck
+                CLEN[ci] = n as u16
+                CPG[ci] = g as u16
+            }
+        } else {
+            // キャッシュが一杯：このプロセスだけの私的なページ
+            if map_page(f, va, perm_of(prot)) != kura_abi.OK { pg_put(g); return false }
+            if !insert_key(key(va), f, prot, g, false) { inv.frame_unmap(f); pg_put(g); return false }
+            return true
+        }
+    }
+    let c = pg_dup(g)
+    if c == 0 { return false }
+    if map_page(c, va, ro_perm(prot)) != kura_abi.OK { k.free_slot(c); pg_put(g); return false }
+    if !insert_key(key(va), c, prot, g, prot & PROT_WRITE != 0) { inv.frame_unmap(c); k.free_slot(c); pg_put(g); return false }
+    // SAFETY: 同上
+    unsafe { SHARED_MAPS += 1 }
+    true
+}
+
+/// 匿名でない mmap のための範囲を取る（ページは作らない）
+pub fn reserve(len: u64) -> i64 {
+    if len == 0 { return -22 }
+    if len > (NP as u64) * 4096 { return -12 }
+    let n = (len + 0xFFF) & !0xFFF
+    // SAFETY: 同上
+    unsafe {
+        let base = MMAP_NEXT
+        MMAP_NEXT = base + n + 4096
+        base as i64
+    }
 }

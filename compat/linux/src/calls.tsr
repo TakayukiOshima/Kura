@@ -592,6 +592,7 @@ fn open(path: &[]u8, flags: u64) -> i64 {
     f.kind = if r.mr(3) == 2 { F_DIR } else { F_FILE }
     f.id = r.mr(1)
     f.size = r.mr(2)
+    f.ro = if f.kind == F_FILE && r.len() >= 5 { r.mr(4) } else { 0 }
     f.oflags = (if acc != 0 { 1 } else { 0 }) | (if flags & 0x400 != 0 { 2 } else { 0 })
     st.alloc_fd(f)
 }
@@ -1412,7 +1413,23 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 if a[5] == 0x1000_0000 { u.sqes as i64 } else { u.ring as i64 }
             } else if st.valid(fdn) && fd(a[4]).kind == F_FILE {
                 // ファイルの写像：内容を写した私的なページ（MAP_FIXED なら指定の場所に。動的リンカが共有ライブラリを置く）
-                if prot & 2 != 0 && flags & 1 != 0 { -EACCES } else if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else {
+                if prot & 2 != 0 && flags & 1 != 0 { -EACCES } else if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else if fd(a[4]).ro != 0 {
+                    // 署名済み initrd のファイル（共有ライブラリなど）：同じ内容のページを全プロセスで共有する（書けば COW で私的に）
+                    let ro = fd(a[4]).ro - 1
+                    let sz = fd(a[4]).size
+                    let b = if fixed { mem.munmap(a[0], len); a[0] as i64 } else { mem.reserve(len) }
+                    if b < 0 { b } else {
+                        let pr = if prot == 0 { 1 } else { prot }
+                        let mut o: u64 = 0
+                        let mut ok = true
+                        while o < len && ok {
+                            let fo = a[5] + o
+                            ok = if fo < sz { mem.map_initrd_page(b as u64 + o, pr, ro + fo, if sz - fo > 4096 { 4096 } else { sz - fo }) } else { mem.new_page(b as u64 + o, pr) }
+                            o += 4096
+                        }
+                        if ok { b } else { -ENOMEM }
+                    }
+                } else {
                     let b = if fixed {
                         mem.munmap(a[0], len)
                         let mut va = a[0]
@@ -2331,6 +2348,17 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         425 => uring_setup(a[0], a[1])
         426 => uring_enter(i0, a[1])
         427 => -EINVAL
+        0x4B55 => {
+            // Kura 独自の syscall 0x4B55（Linux にはない番号。試験用）：メモリの共有の数を [fork で共有したページ、COW で写したページ、共有した initrd のファイルのページ、
+            // そのうちキャッシュに当たったもの] の 4 語で返す
+            if !mem.ok(a[0], 32, true) { -EFAULT } else {
+                // SAFETY: 互換レイヤは単一スレッド
+                let v = unsafe { [mem.COW_SHARED, mem.COW_COPIED, mem.SHARED_MAPS, mem.CACHE_HITS] }
+                let mut q: u64 = 0
+                while q < 4 { mem.w64(a[0] + 8 * q, v[q as usize]); q += 1 }
+                0
+            }
+        }
         _ => {
             // 対象外（fork・vfork・execve・ptrace・clone3・rseq などを含む）
             audit_unsupported(nr)
