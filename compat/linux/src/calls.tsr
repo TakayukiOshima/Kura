@@ -227,9 +227,74 @@ fn pipe_ref(f: &Fd, d: i64) {
     if f.id != st.NOPIPE { let p = st.pipe(f.id); p.readers = (p.readers as i64 + d) as u64 }
     if f.port != st.NOPIPE { let p = st.pipe(f.port); p.writers = (p.writers as i64 + d) as u64 }
     if d < 0 {
-        if f.id != st.NOPIPE && st.pipe(f.id).readers == 0 && st.pipe(f.id).writers == 0 { st.pipe(f.id).used = false }
-        if f.port != st.NOPIPE && st.pipe(f.port).readers == 0 && st.pipe(f.port).writers == 0 { st.pipe(f.port).used = false }
+        if f.id != st.NOPIPE && st.pipe(f.id).readers == 0 && st.pipe(f.id).writers == 0 { st.pipe(f.id).used = false; fly_drop(f.id) }
+        if f.port != st.NOPIPE && st.pipe(f.port).readers == 0 && st.pipe(f.port).writers == 0 { st.pipe(f.port).used = false; fly_drop(f.port) }
     }
+}
+
+/// パイプ p が消えた：その上で運ばれていた記述子を捨てる（持っていた参照を返す）
+fn fly_drop(p: u64) {
+    let mut i: u64 = 0
+    while i < st.NFLY as u64 {
+        if *st.fly_p(i) == p {
+            *st.fly_p(i) = st.NOPIPE
+            let f = *st.fly(i)
+            pipe_ref(&f, -1)
+        }
+        i += 1
+    }
+}
+
+/// sendmsg の SCM_RIGHTS（level 1・type 1）：msg_control の記述子を、書いた先のパイプ p に載せる
+fn fly_send(m: u64, p: u64) {
+    let ctl = mem.r64(m + 32)
+    let clen = mem.r64(m + 40)
+    if ctl == 0 || clen < 16 || clen > 4096 || !mem.ok(ctl, clen, false) { return }
+    let len = mem.r64(ctl)
+    if len < 16 || len > clen || mem.r32(ctl + 8) != 1 || mem.r32(ctl + 12) != 1 { return }
+    let n = (len - 16) / 4
+    let mut k: u64 = 0
+    while k < n {
+        let x = mem.r32(ctl + 16 + 4 * k) as i64
+        if st.valid(x) {
+            let mut i: u64 = 0
+            while i < st.NFLY as u64 && *st.fly_p(i) != st.NOPIPE { i += 1 }
+            if i < st.NFLY as u64 {
+                let mut f = *fd(x as u64)
+                f.cloexec = false
+                pipe_ref(&f, 1)
+                *st.fly(i) = f
+                *st.fly_p(i) = p
+            }
+        }
+        k += 1
+    }
+}
+
+/// recvmsg：パイプ p に載った記述子をこのプロセスの表に入れ、SCM_RIGHTS の制御メッセージを書く
+fn fly_recv(m: u64, p: u64) {
+    let ctl = mem.r64(m + 32)
+    let clen = mem.r64(m + 40)
+    let room = if ctl != 0 && clen >= 20 && clen <= 4096 && mem.ok(ctl, clen, true) { (clen - 16) / 4 } else { 0 }
+    let mut n: u64 = 0
+    let mut trunc = false
+    let mut i: u64 = 0
+    while i < st.NFLY as u64 {
+        if *st.fly_p(i) == p {
+            *st.fly_p(i) = st.NOPIPE
+            let f = *st.fly(i)
+            let r = if n < room { st.alloc_fd(f) } else { -1 }
+            if r >= 0 { mem.w32(ctl + 16 + 4 * n, r as u32); n += 1 } else { pipe_ref(&f, -1); trunc = true }
+        }
+        i += 1
+    }
+    if n > 0 {
+        mem.w64(ctl, 16 + 4 * n)
+        mem.w32(ctl + 8, 1)
+        mem.w32(ctl + 12, 1)
+        mem.w64(m + 40, (16 + 4 * n + 7) & !7)
+    } else if mem.ok(m + 40, 8, true) { mem.w64(m + 40, 0) }
+    mem.w32(m + 48, if trunc { 8 } else { 0 })
 }
 
 fn dup_fd(f0: Fd) -> i64 {
@@ -395,7 +460,10 @@ fn net1(label: u64, a: u64) -> sys.Regs { sys.call(CAP_NET, label, 2, [a, 0, 0, 
 /// ストリームから最大 n バイトを受け取る。データがなければ Err(EAGAIN)
 fn stream_recv(id: u64, dst: u64, n: u64) -> i64 {
     if ring.has(id) {
-        return match ring.recv(CAP_NET, id, dst, n) { Ok(g) => g as i64, Err(true) => -ECONNRESET, Err(false) => -EAGAIN }
+        // 共有リングは互換レイヤから写すので、アプリのバッファは互換レイヤから見えるアドレスにして渡す（0 番以外のプロセスは窓）
+        let m = if n > mem.CHUNK { mem.CHUNK } else { n }
+        let d = mem.bytes_mut(dst, m).as_ptr() as u64
+        return match ring.recv(CAP_NET, id, d, m) { Ok(g) => g as i64, Err(true) => -ECONNRESET, Err(false) => -EAGAIN }
     }
     let want = if n > sys.BYTES_MAX { sys.BYTES_MAX } else { n }
     let r = sys.call(CAP_NET, kura_abi.NET_RECV, 2, [id, want, 0, 0])
@@ -412,7 +480,9 @@ fn stream_recv(id: u64, dst: u64, n: u64) -> i64 {
 /// ストリームへ送る（バッファが埋まったらそこまで）
 fn stream_send(id: u64, src: u64, n: u64) -> i64 {
     if ring.has(id) {
-        return match ring.send(CAP_NET, id, src, n) { Ok(w) => if w == 0 && n > 0 { -EAGAIN } else { w as i64 }, Err(_) => -EPIPE }
+        let m = if n > mem.CHUNK { mem.CHUNK } else { n }
+        let s0 = mem.bytes(src, m).as_ptr() as u64
+        return match ring.send(CAP_NET, id, s0, m) { Ok(w) => if w == 0 && m > 0 { -EAGAIN } else { w as i64 }, Err(_) => -EPIPE }
     }
     let mut done: u64 = 0
     while done < n {
@@ -472,14 +542,16 @@ pub fn close(i: i64) -> i64 {
             _ => {}
         }
     }
-    // epoll の監視対象からも外す
-    let mut e: u64 = 0
-    while e < st.NEP as u64 {
-        if st.ep(e).used {
+    // このプロセスの epoll の監視対象からも外す（監視は記述子の番号で持つので、番号の空間が別の他のプロセスの epoll には触れない）
+    let mut j: u64 = 0
+    while j < st.NFD as u64 {
+        let g = *fd(j)
+        if j != u && g.kind == F_EPOLL && st.ep(g.id).used {
+            let e = st.ep(g.id)
             let mut k: usize = 0
-            while k < st.NINT { if st.ep(e).fds[k] == i { st.ep(e).fds[k] = -1 }; k += 1 }
+            while k < st.NINT { if e.fds[k] == i { e.fds[k] = -1 }; k += 1 }
         }
-        e += 1
+        j += 1
     }
     *fd(u) = st.none_fd()
     0
@@ -1456,8 +1528,14 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         12 => mem.brk(a[0]) as i64
         131 | 273 | 28 | 26 => 0
         16 => {
-            // ioctl：FIONBIO だけを扱う。端末の問い合わせは ENOTTY（端末ではない）
-            if a[1] == 0x5421 && st.valid(i0) && mem.ok(a[2], 4, false) { fd(a[0]).nonblock = mem.r32(a[2]) != 0; 0 } else { -ENOTTY }
+            // ioctl：FIONBIO・FIOCLEX・FIONCLEX と、FIOASYNC（受け付けるが SIGIO は送らない。nginx の master と worker の間の
+            // socketpair が使うが、master はシグナルを sigsuspend で待つので SIGIO を頼りにしない）。端末の問い合わせは ENOTTY
+            if !st.valid(i0) { -EBADF }
+            else if a[1] == 0x5421 && mem.ok(a[2], 4, false) { fd(a[0]).nonblock = mem.r32(a[2]) != 0; 0 }
+            else if a[1] == 0x5451 { fd(a[0]).cloexec = true; 0 }
+            else if a[1] == 0x5450 { fd(a[0]).cloexec = false; 0 }
+            else if a[1] == 0x5452 && mem.ok(a[2], 4, false) { 0 }
+            else { -ENOTTY }
         }
         17 => {
             // pread64（負の位置は EINVAL。位置はアプリの値で、足すと桁あふれしうる。ファジングで見つけた）
@@ -1693,7 +1771,11 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                                         None => -EINVAL
                                     }
                                 } else { let pa = peer_sa(fd(a[0])); udp_send(a[0], tb, off, pa) }
-                            } else { let w = write(i0, tb, off); if w == -1000 { -EAGAIN } else { w } }
+                            } else {
+                                let w = write(i0, tb, off)
+                                if w > 0 && fd(a[0]).kind == st.F_PIPE && fd(a[0]).port != st.NOPIPE { fly_send(m, fd(a[0]).port) }
+                                if w == -1000 { -EAGAIN } else { w }
+                            }
                         } else {
                             let x = if fd(a[0]).kind == F_UDP { udp_recv(a[0], tb, tmp_n, name, if name != 0 { m + 8 } else { 0 }, true) } else { read(i0, tb, tmp_n, true) }
                             if x > 0 {
@@ -1708,7 +1790,10 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                                     k += 1
                                 }
                             }
-                            mem.w32(m + 48, 0)
+                            if x > 0 && fd(a[0]).kind == st.F_PIPE && fd(a[0]).id != st.NOPIPE { fly_recv(m, fd(a[0]).id) } else {
+                                if mem.r64(m + 32) != 0 && mem.ok(m + 40, 8, true) { mem.w64(m + 40, 0) }
+                                mem.w32(m + 48, 0)
+                            }
                             x
                         }
                         mem.munmap(tb, 4096);
@@ -1780,6 +1865,9 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                     2 => { fd(a[0]).cloexec = a[2] & 1 != 0; 0 }
                     3 => if fd(a[0]).nonblock { 0x802 } else { 2 }
                     4 => { fd(a[0]).nonblock = a[2] & 0x800 != 0; 0 }
+                    // F_SETOWN・F_GETOWN：SIGIO・SIGURG の送り先。受け付けるが送らない（FIOASYNC と同じ）
+                    8 => 0
+                    9 => 0
                     _ => -EINVAL
                 }
             }
@@ -2164,8 +2252,10 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             s as i64
         }
         157 => {
-            // prctl：PR_SET_NAME 15・PR_GET_NAME 16 だけ
+            // prctl：PR_SET_NAME 15・PR_GET_NAME 16 と、PR_GET_DUMPABLE 3・PR_SET_DUMPABLE 4（コアダンプは無いので常に 1）
             match a[0] {
+                3 => 1
+                4 => if a[1] <= 1 { 0 } else { -EINVAL }
                 15 => 0
                 16 => if mem.ok(a[1], 16, true) { let nm = app_name(); let mut k: u64 = 0; while k < 16 { mem.w8(a[1] + k, if k < 15 && (k as usize) < nm.len() { nm[k as usize] } else { 0 }); k += 1 }; 0 } else { -EFAULT }
                 _ => -EINVAL

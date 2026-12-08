@@ -2020,6 +2020,14 @@ def main():
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         ok = ("KTEST: ALL PASSED" in out and "HOST-HTTP: PASS" in out and "KTEST: T-12-NGINX PASS" in out
               and "compat layer started for nginx-linux" in out and ring_check(out, "nginx-linux"))
+        # master・worker の構成：master が worker を 2 つ fork し、要求を処理したのは worker だけ（アクセスログの行の先頭の pid）
+        workers = set(re.findall(r"\[notice\] \d+#0: start worker process (\d+)", out))
+        m = re.search(r"by process\(es\)((?: \d+)+); sent SIGTERM", out)
+        served = set(m.group(1).split()) if m else set()
+        wk = len(workers) == 2 and len(served) >= 1 and served <= workers
+        print("kura: nginx workers started: %s, requests served by: %s (%s)" % (
+            " ".join(sorted(workers)) or "none", " ".join(sorted(served)) or "none", "ok" if wk else "NOT the workers"))
+        ok = ok and wk
         print("\nkura: T-12 (nginx)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-secureboot":

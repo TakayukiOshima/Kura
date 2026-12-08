@@ -316,13 +316,21 @@ extern "C" fn _start(info: u64) -> ! {
     let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
     let ro = slot()
     inv.mint(CN, ro, CN, ep, kura_abi.R_READ, 0)
-    let e = sys.send(ro, 1, 0, [0; 4])
-    // 監査サーバはリングを 50 ms ごとに読む（ディスクへの書出しの最中は遅れるので、2 秒まで待つ）
-    let ta = sys.time_ns()
-    let mut after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
-    while after <= before && sys.time_ns() - ta < 2_000_000_000 {
-        busy_ns(50_000_000)
+    let mut e = sys.send(ro, 1, 0, [0; 4])
+    // 監査サーバはリングを 50 ms ごとに読む（ディスクへの書出しの最中は遅れるので、2 秒まで待つ）。
+    // 起動の直後は他の記録（Linux のプロセスの fork の後の書込み時の複製など）が多く、リングがあふれると記録は
+    // Lost にまとめられる。そのときは送り直す（4 回まで）
+    let mut after = before
+    let mut tries = 0
+    while after <= before && tries < 4 {
+        if tries > 0 { e = sys.send(ro, 1, 0, [0; 4]) }
+        let ta = sys.time_ns()
         after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+        while after <= before && sys.time_ns() - ta < 2_000_000_000 {
+            busy_ns(50_000_000)
+            after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+        }
+        tries += 1
     }
     result("T-02", e == kura_abi.E_PERMISSION_DENIED && after > before, kura_abi.error_name(e))
 
@@ -530,7 +538,7 @@ extern "C" fn _start(info: u64) -> ! {
     let th = sys.time_ns()
     let mut hs: [4]u64 = [0; 4]
     let mut term = false
-    let mut log: (u64, bool) = (0, false)
+    let mut log: (u64, bool, [4]u64) = (0, false, [0; 4])
     while sys.time_ns() - th < 300_000_000_000 {
         let q = sys.call_timeout(CAP_HTTPD, kura_abi.LINUX_STATUS, 1, [0; 4], 1_000_000_000)
         hs = [q.err(), q.mr(0), q.mr(1), q.mr(2)]
@@ -542,7 +550,10 @@ extern "C" fn _start(info: u64) -> ! {
                 term = true
                 io.puts("KTEST: T-12 nginx served ")
                 io.dec(log.0)
-                io.puts(" request(s) (access log in /data/nginx-access.log); sent SIGTERM: ")
+                io.puts(" request(s) (access log in /data/nginx-access.log), by process(es)")
+                let mut j: usize = 0
+                while j < 4 && log.2[j] != 0 { io.puts(" "); io.dec(log.2[j]); j += 1 }
+                io.puts("; sent SIGTERM: ")
                 io.hex(k.mr(0))
                 io.puts("\n")
             }
@@ -1118,29 +1129,42 @@ fn fs_zero(h: u64, pos: u64, n: u64) -> bool {
 fn fs_size(h: u64) -> u64 { sys.call(CAP_FS_DATA, kura_abi.FS_STAT, 1, [h, 0, 0, 0]).mr(1) }
 
 /// nginx のアクセスログ（/data/nginx-access.log）：行の数と、"GET /quit" があるか。ないなら (0, false)
-fn nginx_log() -> (u64, bool) {
+/// nginx のアクセスログ：行の数、"GET /quit" があるか、要求を処理したプロセスの pid（行の先頭。違うものを 4 つまで）
+fn nginx_log() -> (u64, bool, [4]u64) {
+    let mut pids: [4]u64 = [0; 4]
     let o = fsd(CAP_FS_DATA, kura_abi.FS_OPEN, "/data/nginx-access.log", 0)
-    if o.mr(0) != kura_abi.OK { return (0, false) }
+    if o.mr(0) != kura_abi.OK { return (0, false, pids) }
     let h = o.mr(1)
     let pat = "GET /quit ".as_bytes()
     let mut lines: u64 = 0
     let mut m: usize = 0
     let mut quit = false
     let mut pos: u64 = 0
+    // 行の先頭の数字を読んでいる途中か（cur は読んだ値）
+    let mut head = true
+    let mut cur: u64 = 0
     loop {
         let r = sys.call(CAP_FS_DATA, kura_abi.FS_READ, 4, [h, pos, 0, 900])
         if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { break }
         let mut k: u64 = 0
         while k < r.mr(1) {
             let b = sys.get_byte(k)
-            if b == 10 { lines += 1 }
+            if head {
+                if b >= 48 && b <= 57 { cur = cur * 10 + (b - 48) as u64 } else {
+                    head = false
+                    let mut j: usize = 0
+                    while j < 4 && pids[j] != 0 && pids[j] != cur { j += 1 }
+                    if j < 4 && cur != 0 { pids[j] = cur }
+                }
+            }
+            if b == 10 { lines += 1; head = true; cur = 0 }
             if b == pat[m] { m += 1; if m == pat.len() { quit = true; m = 0 } } else { m = if b == pat[0] { 1 } else { 0 } }
             k += 1
         }
         pos += r.mr(1)
     }
     sys.call(CAP_FS_DATA, kura_abi.FS_CLOSE, 1, [h, 0, 0, 0]);
-    (lines, quit)
+    (lines, quit, pids)
 }
 
 /// F-7：二重間接ブロックを使う大きなファイル（FR-24）。穴を空けて書くので、割り当てるブロックは少ない。

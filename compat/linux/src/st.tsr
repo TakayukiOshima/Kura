@@ -232,6 +232,19 @@ pub fn pipe_byte(i: u64, at: u64) -> &'static mut u8 {
     // SAFETY: 同上。at < PIPE_CAP
     unsafe { &mut PIPE_BUF[((i % 8) * PIPE_CAP + at % PIPE_CAP) as usize] }
 }
+/// socketpair で SCM_RIGHTS により送られ、まだ受け取られていない記述子。FLY_P はそれを運ぶパイプ（空きは NOPIPE）。
+/// 送る時にパイプの参照を 1 つ持ち、受け取った記述子がそれを引き継ぐ
+pub const NFLY: usize = 8
+pub static mut FLY: [8]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false, ro: 0 }; 8]
+pub static mut FLY_P: [8]u64 = [0xFF; 8]
+pub fn fly(i: u64) -> &'static mut Fd {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe { &mut FLY[(i as usize) % NFLY] }
+}
+pub fn fly_p(i: u64) -> &'static mut u64 {
+    // SAFETY: 同上
+    unsafe { &mut FLY_P[(i as usize) % NFLY] }
+}
 pub const NEVF: usize = 8
 pub static mut EVF: [8]u64 = [0; 8]
 pub static mut EVF_USED: [8]bool = [false; 8]
