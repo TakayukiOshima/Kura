@@ -8,15 +8,21 @@
   4. ログの中身が期待どおり：PCR 9 にカーネル・initrd・署名ファイルの SHA-256、PCR 4 にブートローダの Authenticode のハッシュ、
      PCR 8 にブートローダの終わり、PCR 7 に Secure Boot の状態（変数 SecureBoot）
 
-使い方：python3 tools/attest.py [ホスト] [ポート] [ESP のディレクトリ]（参照値を ESP のファイルから計算する）
-EK の公開鍵の信頼（EK 証明書・製造者の CA、または初回に登録した EK）の判断はこの道具の外：ここでは EK の公開鍵を表示するだけ。
+  5. EK が本物の TPM のもの（--ek-ca で信頼する製造者の CA を渡したとき）：製造者が TPM の NV に入れた EK の証明書（X.509）が
+     信頼する CA まで署名でたどれ（期間・CA の基本制約・keyCertSign も）、証明書の公開鍵が TPM の EK と同じであること。
+     証明書の SAN（directoryName）から TPM の製造者・型番・版を表示する
+
+使い方：python3 tools/attest.py [--ek-ca CA の証明書（PEM、複数可）] [ホスト] [ポート] [ESP のディレクトリ]（参照値を ESP のファイルから計算する）
+--ek-ca を渡さなければ EK の信頼（EK 証明書・製造者の CA、または初回に登録した EK）は確かめず、EK の公開鍵を表示するだけ。
 """
-import hashlib, hmac, os, socket, struct, sys
+import datetime, hashlib, hmac, os, socket, struct, sys
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography import x509
+from cryptography.x509.oid import ObjectIdentifier
 
 TPM_ALG_SHA256 = 0x000B
 RH_ENDORSEMENT = 0x4000000B
@@ -85,6 +91,91 @@ def ek_key(pub):
     sym, bits, mode, scheme, keybits, exp = struct.unpack_from(">HHHHHI", pub, at)
     n, _ = tpm2b(pub, at + 14)
     return rsa.RSAPublicNumbers(exp or 65537, int.from_bytes(n, "big")).public_key()
+
+
+# TCG EK Credential Profile：SAN の directoryName の属性（製造者・型番・版）と、EK の証明書の拡張鍵用途
+OID_TPM_MANUFACTURER = ObjectIdentifier("2.23.133.2.1")
+OID_TPM_MODEL = ObjectIdentifier("2.23.133.2.2")
+OID_TPM_VERSION = ObjectIdentifier("2.23.133.2.3")
+OID_EK_CERTIFICATE = ObjectIdentifier("2.23.133.8.1")
+
+
+def load_cas(paths):
+    """信頼する CA の証明書（PEM。1 つのファイルに複数可）を読む"""
+    cas = []
+    for p in paths:
+        cas += x509.load_pem_x509_certificates(open(p, "rb").read())
+    return cas
+
+
+def _valid_now(cert, now):
+    nb = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before.replace(tzinfo=datetime.timezone.utc)
+    na = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+    return nb <= now <= na
+
+
+def _is_ca(cert):
+    try:
+        bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+        ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+    except x509.ExtensionNotFound:
+        return False
+    return bc.ca and ku.key_cert_sign
+
+
+def ek_chain(cert, cas, now=None):
+    """EK の証明書から信頼する CA まで署名でたどる。たどった CA の主体名の列を返す（たどれなければ ValueError）。
+    EK の証明書は SAN が critical で DNS 名がないため、TLS 向けの検証（x509.verification）は使わず、ここで 1 段ずつ確かめる：
+    発行者名が一致する CA の鍵で署名が通ること、どの証明書も期間内、CA は基本制約 CA:TRUE と keyCertSign を持つこと"""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    if not _valid_now(cert, now):
+        raise ValueError("certificate %s is outside its validity period" % cert.subject.rfc4514_string())
+    path = []
+    cur = cert
+    for _ in range(8):
+        issuer = None
+        for ca in cas:
+            if ca.subject != cur.issuer or not _is_ca(ca) or not _valid_now(ca, now):
+                continue
+            try:
+                cur.verify_directly_issued_by(ca)
+            except Exception:
+                continue
+            issuer = ca
+            break
+        if issuer is None:
+            raise ValueError("no trusted CA issued %s (issuer %s)" % (cur.subject.rfc4514_string(), cur.issuer.rfc4514_string()))
+        path.append(issuer.subject.rfc4514_string())
+        # 信頼する CA に届いた。自己署名の根まで渡されていれば、それも続けて確かめる
+        if issuer.subject == issuer.issuer:
+            return path
+        cur = issuer
+        if not any(ca.subject == cur.issuer for ca in cas):
+            return path
+    raise ValueError("certificate chain is too long")
+
+
+def ek_cert_info(cert):
+    """EK の証明書の SAN（directoryName）から TPM の製造者・型番・版、EKU に TCG の EK 証明書の用途があるか"""
+    info = {}
+    try:
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        for name in san.get_values_for_type(x509.DirectoryName):
+            for oid, key in ((OID_TPM_MANUFACTURER, "manufacturer"), (OID_TPM_MODEL, "model"), (OID_TPM_VERSION, "version")):
+                for a in name.get_attributes_for_oid(oid):
+                    info[key] = a.value
+    except x509.ExtensionNotFound:
+        pass
+    try:
+        info["ek_eku"] = OID_EK_CERTIFICATE in cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    except x509.ExtensionNotFound:
+        info["ek_eku"] = False
+    return info
+
+
+def same_rsa_key(a, b):
+    na, nb = a.public_numbers(), b.public_numbers()
+    return na.n == nb.n and na.e == nb.e
 
 
 def kdfa(key, label, ctx_u, ctx_v, bits):
@@ -202,8 +293,43 @@ def reference(esp, authenticode=None):
             "sig": hashlib.sha256(rd("kura/boot.sig")).digest(), "loader": authenticode(rd("EFI/BOOT/BOOTX64.EFI"))}
 
 
-def verify(host, port, ref, report, secure_boot=None, negative=True):
+def check_ek_cert(der, ek, cas, check):
+    """EK の証明書（DER）を確かめる：信頼する CA まで署名でたどれ、公開鍵が TPM の EK と同じこと。偽物を受け付けないことも"""
+    try:
+        cert = x509.load_der_x509_certificate(der)
+    except Exception as ex:
+        check(False, "EK certificate is a valid X.509 certificate (%r)" % ex)
+        return
+    try:
+        path = ek_chain(cert, cas)
+        check(True, "EK certificate chains to a trusted TPM manufacturer CA (%s)" % " <- ".join(reversed(path)))
+    except ValueError as ex:
+        check(False, "EK certificate chains to a trusted TPM manufacturer CA: %s" % ex)
+    key = cert.public_key()
+    check(isinstance(key, rsa.RSAPublicKey) and same_rsa_key(key, ek), "EK certificate certifies this TPM's EK (same RSA 2048 public key)")
+    info = ek_cert_info(cert)
+    check(info["ek_eku"] and "manufacturer" in info, "EK certificate is a TCG EK credential: TPM manufacturer %s, model %s, version %s"
+          % (info.get("manufacturer"), info.get("model"), info.get("version")))
+    # 偽物：同じ名前の CA を名乗る別の鍵で署名し直した証明書（同じ EK の鍵）は信頼する CA までたどれない
+    fake_ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    forged = (x509.CertificateBuilder().subject_name(cert.subject).issuer_name(cert.issuer).public_key(ek)
+              .serial_number(x509.random_serial_number()).not_valid_before(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1))
+              .not_valid_after(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365))
+              .sign(fake_ca_key, hashes.SHA256()))
+    try:
+        ek_chain(forged, cas)
+        rejected = False
+    except ValueError:
+        rejected = True
+    check(rejected, "an EK certificate signed by an untrusted key under the manufacturer CA's name does not chain")
+    # 本物の証明書でも、別の TPM の EK（別の鍵）とは結び付かない
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+    check(not same_rsa_key(key, other), "the genuine EK certificate does not certify another TPM's EK")
+
+
+def verify(host, port, ref, report, secure_boot=None, negative=True, ek_cas=None):
     """エージェントに問い合わせて確かめる。report(ok, msg) を検査ごとに呼ぶ。全部よければ True。
+    ek_cas（信頼する製造者の CA の証明書の列）を渡せば、EK の証明書で EK が本物の TPM のものであることも確かめる。
     negative なら、別の名前で作った資格情報を TPM が開かないことも確かめる。これは EK での完全性の検査の失敗として TPM の
     辞書攻撃の失敗回数を 1 つ増やす（TCG の EK のテンプレートは noDA でない）ので、同じ TPM で何度も行わないこと"""
     results = []
@@ -223,6 +349,12 @@ def verify(host, port, ref, report, secure_boot=None, negative=True):
         ak, ek = ak_key(akpub), ek_key(ekpub)
         akname = name_of(akpub)
         report(True, "EK %s.. (RSA 2048), AK %s.. (ECC P-256, restricted signing)" % (name_of(ekpub).hex()[4:20], akname.hex()[4:20]))
+        # 0. EK が本物の TPM のもの（製造者の EK の証明書）
+        if ek_cas is not None:
+            st, der = ag.req("C")
+            check(st == 0 and len(der) > 0, "EK certificate received from the TPM's NV (%d bytes)" % len(der))
+            if st == 0 and der:
+                check_ek_cert(der, ek, ek_cas, check)
         # 1. AK と EK の結び付き
         secret = os.urandom(32)
         blob, enc = make_credential(ek, akname, secret)
@@ -289,10 +421,16 @@ def verify(host, port, ref, report, secure_boot=None, negative=True):
 
 
 def main():
-    host = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
-    port = int(sys.argv[2]) if len(sys.argv) > 2 else 17700
-    esp = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "esp")
-    ok = verify(host, port, reference(esp), lambda good, msg: print("ATTEST: %s %s" % ("PASS" if good else "FAIL", msg)))
+    args = sys.argv[1:]
+    cas = []
+    while len(args) >= 2 and args[0] == "--ek-ca":
+        cas.append(args[1])
+        args = args[2:]
+    host = args[0] if len(args) > 0 else "127.0.0.1"
+    port = int(args[1]) if len(args) > 1 else 17700
+    esp = args[2] if len(args) > 2 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "esp")
+    ok = verify(host, port, reference(esp), lambda good, msg: print("ATTEST: %s %s" % ("PASS" if good else "FAIL", msg)),
+                ek_cas=load_cas(cas) if cas else None)
     print("ATTEST:", "verified" if ok else "NOT verified")
     sys.exit(0 if ok else 1)
 

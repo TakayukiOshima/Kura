@@ -88,6 +88,8 @@ pub const NV_WRITTEN: u64 = 1 << 29
 
 // ---------------- Kura が使う NV の番号（所有者の範囲 0x0180_0000〜） ----------------
 /// 機械の秘密（32 バイト）の置き場 A。PolicyPCR で読み、書くのは所有者の認可で。書いた後は書込みを永久に禁止する（封印、SR-07）
+/// TCG EK Credential Profile：RSA 2048 の EK の証明書の NV（製造者が書く。AUTHREAD、空の authValue で読める）
+pub const NV_EK_CERT_RSA: u64 = 0x01C0_0002
 pub const NV_MACHINE_KEY: u64 = 0x0180_4B00
 /// 機械の秘密の置き場 B（ブートローダの更新のとき、新しいブートローダの PCR 4 の予測値で封印し直す先。A と交互に使う）
 pub const NV_MACHINE_KEY_B: u64 = 0x0180_4B03
@@ -476,6 +478,16 @@ pub fn nv_public_attrs(r: &[]u8) -> Option[u64] {
     Some(be(r, 10 + 2 + 4 + 2, 4))
 }
 
+/// NV_ReadPublic の応答のデータの大きさ（NV がなければ None）
+pub fn nv_public_size(r: &[]u8) -> Option[u64] {
+    if rc(r) != 0 || r.len() < 24 { return None }
+    // TPM2B_NV_PUBLIC：size(2) nvIndex(4) nameAlg(2) attributes(4) authPolicy(TPM2B) dataSize(2)
+    let at = 10 + 2 + 4 + 2 + 4
+    let pl = be(r, at, 2) as usize
+    if r.len() < at + 2 + pl + 2 { return None }
+    Some(be(r, at + 2 + pl, 2))
+}
+
 /// GetCapability（性質 1 つ）の応答の値：moreData(1) capability(4) count(4) property(4) value(4)
 pub fn property_value(r: &[]u8, property: u64) -> Option[u64] {
     if rc(r) != 0 || r.len() < 27 || be(r, 11, 4) != CAP_TPM_PROPERTIES || be(r, 15, 4) < 1 || be(r, 19, 4) != property { return None }
@@ -538,6 +550,20 @@ fn build_firmware_window_commands() {
     r[1] = 0xC4; r[5] = 35; r[29] = 9
     assert(clock_reset_count(&r) == Some(9))
     assert(pcr_mask(&SEAL_PCRS) & !FW_PCRS_MASK == 0x190)
+}
+
+@test
+fn parse_nv_public_size() {
+    // 応答の頭 10 + size 2 + nvIndex 4 + nameAlg 2 + attributes 4 + authPolicy（長さ 2 + 32）+ dataSize 2
+    let mut r: [58]u8 = [0; 58]
+    r[1] = 0x01; r[5] = 58
+    r[12] = 0x01; r[13] = 0xC0; r[15] = 0x02
+    r[22] = 0; r[23] = 32
+    r[56] = 0x04; r[57] = 0x8F
+    assert(nv_public_size(&r) == Some(0x48F))
+    assert(nv_public_size(&r[0..40]) == None)
+    r[9] = 0x8B
+    assert(nv_public_size(&r) == None)
 }
 
 @test

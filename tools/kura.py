@@ -15,7 +15,7 @@
   python3 tools/kura.py test-dbx         # dbx の更新：KEK で署名した失効をブートローダが PCR 7 を予測して封印し直してから足し、失効したブートローダが拒まれること
 
 TPM を使う起動では毎回、ホストの検証者（tools/attest.py）がゲストの証明のエージェント（TCP 7700、ホストの KURA_ATTEST_PORT）に
-Quote・イベントログ・AK と EK の結び付きを問い合わせて確かめる（ATTEST-CHECK、SR-07 の遠隔証明）。
+Quote・イベントログ・AK と EK の結び付き・EK の証明書（製造者の CA まで）を問い合わせて確かめる（ATTEST-CHECK、SR-07 の遠隔証明）。
 
 QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
 
@@ -531,11 +531,52 @@ def use_tpm():
 ATTEST_NEGATIVE = True
 
 
+# TPM の製造者の代わりの CA（swtpm_localca）。根の CA と、EK の証明書に署名する中間の CA を最初の new_tpm で作り、以後も使う
+TPM_CA_DIR = os.path.join(BUILD, "tpm-ca")
+
+
+def use_ek_cert():
+    """TPM を製造するとき EK の証明書を入れられるか（swtpm_setup と swtpm_localca、swtpm-tools）"""
+    return use_tpm() and shutil.which("swtpm_setup") is not None and shutil.which("swtpm_localca") is not None
+
+
 def new_tpm():
-    """TPM を工場出荷の状態に戻す（封印した鍵・版の記録・ディスクのカウンタを消す）"""
+    """TPM を工場出荷の状態に戻す（封印した鍵・版の記録・ディスクのカウンタを消す）。swtpm-tools があれば、本物の TPM と同じく
+    製造の工程で EK を作り、製造者（の代わりの CA）が署名した EK の証明書を NV 0x01C00002 に入れる"""
     global ATTEST_NEGATIVE
     shutil.rmtree(TPM_DIR, ignore_errors=True)
     ATTEST_NEGATIVE = True
+    if not use_ek_cert():
+        return
+    os.makedirs(TPM_DIR)
+    os.makedirs(TPM_CA_DIR, exist_ok=True)
+    ca_conf = os.path.join(TPM_CA_DIR, "swtpm-localca.conf")
+    with open(ca_conf, "w") as f:
+        f.write("statedir = %s\nsigningkey = %s\nissuercert = %s\ncertserial = %s\n" % (
+            TPM_CA_DIR, os.path.join(TPM_CA_DIR, "signkey.pem"),
+            os.path.join(TPM_CA_DIR, "issuercert.pem"), os.path.join(TPM_CA_DIR, "certserial")))
+    opts = os.path.join(TPM_CA_DIR, "swtpm-localca.options")
+    with open(opts, "w") as f:
+        f.write("--platform-manufacturer Kura\n--platform-version 1.0\n--platform-model QEMU\n")
+    setup_conf = os.path.join(TPM_CA_DIR, "swtpm_setup.conf")
+    with open(setup_conf, "w") as f:
+        f.write("create_certs_tool = %s\ncreate_certs_tool_config = %s\ncreate_certs_tool_options = %s\n" % (
+            shutil.which("swtpm_localca"), ca_conf, opts))
+    # PCR のバンクは swtpm の既定（SHA-1 と SHA-256）のまま。EK は TCG の既定のテンプレート（TPM サーバが CreatePrimary で作るものと同じ鍵）
+    r = subprocess.run(["swtpm_setup", "--tpm2", "--tpmstate", TPM_DIR, "--create-ek-cert", "--pcr-banks", "sha1,sha256",
+                        "--config", setup_conf], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode != 0:
+        sys.exit("kura: swtpm_setup failed:\n" + r.stdout)
+
+
+def ek_cas():
+    """遠隔証明で信頼する TPM の製造者の CA（EK の証明書を入れていなければ None：EK の証明書は確かめない）"""
+    issuer = os.path.join(TPM_CA_DIR, "issuercert.pem")
+    root = os.path.join(TPM_CA_DIR, "swtpm-localca-rootca-cert.pem")
+    if not use_ek_cert() or not os.path.exists(issuer):
+        return None
+    import attest
+    return attest.load_cas([issuer, root] if os.path.exists(root) else [issuer])
 
 
 def start_swtpm():
@@ -1201,7 +1242,7 @@ def attest_remote(ref, report):
     negative = ATTEST_NEGATIVE
     ATTEST_NEGATIVE = False
     try:
-        ok = attest.verify("127.0.0.1", ATTEST_PORT, ref, report, secure_boot=use_secureboot(), negative=negative)
+        ok = attest.verify("127.0.0.1", ATTEST_PORT, ref, report, secure_boot=use_secureboot(), negative=negative, ek_cas=ek_cas())
         report(ok, "remote attestation %s" % ("verified" if ok else "NOT verified"))
     except Exception as ex:
         report(False, "remote attestation failed: %r" % ex)
@@ -1209,7 +1250,8 @@ def attest_remote(ref, report):
 
 def attest_ok(out):
     """TPM を使う起動で、遠隔証明が全部通ったか"""
-    return not use_tpm() or ("ATTEST-CHECK: PASS remote attestation verified" in out and "ATTEST-CHECK: FAIL" not in out and "KTEST: AT-4 PASS" in out)
+    return not use_tpm() or ("ATTEST-CHECK: PASS remote attestation verified" in out and "ATTEST-CHECK: FAIL" not in out and "KTEST: AT-4 PASS" in out
+                             and (not use_ek_cert() or ("KTEST: AT-5 PASS" in out and "ATTEST-CHECK: PASS EK certificate chains" in out)))
 
 
 def pcr9_check(out):
