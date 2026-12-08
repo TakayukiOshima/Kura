@@ -317,8 +317,10 @@ pub const EK_POLICY: [32]u8 = [0x83, 0x71, 0x97, 0x67, 0x44, 0x84, 0xB3, 0xF8, 0
                                0xFD, 0x52, 0xD7, 0x6E, 0x06, 0x52, 0x0B, 0x64, 0xF2, 0xA1, 0xDA, 0x1B, 0x33, 0x14, 0x69, 0xAA]
 /// 鍵の属性（TPMA_OBJECT）：fixedTPM・fixedParent・sensitiveDataOrigin・adminWithPolicy・restricted・decrypt（EK）
 pub const EK_ATTRS: u64 = 0x0003_00B2
-/// fixedTPM・fixedParent・sensitiveDataOrigin・userWithAuth・restricted・sign（AK）
-pub const AK_ATTRS: u64 = 0x0005_0072
+/// fixedTPM・fixedParent・sensitiveDataOrigin・userWithAuth・noDA・restricted・sign（AK）。
+/// noDA：AK の認可は空のパスワードで、総当たりで守る秘密はない。noDA でないと、AK を使った起動が TPM2_Shutdown なしで
+/// 終わるたびに TPM が辞書攻撃の失敗回数を増やし、数回の再起動で締め出される（TPM_RC_LOCKOUT）
+pub const AK_ATTRS: u64 = 0x0005_0472
 
 /// EK のテンプレート（TPMT_PUBLIC）：RSA 2048、AES-128-CFB の制限付きの復号鍵、unique は 0 が 256 バイト
 pub fn ek_template(c: &mut Buf) {
