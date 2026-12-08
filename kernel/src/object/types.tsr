@@ -92,6 +92,8 @@ pub struct Tcb {
     pub id: u64
     /// 外部 ABI（L_TCB_SET_FOREIGN_ABI）：syscall をフォールトとして送る
     pub foreign_abi: u64
+    /// L_TCB_INTERRUPT：次にユーザへ戻る前に L_FAULT_INTERRUPT を送る（フォールトを送ると落とす）
+    pub interrupt: u64
 }
 
 /// FPU・SSE 状態の退避先（TCB の 2 KiB 目から 512 バイト）

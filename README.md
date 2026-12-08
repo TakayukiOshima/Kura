@@ -310,7 +310,7 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | ディレクトリ | 内容 | 行数（Tsurugi） |
 |---|---|---|
 | `abi/` | syscall 番号・エラーコード・ラベル・BootInfo・initrd と署名の形式・ELF 読み取り・TPM 2.0 のコマンドの組立て `abi/src/tpm.tsr`・共有リングの形式（カーネルとユーザ空間で共有、LR-09） | 847 |
-| `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 5,198（うちテスト 233）＋ asm 902 |
+| `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 5,278（うちテスト 233）＋ asm 902 |
 | `boot/` | UEFI ブートローダ（TCG2 による計測ブート・鍵の封印・版の記録 `boot/src/tpm.tsr`） | 907 |
 | `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 検証（カーネルには入れない、SR-09） | 735 |
 | `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力・virtio の PCI デバイスと virtqueue・ネットワークサーバとの共有リング `libos/src/netring.tsr`） | 804 |
@@ -324,7 +324,7 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `servers/attest` | 証明のエージェント：TCP 7700 番で遠隔の検証者の要求を TPM サーバに取り次ぐ（秘密は持たない、SR-07） | 212 |
 | `servers/ntp` | NTP サーバ：SNTP のクライアント（問い合わせごとの nonce、最小遅延の測定、大きな差の拒否）、`/srv/etc/ntp.conf` の読込み、カーネルの実時間の時計を合わせる唯一のサーバ（FR-26） | 412（うちテスト 41） |
 | `servers/` の他 | audit・keys・drv | 208 |
-| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む。TCP のソケットはネットワークサーバとの共有リングで運ぶ `compat/linux/src/ring.tsr`） | 3,135 |
+| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む。TCP のソケットはネットワークサーバとの共有リングで運ぶ `compat/linux/src/ring.tsr`） | 3,205 |
 | `tests/ktest` | 結合テスト | 1,019 |
 | `tests/linux` | 互換レイヤの試験用の Linux 実行ファイル（C、libc なし。Linux 上と Kura 上で同じ結果になる）：`hello.c`（機能の試験）、`httpd.c`（HTTP サーバ） | — |
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
@@ -382,7 +382,7 @@ SMP の試験（FR-10）：
 | F-5 | 64 KiB を書いて fsync | 合格（QEMU の終了後、ホストがディスクから読んで一致を確認） |
 | F-6 | 消したディレクトリのブロック（キャッシュに残ったもの）を新しいファイルと間接ブロックが再利用 | 合格（どのブロックも 0 から始まる。以前は古いディレクトリ項目がブロック番号として読まれ、test-persist の DISK-CHECK がまれに失敗した） |
 | F-7 | 二重間接ブロックを使う大きなファイル：間接と二重間接の境目（4,276,224）をまたぐ書込み、3 GiB の先への書込み、最大の大きさ（4,299,243,520）の末尾と、その先への書込み・切り詰めの拒否、二重間接の範囲の途中への切り詰めと伸ばし直し、全部の切り詰め、削除 | 合格（穴あきなので割り当てるのは数ブロック。穴は 0 で読め、切り詰めで解放した所も 0。番号の表は空になれば解放され、QEMU の終了後にホストが `/data/large.bin` の内容と、ビットマップに漏れがないことを確かめる） |
-| LINUX-TEST udp・udp6・signal・pipe | Linux の実行ファイルから UDP（ループバックで sendto・recvfrom・connect・poll。AF_INET6 の ::1 で sockaddr_in6 と 3,000 バイトのデータグラム）、シグナル（ハンドラと siginfo・マスクと保留・SIG_IGN・SIGSEGV のハンドラでページを直して再実行・alarm と pause の EINTR）、pipe2・eventfd・socketpair・poll・select・statx・chdir/getcwd | 合格（同じ実行ファイルが Linux でも同じ結果。IPv6 のないホストでは udp6 を飛ばす） |
+| LINUX-TEST udp・udp6・signal・pipe | Linux の実行ファイルから UDP（ループバックで sendto・recvfrom・connect・poll。AF_INET6 の ::1 で sockaddr_in6 と 3,000 バイトのデータグラム）、シグナル（ハンドラと siginfo・マスクと保留・SIG_IGN・SIGSEGV のハンドラでページを直して再実行・alarm と pause の EINTR・syscall をせずに回るループへの SIGALRM・同じく回る別のスレッドへの tgkill・ハンドラの前後の FPU と SSE の状態（XMM0〜15・MXCSR が戻り、ハンドラは初期状態の FPU で始まり、フレームの fpregs に中断時の値がある））、pipe2・eventfd・socketpair・poll・select・statx・chdir/getcwd | 合格（同じ実行ファイルが Linux でも同じ結果。IPv6 のないホストでは udp6 を飛ばす） |
 | LINUX-TEST disk | Linux の実行ファイルから mkdir・open（O_CREAT・O_TRUNC・O_APPEND）・write・pwrite64・fsync・read・fstat・ftruncate・rename・getdents64・unlink・rmdir | 合格（/srv/www への書込みは EROFS） |
 | J-1 | ブロックサーバをジャーナルのコミットの記録を書いた直後に異常終了させる | 合格（root task が再起動し、ブロックサーバが確定済みのトランザクションを書き直す。書いた内容はホストの検査で確認） |
 | B-1 | 通常の動作での改ざんの検知 | 合格（0 件。すべての読込みが tag で検証される） |
@@ -499,7 +499,7 @@ SMP の試験（FR-10）：
 | IOSpace の割当て | ケイパビリティの word1 が PCI の番号 | 未割当ての IOSpace を Untyped から retype し、制御用の IOSpace（root の SLOT_IO_SPACE）の Assign で送信元の番号（バス:デバイス.機能、16 本のバスまで）に結び付ける。元のケイパビリティを消すとコンテキストを消し、そのデバイスの DMA は再び拒否される | 番号を決める権限を root task だけに置く |
 | PCI の構成空間 | （記載なし） | root task だけが ECAM を触り、BAR の大きさを測ってその範囲のデバイス Untyped から Frame を切り出す。ドライバには構成空間の写しを渡す | ドライバが BAR を通常メモリに向けて DMA の制限を破ることを防ぐ |
 | デバイス領域の Untyped | PCI の MMIO 窓 | メモリマップの RAM 以外の物理アドレス全体（4 GiB 未満の窓と、64 ビットの窓）。デバイス Untyped はより小さいデバイス Untyped に分けられる | 64 ビットの BAR（OVMF は virtio の BAR を 0xC0_0000_0000 に置く）を扱うため |
-| Linux のシグナルの配送 | （記載なし） | 互換レイヤが、syscall を終えて戻るとき・待っている syscall（futex・sleep・read・poll など）を EINTR で終えるとき・例外のときに、スレッドのレジスタを読んでユーザのスタックに rt_sigframe（ucontext・siginfo）を作り、ハンドラへ向ける。rt_sigreturn で戻す。syscall をせずに計算し続けるスレッドには次の syscall まで届かない。FPU・SSE の状態は保存しない。停止のシグナル（SIGSTOP など）は無視、SIGPIPE は送らない（EPIPE だけ） | 走っている他のスレッドを止めて書き換えると、送信中の syscall を失うおそれがあるため |
+| Linux のシグナルの配送 | （記載なし） | 互換レイヤが、syscall を終えて戻るとき・待っている syscall（futex・sleep・read・poll など）を EINTR で終えるとき・例外のときに、スレッドのレジスタを読んでユーザのスタックに rt_sigframe（ucontext・siginfo・FPU の状態）を作り、ハンドラへ向ける。rt_sigreturn で戻す。syscall をせずに計算し続けるスレッドは、カーネルの `L_TCB_INTERRUPT` で止める：カーネルはそのスレッドが次にユーザへ戻る直前（タイマ割込みの後、別のコアで動いていれば再スケジュールの IPI の後）に `L_FAULT_INTERRUPT` のフォールトとして互換レイヤへ送るので、互換レイヤは syscall のときと同じ道筋でハンドラへ向ける。FPU・SSE の状態（FXSAVE の形）は `L_TCB_READ_FPU`・`L_TCB_WRITE_FPU`（止まっているスレッドだけ。MXCSR の予約ビットはカーネルが落とす）でフレームに保存して mcontext の fpregs から指し、ハンドラは初期状態の FPU で始まり（Linux と同じ）、rt_sigreturn で戻す。停止のシグナル（SIGSTOP など）は無視、SIGPIPE は送らない（EPIPE だけ） | 走っているスレッドを外から止めてレジスタを書き換えると、送信中の syscall と競合するため、止めるのはカーネルのフォールトの道筋に任せる（止まったスレッドは必ずフォールトとして届き、互換レイヤは 1 つずつ扱う） |
 | KPTI | （記載なし。SR-06 は要件のみ） | VSpace は 8 KiB（カーネル用とユーザ用の最上位の表）。入口で CR3 のビット 12 を落とし、出口で立てる。CPU の入口の領域は固定の仮想アドレス（0xFFFF_FE00_0000_0000）で、コアごとに入口のページ（GDT・TSS・トランポリンのスタック・退避用の欄）・カーネル専用の非公開のページ（GS + 4 KiB）・IST のスタック。出口の最後の数語はトランポリンのスタックか入口のページに移してから表を切り替える。PCID を使うコアでは、入口・出口で CR3 のビット 11（ユーザ用の PCID）も切り替え、ビット 63（TLB を消さない）を立てる（入口のページの +16・+24 の値を足す。ユーザ用の PCID の TLB を消すときは出口で +24 を 0 にする） | Linux と同じ考え方を最小の形で。PCID はコアごとに 6 つを貸す方式（Linux と同じ）で、VSpace ごとの世代を比べて古い項目を消す。INVPCID は使わない（ユーザ用の PCID は出口で CR3 を消す形で書けば足りる） |
 | SMP の同期 | （記載なし） | 他のコアへの TLB の消去・スレッドからの退避の要求は、相手がロック待ちの間にも処理し、要求元はロックを持ったまま完了を待つ | ロックを持ったまま他のコアを待っても行き詰まらない（TLA+ の KuraSmpSync で検査） |
 | CDT の下位ビット | prev の bit0 revocable、next の bit0 first_badged | prev・next の下位 5 ビットずつに CDT 上の深さ（10 ビット） | 深さがあれば子孫の範囲が「直後の、深さが大きい並び」で決まり、revoke と検証（cdt_insert_remove）が単純になる。追加メモリなしは同じ |
@@ -518,7 +518,7 @@ SMP の試験（FR-10）：
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、IOMMU の AMD-Vi・x2APIC の割込みの再マップ、
 ベンダが署名した参照値によるファームウェアの更新の PCR 0 の予測、Secure Boot の本番の鍵の管理（db・KEK の更新、shim）、NIC のマルチキュー（RSS）、UDP の共有リング、IPv6 の重複アドレス検出（DAD）と DHCPv6、
-Linux 互換（nginx の master・worker の構成（fork）、glibc / musl の動的リンク、計算中のスレッドへのシグナルの配送と FPU の状態の保存）、Isabelle/HOL・Coq による証明、実機での性能測定。
+Linux 互換（nginx の master・worker の構成（fork）、glibc / musl の動的リンク、XSAVE の形の拡張状態（AVX など）のシグナルフレームへの保存）、Isabelle/HOL・Coq による証明、実機での性能測定。
 
 ## 履歴
 

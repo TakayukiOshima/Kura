@@ -134,6 +134,65 @@ static void on_segv(int s, struct ksiginfo *si, void *uc) {
     SC(SYS_mprotect, si->addr & ~4095UL, 4096, 3);
     (void)s; (void)uc;
 }
+/* ---- 計算中（syscall なし）のスレッドへのシグナルと、ハンドラの前後の FPU・SSE の状態 ---- */
+static inline u64 rdtsc_(void) { u32 lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((u64)hi << 32) | lo; }
+static volatile int spin_hit;
+static volatile u32 h_mxcsr_in, uc_mxcsr;
+static volatile u64 uc_xmm0;
+static volatile int uc_fp_ok;
+static u64 xin[32] __attribute__((aligned(16))), xout[32] __attribute__((aligned(16)));
+static void on_alrm_fpu(int s, struct ksiginfo *si, void *uc) {
+    u32 m;
+    __asm__ volatile("stmxcsr %0" : "=m"(m));
+    h_mxcsr_in = m;
+    /* uc_mcontext は ucontext の 40 バイト目、fpregs（FXSAVE の形）は gregs の後の 23 番目のワード */
+    u64 fp = *(u64 *)((u8 *)uc + 40 + 23 * 8);
+    if (fp) { uc_mxcsr = *(u32 *)(fp + 24); uc_xmm0 = *(u64 *)(fp + 160); uc_fp_ok = 1; }
+    /* ハンドラの中で FPU の状態を壊す（戻った後の処理に漏れてはいけない） */
+    u32 rz = 0x7F80;
+    __asm__ volatile("ldmxcsr %0\n"
+                     "pcmpeqd %%xmm0, %%xmm0\n pcmpeqd %%xmm1, %%xmm1\n pcmpeqd %%xmm2, %%xmm2\n pcmpeqd %%xmm3, %%xmm3\n"
+                     "pcmpeqd %%xmm4, %%xmm4\n pcmpeqd %%xmm5, %%xmm5\n pcmpeqd %%xmm6, %%xmm6\n pcmpeqd %%xmm7, %%xmm7\n"
+                     "pcmpeqd %%xmm8, %%xmm8\n pcmpeqd %%xmm9, %%xmm9\n pcmpeqd %%xmm10, %%xmm10\n pcmpeqd %%xmm11, %%xmm11\n"
+                     "pcmpeqd %%xmm12, %%xmm12\n pcmpeqd %%xmm13, %%xmm13\n pcmpeqd %%xmm14, %%xmm14\n pcmpeqd %%xmm15, %%xmm15\n"
+                     :: "m"(rz) : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11",
+                        "xmm12", "xmm13", "xmm14", "xmm15");
+    spin_hit = s;
+    (void)si;
+}
+/* XMM0〜15 に xin を入れ、MXCSR を 0x3F80（切り下げ）にして、spin_hit が立つまで（最大 lim サイクル）syscall なしで回る。
+   回り終えた XMM を xout に、MXCSR を返す */
+static u32 spin_with_fpu(u64 lim) {
+    u32 m3 = 0x3F80, mo = 0, m0 = 0x1F80;
+    __asm__ volatile(
+        "ldmxcsr %[m3]\n"
+        "movdqa 0(%[in]), %%xmm0\n movdqa 16(%[in]), %%xmm1\n movdqa 32(%[in]), %%xmm2\n movdqa 48(%[in]), %%xmm3\n"
+        "movdqa 64(%[in]), %%xmm4\n movdqa 80(%[in]), %%xmm5\n movdqa 96(%[in]), %%xmm6\n movdqa 112(%[in]), %%xmm7\n"
+        "movdqa 128(%[in]), %%xmm8\n movdqa 144(%[in]), %%xmm9\n movdqa 160(%[in]), %%xmm10\n movdqa 176(%[in]), %%xmm11\n"
+        "movdqa 192(%[in]), %%xmm12\n movdqa 208(%[in]), %%xmm13\n movdqa 224(%[in]), %%xmm14\n movdqa 240(%[in]), %%xmm15\n"
+        "rdtsc\n shlq $32, %%rdx\n orq %%rdx, %%rax\n leaq (%%rax, %[lim]), %%r8\n"
+        "1: cmpl $0, %[hit]\n jne 2f\n rdtsc\n shlq $32, %%rdx\n orq %%rdx, %%rax\n cmpq %%r8, %%rax\n jb 1b\n"
+        "2: movdqa %%xmm0, 0(%[out])\n movdqa %%xmm1, 16(%[out])\n movdqa %%xmm2, 32(%[out])\n movdqa %%xmm3, 48(%[out])\n"
+        "movdqa %%xmm4, 64(%[out])\n movdqa %%xmm5, 80(%[out])\n movdqa %%xmm6, 96(%[out])\n movdqa %%xmm7, 112(%[out])\n"
+        "movdqa %%xmm8, 128(%[out])\n movdqa %%xmm9, 144(%[out])\n movdqa %%xmm10, 160(%[out])\n movdqa %%xmm11, 176(%[out])\n"
+        "movdqa %%xmm12, 192(%[out])\n movdqa %%xmm13, 208(%[out])\n movdqa %%xmm14, 224(%[out])\n movdqa %%xmm15, 240(%[out])\n"
+        "stmxcsr %[mo]\n ldmxcsr %[m0]\n"
+        : [mo] "=m"(mo)
+        : [m3] "m"(m3), [m0] "m"(m0), [in] "r"(xin), [out] "r"(xout), [hit] "m"(spin_hit), [lim] "r"(lim)
+        : "rax", "rdx", "r8", "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
+          "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    return mo;
+}
+/* 別のスレッドで syscall なしに回り、tgkill されたシグナルのハンドラをそのスレッドで動かす */
+static volatile int c_started, c_hit;
+static volatile i64 c_hit_tid;
+static void on_usr_child(int s, struct ksiginfo *si, void *uc) { c_hit_tid = SC(SYS_gettid, 0); c_hit = s; (void)si; (void)uc; }
+static void spinner(void *arg) {
+    c_started = 1;
+    u64 t0 = rdtsc_();
+    while (!c_hit && rdtsc_() - t0 < 20000000000UL) {}
+    (void)arg;
+}
 static i64 sigact(int s, void *h) {
     struct ksigaction a = {h, SA_SIGINFO | SA_RESTORER, restore_rt, 0};
     return SC(SYS_rt_sigaction, s, &a, 0, 8);
@@ -427,6 +486,30 @@ void _start_c(void) {
         i64 pz = SC(SYS_pause, 0);
         i64 el = now_ns() - t0;
         result("signal: alarm+pause (EINTR)", pz == -EINTR && got_alrm == 14 && el > 500000000 && el < 3000000000L, 0);
+        /* syscall をせずに計算し続けるスレッドにも SIGALRM が届き、ハンドラは初期状態の FPU で始まり、ハンドラが壊した
+           XMM・MXCSR は戻った後に元どおり。フレームの fpregs には中断した時点の MXCSR と XMM0 がある */
+        for (int i = 0; i < 32; i++) xin[i] = 0x0123456789abcdefUL * (u64)(i + 1) ^ ((u64)i << 56);
+        sigact(14, on_alrm_fpu);
+        t0 = now_ns();
+        SC(SYS_alarm, 1);
+        u32 mo = spin_with_fpu(20000000000UL);
+        el = now_ns() - t0;
+        int same = 1;
+        for (int i = 0; i < 32; i++) if (xout[i] != xin[i]) same = 0;
+        result("signal: SIGALRM interrupts a loop without syscalls", spin_hit == 14 && el > 500000000 && el < 4000000000L, 0);
+        result("signal: FPU/SSE state saved and restored around the handler",
+               same && mo == 0x3F80 && h_mxcsr_in == 0x1F80 && uc_fp_ok && uc_mxcsr == 0x3F80 && uc_xmm0 == xin[0], 0);
+        /* tgkill で、syscall をせずに回っている別のスレッドへ */
+        sigact(10, on_usr_child);
+        u8 *stk2 = (u8 *)SC(SYS_mmap, 0, 65536, 3, 0x22, -1, 0);
+        static i32 ptid2, ctid2;
+        ctid2 = 1;
+        i64 ctid_ = clone_thread(spinner, 0, stk2 + 65536, &ptid2, &ctid2);
+        for (int k = 0; k < 300 && !c_started; k++) { struct timespec ts = {0, 10000000}; SC(SYS_nanosleep, &ts, 0); }
+        i64 tk = SC(SYS_tgkill, SC(SYS_getpid, 0), ctid_, 10);
+        for (int k = 0; k < 400 && !c_hit; k++) { struct timespec ts = {0, 10000000}; SC(SYS_nanosleep, &ts, 0); }
+        for (int k = 0; k < 400 && __atomic_load_n(&ctid2, __ATOMIC_ACQUIRE) != 0; k++) { struct timespec ts = {0, 10000000}; SC(SYS_nanosleep, &ts, 0); }
+        result("signal: tgkill reaches a thread looping without syscalls", ctid_ > 0 && tk == 0 && c_hit == 10 && c_hit_tid == ctid_ && ctid2 == 0, 0);
     }
 
     /* ---- パイプ・eventfd・socketpair・poll・select ---- */

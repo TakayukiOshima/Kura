@@ -24,10 +24,6 @@ extern "C" {
     fn kura_idle_wait()
 }
 
-/// 新しいスレッドの FPU の初期状態（起動時に fninit してから退避したもの）
-@align(16)
-pub static mut CLEAN_FPU: [64]u64 = [0; 64]
-
 /// デバッグ用 syscall を使えるか（リリースでは無効にできる、FR-11）
 pub static mut DEBUG_SYSCALLS: bool = true
 
@@ -353,10 +349,7 @@ fn switch_fpu(ci: u64, next: u64) {
     save_fpu(ci)
     let t = tcb(next)
     if t.fpu_valid == 0 {
-        // SAFETY: CLEAN_FPU は起動時に書いた 512 バイトの領域
-        let src = unsafe { &CLEAN_FPU as *const [64]u64 as u64 }
-        phys.copy(next + types.TCB_FPU_OFFSET, phys.pa_of(src), 512)
-        t.fpu_valid = 1
+        sched.reset_fpu(next)
     }
     cpu.fxrstor(phys.va(next + types.TCB_FPU_OFFSET))
     c.fpu_owner = next
@@ -433,6 +426,13 @@ extern "C" fn kura_prepare_return() -> u64 {
         }
         let tp = c.current
         let t = tcb(tp)
+        if t.interrupt != 0 {
+            // L_TCB_INTERRUPT：ユーザへ戻る前に止め、フォールトとして fault_handler へ送る（計算中のスレッドへのシグナルの配送）
+            t.interrupt = 0
+            ipc.send_fault(tp, kura_abi.L_FAULT_INTERRUPT, 0, 0, t.ctx[ipc.RIP], cpu.rdtsc())
+            if tcb(tp).state != kura_abi.TS_READY { c.current = 0 }
+            continue
+        }
         let vs = &t.vspace_root.cap
         if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 {
             // アドレス空間のないスレッドは動かせない
