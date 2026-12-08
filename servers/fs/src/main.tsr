@@ -419,6 +419,11 @@ extern "C" fn _start(info: u64) -> ! {
         }
         if out[0] == kura_abi.E_PERMISSION_DENIED { audit_denied(label, badge) }
         if out[0] != kura_abi.OK && len > 4 { len = 4 }
+        // 署名済み initrd のファイル（変わらない）を開いたら、MR4 = initrd の中の位置 + 1（Linux 互換レイヤがページを共有する鍵）
+        if label == kura_abi.FS_OPEN && out[0] == kura_abi.OK && out[3] == kfs.T_FILE && h(out[1]).kind == H_ROFILE {
+            sys.crate_ipcbuf_set(4, h(out[1]).off + 1)
+            len = 5
+        }
         if out[0] == kura_abi.E_PERMISSION_DENIED && label == kura_abi.FS_WRITE { out[1] = 0 }
         r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)
     }

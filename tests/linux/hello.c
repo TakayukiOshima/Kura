@@ -666,6 +666,51 @@ void _start_c(void) {
                && got[2] == 2 && var == 1 && eof == 0, 0);
         result("wait4 without children", SC(SYS_wait4, -1, &status, 1 /* WNOHANG */, 0) == -10 /* ECHILD */, 0);
 
+        /* 書込み時の複製（COW）：fork の後、親と子がそれぞれ書いたページは相手に見えない。子はアプリの命令で書き（ページフォールト）、
+           read で互換レイヤにも書かせる。Kura では互換レイヤの数（独自の syscall 0x4B55、Linux では ENOSYS）で、fork が 1 MiB
+           （256 ページ）を写さずに共有し、書いたページだけを写したことも確かめる */
+        {
+            const u64 TAG = 0xC0C0000000000000UL;
+            u64 *cb = (u64 *)SC(SYS_mmap, 0, 1 << 20, 3, 0x22, -1, 0);
+            for (u64 i = 0; i < (1 << 17); i++) cb[i] = TAG | i;
+            u64 m0[4] = {0, 0, 0, 0}, m1[4] = {0, 0, 0, 0};
+            i64 ms = SC(0x4B55, m0);
+            i32 a2[2], b2[2];
+            SC(SYS_pipe2, a2, 0);
+            SC(SYS_pipe2, b2, 0);
+            i64 cp = SC(SYS_fork, 0);
+            if (cp == 0) {
+                int ok = 1;
+                for (u64 i = 0; i < (1 << 17); i += 512) if (cb[i] != (TAG | i)) ok = 0;
+                cb[0] = 1;
+                char go = 0;
+                SC(SYS_read, a2[0], &go, 1);
+                if (SC(SYS_read, a2[0], (char *)&cb[512], 8) != 8) ok = 0;
+                if (go != 'g' || cb[0] != 1 || cb[1] != (TAG | 1) || cb[512] != 0x1122334455667788UL || cb[513] != (TAG | 513) || cb[1024] != (TAG | 1024)) ok = 0;
+                SC(SYS_write, b2[1], &ok, sizeof ok);
+                SC(SYS_exit_group, ok ? 0 : 1);
+            }
+            cb[1024] = 2;
+            char go = 'g';
+            SC(SYS_write, a2[1], &go, 1);
+            u64 val = 0x1122334455667788UL;
+            SC(SYS_write, a2[1], &val, 8);
+            int cok = 0;
+            SC(SYS_read, b2[0], &cok, sizeof cok);
+            i32 st4 = -1;
+            i64 w5 = SC(SYS_wait4, cp, &st4, 0, 0);
+            i64 ms2 = SC(0x4B55, m1);
+            int pok = cb[0] == TAG && cb[512] == (TAG | 512) && cb[1024] == 2 && cb[1025] == (TAG | 1025);
+            int stats = ms == -ENOSYS || (ms == 0 && ms2 == 0 && m1[0] - m0[0] >= 256 && m1[1] - m0[1] >= 3);
+            if (ms == 0) {
+                out("LINUX-TEST: info: fork shared "); outn((i64)(m1[0] - m0[0])); out(" pages, "); outn((i64)(m1[1] - m0[1]));
+                out(" copied on write\n");
+            }
+            result("fork copy-on-write (parent and child writes, read() into a shared page)", cp > 0 && w5 == cp && st4 == 0 && cok && pok && stats, 0);
+            SC(SYS_close, a2[0]); SC(SYS_close, a2[1]); SC(SYS_close, b2[0]); SC(SYS_close, b2[1]);
+            SC(SYS_munmap, cb, 1 << 20);
+        }
+
         /* 別のプロセスへの kill：pause で待つ子を SIGTERM で終わらせる（wait4 の状態はシグナル番号） */
         i64 k1 = SC(SYS_fork, 0);
         if (k1 == 0) { for (;;) SC(SYS_pause, 0); }
@@ -704,6 +749,11 @@ void _start_c(void) {
         i32 st3 = -1;
         i64 w4 = SC(SYS_wait4, vc, &st3, 0, 0);
         result("vfork+execve", vc > 0 && w4 == vc && st3 == (9 << 8), 0);
+        /* 共有ライブラリ：動的リンカ・libc.so（署名済み initrd の /lib・/lib64）のページは、2 つ目以降のプロセスでは写さずに共有する */
+        u64 m2[4] = {0, 0, 0, 0};
+        i64 ms3 = SC(0x4B55, m2);
+        out("LINUX-TEST: info: "); outn((i64)m2[2]); out(" pages of signed initrd files mapped shared, "); outn((i64)m2[3]); out(" of them from the page cache\n");
+        result("shared library pages shared between processes", ms3 == 0 && m2[2] > 0 && m2[3] > 0, 0);
         /* execve の失敗はプログラムを変えずに戻る：ないファイル・ELF でないファイル */
         i64 e1 = SC(SYS_execve, "/bin/none", argv2, envp2);
         i64 e2 = SC(SYS_execve, "/srv/www/index.html", argv2, envp2);

@@ -26,6 +26,8 @@ pub struct Src {
     pub off: u64
     pub size: u64
     pub initrd: bool
+    /// 署名済み initrd の中の位置 + 1（initrd の中の範囲か、ファイルサーバが initrd のファイルと答えたもの）。0 は不明
+    pub ro: u64
 }
 
 fn initrd() -> &'static []u8 {
@@ -89,7 +91,7 @@ pub fn open_path(p: &[]u8) -> Option[Src] {
         sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [r.mr(1), 0, 0, 0]);
         return None
     }
-    Some(Src { fsid: r.mr(1), off: 0, size: r.mr(2), initrd: false })
+    Some(Src { fsid: r.mr(1), off: 0, size: r.mr(2), initrd: false, ro: if r.len() >= 5 { r.mr(4) } else { 0 } })
 }
 
 pub fn close(src: &Src) {
@@ -177,12 +179,19 @@ pub fn load(src: &Src, img: &Image, base: u64) -> bool {
             let msz = le64(&h, o + 40)
             let mut p = va & !0xFFF
             while p < va + msz {
-                if !mem.new_page(p, mem.PROT_READ | mem.PROT_WRITE) { return false }
-                // 既にあったページ（前のセグメントと共有するページ）も書けるようにする
-                if mem.protect(p, 4096, mem.PROT_READ | mem.PROT_WRITE) != 0 { return false }
+                // ページ全体がファイルの内容で、署名済み initrd のファイルなら、同じ内容のページを他のプロセスと共有する（書けば COW）
+                if src.ro != 0 && p >= va && p + 4096 <= va + fsz && !mem.present(p) {
+                    if !mem.map_initrd_page(p, mem.PROT_READ | mem.PROT_WRITE, src.ro - 1 + off + (p - va), 4096) { return false }
+                } else {
+                    if !mem.new_page(p, mem.PROT_READ | mem.PROT_WRITE) { return false }
+                    // 既にあったページ（前のセグメントと共有するページ）も書けるようにする
+                    if mem.protect(p, 4096, mem.PROT_READ | mem.PROT_WRITE) != 0 { return false }
+                    let lo = if p > va { p } else { va }
+                    let hi = if p + 4096 < va + fsz { p + 4096 } else { va + fsz }
+                    if lo < hi && !read_app(src, off + (lo - va), lo, hi - lo) { return false }
+                }
                 p += 4096
             }
-            if fsz > 0 && !read_app(src, off, va, fsz) { return false }
         }
         i += 1
     }
@@ -360,7 +369,7 @@ pub fn check(src: &Src) -> Option[Image] {
     Some(img)
 }
 
-pub fn initrd_src(off: u64, len: u64) -> Src { Src { fsid: 0, off: off, size: len, initrd: true } }
+pub fn initrd_src(off: u64, len: u64) -> Src { Src { fsid: 0, off: off, size: len, initrd: true, ro: off + 1 } }
 
 /// 実行のための FD の後始末（O_CLOEXEC）。閉じるのは呼出し側（calls.close）
 pub fn cloexec_fds(out: &mut [64]bool) {
