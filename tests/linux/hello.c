@@ -33,6 +33,7 @@ enum {
     SYS_pause = 34, SYS_pipe2 = 293, SYS_eventfd2 = 290, SYS_socketpair = 53, SYS_poll = 7, SYS_select = 23, SYS_statx = 332,
     SYS_getcwd = 79, SYS_chdir = 80, SYS_getsockname = 51, SYS_umask = 95, SYS_getresuid = 118, SYS_sysinfo = 99,
     SYS_pwrite64 = 18, SYS_fsync = 74, SYS_ftruncate = 77, SYS_rename = 82, SYS_mkdir = 83, SYS_rmdir = 84, SYS_unlink = 87,
+    SYS_vfork = 58, SYS_execve = 59, SYS_wait4 = 61, SYS_getppid = 110,
 };
 #define AT_FDCWD (-100)
 #define EAGAIN 11
@@ -568,7 +569,76 @@ void _start_c(void) {
 
     /* 対象外の syscall：ENOSYS（Kura では監査ログにも記録される） */
     result("unknown syscall", SC(999, 0) == -ENOSYS, 0);
-    if (on_kura) result("fork", SC(SYS_fork, 0) == -ENOSYS, "fork is not provided (attack surface)");
+
+    /* ---- fork・wait4・kill・execve・vfork（FR-25） ---- */
+    {
+        /* fork：子は自分の写しのメモリを書き換え（親には見えない）、パイプで pid と親の pid を送って 7 で終わる */
+        static volatile int var = 1;
+        i32 pf[2];
+        SC(SYS_pipe2, pf, 0);
+        i64 pid = SC(SYS_fork, 0);
+        if (pid == 0) {
+            var = 2;
+            SC(SYS_close, pf[0]);
+            i64 v[3] = {SC(SYS_getpid, 0), SC(SYS_getppid, 0), var};
+            SC(SYS_write, pf[1], v, sizeof v);
+            SC(SYS_exit_group, 7);
+        }
+        SC(SYS_close, pf[1]);
+        i64 got[3] = {0, 0, 0};
+        u64 have = 0;
+        while (have < sizeof got) { i64 r1 = SC(SYS_read, pf[0], (char *)got + have, sizeof got - have); if (r1 <= 0) break; have += r1; }
+        i32 status = -1;
+        i64 w = SC(SYS_wait4, pid, &status, 0, 0);
+        i64 eof = SC(SYS_read, pf[0], got, 1);
+        SC(SYS_close, pf[0]);
+        result("fork+wait4+pipe", pid > 0 && w == pid && status == (7 << 8) && have == sizeof got && got[0] == pid && got[1] == SC(SYS_getpid, 0)
+               && got[2] == 2 && var == 1 && eof == 0, 0);
+        result("wait4 without children", SC(SYS_wait4, -1, &status, 1 /* WNOHANG */, 0) == -10 /* ECHILD */, 0);
+
+        /* 別のプロセスへの kill：pause で待つ子を SIGTERM で終わらせる（wait4 の状態はシグナル番号） */
+        i64 k1 = SC(SYS_fork, 0);
+        if (k1 == 0) { for (;;) SC(SYS_pause, 0); }
+        struct timespec ms = {0, 20000000};
+        SC(SYS_nanosleep, &ms, 0);
+        i64 kr = SC(SYS_kill, k1, 15);
+        status = -1;
+        i64 w2 = SC(SYS_wait4, -1, &status, 0, 0);
+        result("kill another process+wait4 (signaled)", k1 > 0 && kr == 0 && w2 == k1 && status == 15, 0);
+    }
+    if (on_kura) {
+        /* execve：fork した子で、動的リンクのプログラム（musl・glibc。動的リンカと libc.so は /lib・/lib64）を起動する。
+         * 引数と環境変数を渡し、終了コード（引数の数）を wait4 で受け取る */
+        static const char *progs[2] = {"/bin/dyn-musl", "/bin/dyn-glibc"};
+        static const char *codes[2] = {"5", "6"};
+        for (int i = 0; i < 2; i++) {
+            const char *argv[3] = {progs[i], codes[i], 0};
+            const char *envp[3] = {"KURA_EXEC=yes", "PATH=/bin", 0};
+            i64 c = SC(SYS_fork, 0);
+            if (c == 0) {
+                SC(SYS_execve, progs[i], argv, envp);
+                SC(SYS_exit_group, 100);
+            }
+            i32 st2 = -1;
+            i64 w3 = SC(SYS_wait4, c, &st2, 0, 0);
+            result(i == 0 ? "fork+execve (musl, dynamically linked)" : "fork+execve (glibc, dynamically linked)", c > 0 && w3 == c && st2 == ((5 + i) << 8), 0);
+        }
+        /* vfork：子が execve するまで親は止まる。子は親のメモリを写して動く */
+        const char *argv2[3] = {"/bin/dyn-musl", "9", 0};
+        const char *envp2[2] = {"KURA_EXEC=yes", 0};
+        i64 vc = SC(SYS_vfork, 0);
+        if (vc == 0) {
+            SC(SYS_execve, "/bin/dyn-musl", argv2, envp2);
+            SC(SYS_exit_group, 100);
+        }
+        i32 st3 = -1;
+        i64 w4 = SC(SYS_wait4, vc, &st3, 0, 0);
+        result("vfork+execve", vc > 0 && w4 == vc && st3 == (9 << 8), 0);
+        /* execve の失敗はプログラムを変えずに戻る：ないファイル・ELF でないファイル */
+        i64 e1 = SC(SYS_execve, "/bin/none", argv2, envp2);
+        i64 e2 = SC(SYS_execve, "/srv/www/index.html", argv2, envp2);
+        result("execve errors (ENOENT, ENOEXEC)", e1 == -ENOENT && e2 == -8, 0);
+    }
 
     out("LINUX-TEST: done, "); outn(fails); out(" failure(s)\n");
     SC(SYS_exit_group, fails ? 1 : 0);

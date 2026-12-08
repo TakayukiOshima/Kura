@@ -1,6 +1,7 @@
 //! Linux の syscall の実装（詳細設計書 9.3、FR-25）。ファイルはファイルサーバ、ソケットはネットワークサーバ、乱数は鍵管理サーバへの
 //! IPC に変換する。epoll と io_uring（読み書き・accept・送受信・NOP・CLOSE）は互換レイヤの中で処理する。
-//! 対象外の syscall と io_uring の操作は ENOSYS を返し、監査サーバに記録する。fork・execve・ptrace は攻撃面を減らすため提供しない。
+//! 対象外の syscall と io_uring の操作は ENOSYS を返し、監査サーバに記録する。ptrace は攻撃面を減らすため提供しない。
+//! fork・vfork・execve・wait4 は proc（1 つの互換レイヤが複数のプロセスを扱う）と exec（ELF・動的リンカの読込み）で扱う。
 
 use kura_linux.k
 use kura_linux.mem
@@ -9,6 +10,7 @@ use kura_linux.st.{Fd, fd, F_NONE, F_CONSOLE, F_FILE, F_DIR, F_SOCK, F_LISTEN, F
 use kura_linux.sig
 use kura_linux.ring
 use kura_linux.exec
+use kura_linux.proc
 use kura_libos.{io, sys, inv, server}
 use kura_abi
 
@@ -55,7 +57,7 @@ pub const EDESTADDRREQ: i64 = 89
 pub const E2BIG: i64 = 7
 pub const ENOEXEC: i64 = 8
 
-pub const PID: u64 = 1000
+pub const PID: u64 = proc.PID0
 
 /// syscall の結果
 pub enum Res {
@@ -429,12 +431,23 @@ fn stream_send(id: u64, src: u64, n: u64) -> i64 {
 // ---------------- ファイル記述子の操作 ----------------
 
 fn shared(i: u64) -> bool {
-    // 同じ資源を指す他の記述子があるか（dup）
+    // 同じ資源を指す他の記述子があるか（dup と、fork で写した他のプロセスの記述子）
     let f = *fd(i)
-    let mut j: u64 = 0
-    while j < st.NFD as u64 {
-        if j != i && fd(j).kind == f.kind && fd(j).id == f.id && f.kind != F_CONSOLE { return true }
-        j += 1
+    if f.kind == F_CONSOLE { return false }
+    let me = proc.cur()
+    let mut q: u64 = 0
+    while q < proc.NPROC as u64 {
+        if proc.live(q) {
+            let mut j: u64 = 0
+            while j < st.NFD as u64 {
+                if q != me || j != i {
+                    let g = proc.fd_of(q, j)
+                    if g.kind == f.kind && g.id == f.id { return true }
+                }
+                j += 1
+            }
+        }
+        q += 1
     }
     false
 }
@@ -516,7 +529,12 @@ fn write(i: i64, buf: u64, n: u64) -> i64 {
     let f = fd(i as u64)
     match f.kind {
         F_CONSOLE => {
-            io.put_bytes(mem.bytes(buf, n))
+            let mut d: u64 = 0
+            while d < n {
+                let c = if n - d > mem.CHUNK { mem.CHUNK } else { n - d }
+                io.put_bytes(mem.bytes(buf + d, c))
+                d += c
+            }
             n as i64
         }
         F_STREAM => if f.closed_wr { -EPIPE } else { stream_send(f.id, buf, n) }
@@ -914,37 +932,58 @@ fn uring_enter(i: i64, to_submit: u64) -> i64 {
 
 // ---------------- スレッド ----------------
 
-/// 新しい Linux のスレッド（外部 ABI）を作る。regs は rip から FS ベースまでの 18 個（invoke の REG_ORDER）
-pub fn spawn_thread(idx: u64, regs: &[18]u64) -> bool {
-    let tcb = k.make(kura_abi.OBJ_TCB, 0)
-    let ib = k.make(kura_abi.OBJ_FRAME, 12)
-    let fe = k.slot()
-    if tcb == 0 || ib == 0 || fe == 0 { return false }
-    // フォールト（syscall）の宛先：互換レイヤの Endpoint を badge = スレッド番号 + 1 で
-    if inv.mint(k.CN, fe, k.CN, crate_ep(), kura_abi.R_WRITE, idx + 1) != kura_abi.OK { return false }
-    if inv.tcb_configure(tcb, fe, 0, k.CN, k.VS, ib) != kura_abi.OK { return false }
+/// 新しい Linux のスレッド（外部 ABI）を今のプロセスに作る。regs は rip から FS ベースまでの 18 個（invoke の REG_ORDER）。
+/// スレッドの番号 idx のカーネルのオブジェクト（TCB・IPC バッファ・SchedContext・フォールトの宛先）は前のものを使い回す
+pub fn spawn_thread(idx: u64, regs: &[18]u64, tid: u64) -> bool {
+    let th0 = *st.thr(idx)
     let core = server.info().core
-    inv.tcb_set_priority(tcb, server.S_TCB, 100, 100)
-    if core != 0 { inv.tcb_set_affinity(tcb, core) }
+    let mut tcb = th0.tcb
+    let mut ib = th0.ib
+    let mut fe = th0.fe
+    if tcb == 0 {
+        tcb = k.make(kura_abi.OBJ_TCB, 0)
+        ib = k.make(kura_abi.OBJ_FRAME, 12)
+        fe = k.slot()
+        if tcb == 0 || ib == 0 || fe == 0 { return false }
+        // フォールト（syscall）の宛先：互換レイヤの Endpoint を badge = スレッド番号 + 1 で
+        if inv.mint(k.CN, fe, k.CN, crate_ep(), kura_abi.R_WRITE, idx + 1) != kura_abi.OK { return false }
+        if inv.tcb_configure(tcb, fe, 0, k.CN, proc.p(proc.cur()).vs, ib) != kura_abi.OK { return false }
+        inv.tcb_set_priority(tcb, server.S_TCB, 100, 100)
+        if core != 0 { inv.tcb_set_affinity(tcb, core) }
+        let sc = k.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
+        if sc == 0 { return false }
+        inv.sc_configure(sc, server.S_SCHED_CONTROLS + core, 8_000_000, 10_000_000)
+        inv.sc_bind(sc, tcb)
+        let t = st.thr(idx)
+        t.tcb = tcb
+        t.ib = ib
+        t.fe = fe
+        t.sc = sc
+    } else if inv.tcb_configure(tcb, fe, 0, k.CN, proc.p(proc.cur()).vs, ib) != kura_abi.OK {
+        return false
+    }
     sys.call(tcb, kura_abi.L_TCB_SET_FOREIGN_ABI, 1, [1, 0, 0, 0])
-    let sc = k.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
-    if sc == 0 { return false }
-    inv.sc_configure(sc, server.S_SCHED_CONTROLS + core, 8_000_000, 10_000_000)
-    inv.sc_bind(sc, tcb)
+    let t = st.thr(idx)
+    t.tid = tid
+    t.clear_tid = 0
+    t.fs = regs[17]
+    t.proc = proc.cur()
+    t.pending = 0
+    t.kicked = false
+    t.si_code = 0
+    t.si_addr = 0
     // WriteRegisters：MR0 = 再開、MR1〜18 = レジスタ
     let mut i: u64 = 0
     while i < 18 {
         sys.crate_ipcbuf_set(i + 1, regs[i as usize])
         i += 1
     }
-    let r = sys.call(tcb, kura_abi.L_TCB_WRITE_REGISTERS, 19, [1, regs[0], regs[1], regs[2]])
-    if r.err() != kura_abi.OK { return false }
-    let t = st.thr(idx)
     t.alive = true
-    t.tcb = tcb
-    t.tid = PID + idx
-    t.clear_tid = 0
-    t.fs = regs[17]
+    let r = sys.call(tcb, kura_abi.L_TCB_WRITE_REGISTERS, 19, [1, regs[0], regs[1], regs[2]])
+    if r.err() != kura_abi.OK {
+        st.thr(idx).alive = false
+        return false
+    }
     true
 }
 
@@ -954,39 +993,122 @@ pub fn crate_ep() -> u64 {
     unsafe { EP_SLOT }
 }
 
-fn clone(t: u64, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
-    // スレッドの作成（CLONE_VM | CLONE_THREAD）だけを扱う。プロセスの複製は提供しない
-    if flags & 0x100 == 0 || flags & 0x10000 == 0 {
-        audit_unsupported(56)
-        return -ENOSYS
-    }
-    let mut idx: u64 = 1
+fn free_thread() -> Option[u64] {
+    let mut idx: u64 = 0
     while idx < st.NTHR as u64 && st.thr(idx).alive { idx += 1 }
-    if idx == st.NTHR as u64 { return -11 }
-    // 親のレジスタを読み、RAX = 0・新しいスタック・TLS にして子を始める
+    if idx == st.NTHR as u64 { None } else { Some(idx) }
+}
+
+fn regs_of(t: u64) -> Option[[18]u64] {
     let r = sys.call(st.thr(t).tcb, kura_abi.L_TCB_READ_REGISTERS, 1, [18, 0, 0, 0])
-    if r.err() != kura_abi.OK { return -ENOMEM }
+    if r.err() != kura_abi.OK { return None }
     let mut regs: [18]u64 = [0; 18]
     let mut i: u64 = 0
     while i < 18 { regs[i as usize] = r.mr(i); i += 1 }
+    Some(regs)
+}
+
+/// clone：CLONE_THREAD ならスレッド（CLONE_VM が必要）、そうでなければ新しいプロセス（fork）
+fn clone(t: u64, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> Res {
+    if flags & 0x10000 == 0 { return fork(t, flags, newsp, ptid, ctid, tls) }
+    if flags & 0x100 == 0 { return Res.Done(-EINVAL) }
+    let idx = match free_thread() { Some(i) => i, None => return Res.Done(-EAGAIN) }
+    // 親のレジスタを読み、RAX = 0・新しいスタック・TLS にして子を始める
+    let mut regs = match regs_of(t) { Some(r) => r, None => return Res.Done(-ENOMEM) }
     regs[8] = 0
     if newsp != 0 { regs[1] = newsp }
     regs[17] = if flags & 0x80000 != 0 { tls } else { st.thr(t).fs }
-    let tid = PID + idx
+    let tid = proc.new_id()
     if flags & 0x100000 != 0 && mem.ok(ptid, 4, true) { mem.w32(ptid, tid as u32) }
     if flags & 0x0100_0000 != 0 && mem.ok(ctid, 4, true) { mem.w32(ctid, tid as u32) }
-    if !spawn_thread(idx, &regs) { return -ENOMEM }
+    st.thr(idx).sigmask = st.thr(t).sigmask
+    if !spawn_thread(idx, &regs, tid) { return Res.Done(-ENOMEM) }
     if flags & 0x0020_0000 != 0 { st.thr(idx).clear_tid = ctid }
-    tid as i64
+    Res.Done(tid as i64)
 }
 
-/// futex を待つスレッドを最大 n 個起こす
+/// fork・vfork・clone（CLONE_THREAD なし）：今のプロセスを写した子プロセスを作る。子は自分の VSpace を持ち、
+/// ページはすべて写す（書込み時の複製はしない）。記述子の表・ハンドラ・作業ディレクトリ・マスクを受け継ぎ、パイプ・ソケット・ファイルは
+/// 親と同じものを指す（io_uring は受け継がない）。CLONE_VM（vfork・posix_spawn）でもメモリは写し、CLONE_VFORK なら
+/// 子が execve か終了するまで親を待たせる
+fn fork(t: u64, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> Res {
+    let me = proc.cur()
+    let c = match proc.alloc() { Some(c) => c, None => return Res.Done(-EAGAIN) }
+    let idx = match free_thread() { Some(i) => i, None => return Res.Done(-EAGAIN) }
+    let mut regs = match regs_of(t) { Some(r) => r, None => return Res.Done(-ENOMEM) }
+    if proc.p(c).vs == 0 {
+        let vs = k.make(kura_abi.OBJ_VSPACE, 0)
+        if vs == 0 { return Res.Done(-ENOMEM) }
+        proc.p(c).vs = vs
+    }
+    let vs = proc.p(c).vs
+    proc.save_into(c)
+    let pid = proc.new_id()
+    let q = proc.p(c)
+    q.used = true
+    q.zombie = false
+    q.pid = pid
+    q.parent = me
+    q.status = 0
+    q.vfork_parent = 0
+    // 子には保留中のシグナルと alarm を引き継がない
+    q.pending = 0
+    q.alarm_at = 0
+    q.alarm_interval = 0
+    let mut j: usize = 0
+    while j < st.NFD {
+        let g = q.fds[j]
+        if g.kind == F_PIPE { pipe_ref(&g, 1) }
+        if g.kind == F_URING { q.fds[j] = st.none_fd() }
+        j += 1
+    }
+    if !mem.copy_to(c, vs) {
+        destroy(c)
+        return Res.Done(-ENOMEM)
+    }
+    regs[8] = 0
+    if newsp != 0 { regs[1] = newsp }
+    regs[17] = if flags & 0x80000 != 0 { tls } else { st.thr(t).fs }
+    let mask = st.thr(t).sigmask
+    proc.switch_to(c)
+    if flags & 0x0100_0000 != 0 && mem.ok(ctid, 4, true) { mem.w32(ctid, pid as u32) }
+    st.thr(idx).sigmask = mask
+    let ok = spawn_thread(idx, &regs, pid)
+    if ok && flags & 0x0020_0000 != 0 { st.thr(idx).clear_tid = ctid }
+    proc.switch_to(me)
+    if !ok {
+        destroy(c)
+        return Res.Done(-ENOMEM)
+    }
+    if flags & 0x100000 != 0 && mem.ok(ptid, 4, true) { mem.w32(ptid, pid as u32) }
+    if flags & 0x4000 != 0 {
+        proc.p(c).vfork_parent = t + 1
+        return Res.Defer(st.P_VFORK, 0, [c, pid, 0, 0, 0, 0])
+    }
+    Res.Done(pid as i64)
+}
+
+/// 作りかけの子プロセス c を片付ける（記述子を閉じ、ページを外す。VSpace は次に使い回す）
+fn destroy(c: u64) {
+    let me = proc.cur()
+    proc.switch_to(c)
+    let mut j: u64 = 0
+    while j < st.NFD as u64 {
+        if fd(j).kind != F_NONE { close(j as i64); }
+        j += 1
+    }
+    mem.unmap_all()
+    proc.switch_to(me)
+    proc.p(c).used = false
+}
+
+/// futex を待つ（今のプロセスの）スレッドを最大 n 個起こす
 pub fn futex_wake(addr: u64, n: u64) -> i64 {
     let mut woke: u64 = 0
     let mut i: usize = 0
     while i < st.NPEND && woke < n {
         let p = st.pend(i)
-        if p.kind == st.P_FUTEX && p.a[0] == addr {
+        if p.kind == st.P_FUTEX && p.a[0] == addr && st.thr(p.thread).proc == proc.cur() {
             sys.reply(p.reply, 0, 1, [0, 0, 0, 0])
             free_reply(p.reply)
             p.kind = st.P_NONE
@@ -1007,40 +1129,142 @@ pub fn thread_exit(t: u64) {
     th.alive = false
 }
 
-pub fn exit_group(code: u64) {
-    io.flush()
+/// 今のプロセスを終了コード code で終える（exit・exit_group）
+pub fn exit_group(code: u64) { terminate((code & 0xFF) << 8, code & 0xFF) }
+
+/// 今のプロセスをシグナル s で終える（wait4 にはシグナル番号、表示する終了コードは 128 + s）
+pub fn die(s: u64) { terminate(s & 0x7F, 128 + s) }
+
+/// スレッド i（プロセス me のもの、または me == NPROC ならすべて）を止め、その待ちを捨てる
+fn stop_threads(me: u64) {
     let mut i: u64 = 0
     while i < st.NTHR as u64 {
-        if st.thr(i).alive {
+        if st.thr(i).alive && (me == proc.NPROC as u64 || st.thr(i).proc == me) {
             inv.tcb_suspend(st.thr(i).tcb)
             st.thr(i).alive = false
         }
         i += 1
     }
-    // SAFETY: 互換レイヤは単一スレッド
-    unsafe {
-        st.EXITED = true
-        st.EXIT_CODE = code
+    let mut j: usize = 0
+    while j < st.NPEND {
+        let q = *st.pend(j)
+        if q.kind != st.P_NONE && (me == proc.NPROC as u64 || st.thr(q.thread).proc == me) {
+            st.pend(j).kind = st.P_NONE
+            free_reply(q.reply)
+        }
+        j += 1
     }
-    io.puts("linux: ")
-    io.put_bytes(app_name())
-    io.puts(" exited with status ")
-    io.dec(code)
-    io.puts(" (")
-    // SAFETY: 同上
-    io.dec(unsafe { st.UNSUPPORTED })
-    io.puts(" unsupported syscall(s) logged to audit; shared ring: ")
-    // SAFETY: 同上
-    unsafe {
-        io.dec(ring.ATTACHED)
-        io.puts(" connection(s), ")
-        io.dec(ring.BYTES_IN)
-        io.puts(" bytes in, ")
-        io.dec(ring.BYTES_OUT)
-        io.puts(" bytes out, ")
-        io.dec(ring.KICKS)
+}
+
+fn terminate(wstatus: u64, code: u64) {
+    io.flush()
+    let me = proc.cur()
+    if me == 0 {
+        // 最初のプロセス（アプリ）が終われば、互換レイヤの仕事は終わり：残りのプロセスも止める
+        stop_threads(proc.NPROC as u64)
+        let mut c: u64 = 1
+        while c < proc.NPROC as u64 { if proc.live(c) { proc.p(c).zombie = true }; c += 1 }
+        // SAFETY: 互換レイヤは単一スレッド
+        unsafe {
+            st.EXITED = true
+            st.EXIT_CODE = code
+        }
+        io.puts("linux: ")
+        io.put_bytes(app_name())
+        io.puts(" exited with status ")
+        io.dec(code)
+        io.puts(" (")
+        // SAFETY: 同上
+        io.dec(unsafe { st.UNSUPPORTED })
+        io.puts(" unsupported syscall(s) logged to audit; shared ring: ")
+        // SAFETY: 同上
+        unsafe {
+            io.dec(ring.ATTACHED)
+            io.puts(" connection(s), ")
+            io.dec(ring.BYTES_IN)
+            io.puts(" bytes in, ")
+            io.dec(ring.BYTES_OUT)
+            io.puts(" bytes out, ")
+            io.dec(ring.KICKS)
+        }
+        io.puts(" notification(s))\n")
+        return
     }
-    io.puts(" notification(s))\n")
+    stop_threads(me)
+    let mut j: u64 = 0
+    while j < st.NFD as u64 {
+        if fd(j).kind != F_NONE { close(j as i64); }
+        j += 1
+    }
+    mem.unmap_all()
+    let q = proc.p(me)
+    q.zombie = true
+    q.status = wstatus
+    q.vfork_parent = 0
+    // 子は最初のプロセスに引き取らせる
+    let mut c: u64 = 1
+    while c < proc.NPROC as u64 {
+        if proc.p(c).used && proc.p(c).parent == me && c != me { proc.p(c).parent = 0 }
+        c += 1
+    }
+    // 親に SIGCHLD。親が SIGCHLD を無視（SIG_IGN）していれば待たれないので、すぐに片付ける（Linux と同じ）
+    let par = q.parent
+    if proc.handler_of(par, 17) == 1 { q.used = false } else { *proc.pending(par) |= sig.bit(17) }
+}
+
+/// kill：pid > 0 はそのプロセス、0 は全プロセス、-1 は自分以外の全プロセス、それより小さい値は全プロセス
+fn kill(pid: i64, s: u64) -> i64 {
+    let me = proc.cur()
+    let mut found = false
+    let mut c: u64 = 0
+    while c < proc.NPROC as u64 {
+        if proc.live(c) {
+            let hit = if pid > 0 { proc.p(c).pid == pid as u64 } else { pid != -1 || c != me }
+            if hit {
+                found = true
+                if s != 0 { *proc.pending(c) |= sig.bit(s) }
+            }
+        }
+        c += 1
+    }
+    if found { 0 } else { -ESRCH }
+}
+
+/// wait4 の本体：終わった子があれば状態を書いて片付け、その pid を返す。待つなら None
+fn wait_scan(pid: i64, wstatus: u64, options: u64, rusage: u64) -> Option[i64] {
+    let me = proc.cur()
+    let mut any = false
+    let mut c: u64 = 1
+    while c < proc.NPROC as u64 {
+        let q = proc.p(c)
+        if q.used && q.parent == me && c != me && (pid <= 0 || q.pid == pid as u64) {
+            any = true
+            if q.zombie {
+                if wstatus != 0 {
+                    if !mem.ok(wstatus, 4, true) { return Some(-EFAULT) }
+                    mem.w32(wstatus, q.status as u32)
+                }
+                if rusage != 0 && mem.ok(rusage, 144, true) {
+                    let mut z: u64 = 0
+                    while z < 144 { mem.w64(rusage + z, 0); z += 8 }
+                }
+                q.used = false
+                return Some(q.pid as i64)
+            }
+        }
+        c += 1
+    }
+    if !any { return Some(-ECHILD) }
+    // WNOHANG
+    if options & 1 != 0 { return Some(0) }
+    None
+}
+
+fn wait4(pid: i64, wstatus: u64, options: u64, rusage: u64) -> Res {
+    match wait_scan(pid, wstatus, options, rusage) {
+        Some(v) => Res.Done(v)
+        None => Res.Defer(st.P_WAIT, 0, [pid as u64, wstatus, options, rusage, 0, 0])
+    }
 }
 
 /// アプリに見せる uid・gid（root ではない）
@@ -1274,9 +1498,9 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             let d = rel_deadline(a[2])
             return Res.Defer(st.P_SLEEP, if d == 0 { sys.time_ns() + 1 } else { d }, a)
         }
-        39 => PID as i64
+        39 => proc.p(proc.cur()).pid as i64
         186 => st.thr(t).tid as i64
-        110 => 1
+        110 => if proc.cur() == 0 { 1 } else { proc.p(proc.p(proc.cur()).parent).pid as i64 }
         // getuid・getgid・geteuid・getegid：アプリは root ではない（Kura に特権のユーザはなく、権限は capability だけ）。
         // root と答えると nginx などは setuid で権限を下ろそうとし、/etc/passwd を探して失敗する
         102 | 104 | 107 | 108 => APP_UID as i64
@@ -1499,12 +1723,15 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         55 => {
             if mem.ok(a[3], 4, true) && mem.ok(a[4], 4, true) { mem.w32(a[3], 0); mem.w32(a[4], 4); 0 } else { -EFAULT }
         }
-        56 => clone(t, a[0], a[1], a[2], a[3], a[4])
+        56 => return clone(t, a[0], a[1], a[2], a[3], a[4])
+        // fork・vfork（vfork も写す。子が execve か終了するまで親を待たせる）
+        57 => return fork(t, 17, 0, 0, 0, 0)
+        58 => return fork(t, 0x4000 | 0x100 | 17, 0, 0, 0, 0)
         60 => {
             thread_exit(t)
             let mut any = false
             let mut i: u64 = 0
-            while i < st.NTHR as u64 { if st.thr(i).alive { any = true }; i += 1 }
+            while i < st.NTHR as u64 { if st.thr(i).alive && st.thr(i).proc == proc.cur() { any = true }; i += 1 }
             if !any { exit_group(a[0] & 0xFF) }
             return Res.Gone
         }
@@ -1512,7 +1739,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             exit_group(a[0] & 0xFF)
             return Res.Gone
         }
-        61 => -ECHILD
+        61 => return wait4(a[0] as i64, a[1], a[2], a[3])
         59 => return execve(t, a[0], a[1], a[2])
         63 => {
             if !mem.ok(a[0], 390, true) { -EFAULT } else {
@@ -1627,21 +1854,19 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             return Res.Defer(st.P_PAUSE, 0, b)
         }
         62 => {
-            // kill：このプロセス（PID・0・-1）だけ
-            let pid = a[0] as i64
-            if a[1] > 64 { -EINVAL } else if pid != PID as i64 && pid != 0 && pid != -1 { -ESRCH } else {
-                // SAFETY: 互換レイヤは単一スレッド
-                if a[1] != 0 { unsafe { st.PROC_PENDING |= sig.bit(a[1]) } }
-                0
-            }
+            // kill：pid > 0 はそのプロセス、0 と負は互換レイヤの全プロセス（1 つのプロセスグループ。-1 は自分を除く）
+            if a[1] > 64 { -EINVAL } else { kill(a[0] as i64, a[1]) }
         }
         200 | 234 => {
             // tkill（tid、sig）・tgkill（tgid、tid、sig）
             let (tid, s) = if nr == 200 { (a[0], a[1]) } else { (a[1], a[2]) }
-            if s > 64 || (nr == 234 && a[0] != PID) { if s > 64 { -EINVAL } else { -ESRCH } } else {
+            if s > 64 { -EINVAL } else {
                 let mut found: u64 = st.NTHR as u64
                 let mut i: u64 = 0
-                while i < st.NTHR as u64 { if st.thr(i).alive && st.thr(i).tid == tid { found = i }; i += 1 }
+                while i < st.NTHR as u64 {
+                    if st.thr(i).alive && st.thr(i).tid == tid && (nr == 200 || proc.p(st.thr(i).proc).pid == a[0]) { found = i }
+                    i += 1
+                }
                 if found == st.NTHR as u64 { -ESRCH } else { if s != 0 { st.thr(found).pending |= sig.bit(s) }; 0 }
             }
         }
@@ -1877,7 +2102,9 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         115 => 0
         116 => -EPERM
         109 => 0
-        111 | 112 | 121 | 124 => PID as i64
+        // getpgrp・getpgid・getsid：全プロセスで 1 つのグループ（最初のプロセス）。setsid は自分の番号
+        111 | 121 | 124 => PID as i64
+        112 => proc.p(proc.cur()).pid as i64
         95 => {
             // SAFETY: 互換レイヤは単一スレッド
             unsafe { let o = st.UMASK; st.UMASK = a[0] & 0o777; o as i64 }
@@ -2131,7 +2358,7 @@ fn execve(t: u64, path: u64, argv: u64, envp: u64) -> Res {
     let mut j: usize = 0
     while j < st.NPEND {
         let q = *st.pend(j)
-        if q.kind != st.P_NONE && q.thread != t {
+        if q.kind != st.P_NONE && q.thread != t && st.thr(q.thread).proc == proc.cur() {
             st.pend(j).kind = st.P_NONE
             free_reply(q.reply)
         }
@@ -2139,7 +2366,7 @@ fn execve(t: u64, path: u64, argv: u64, envp: u64) -> Res {
     }
     let mut i: u64 = 0
     while i < st.NTHR as u64 {
-        if i != t && st.thr(i).alive {
+        if i != t && st.thr(i).alive && st.thr(i).proc == proc.cur() {
             inv.tcb_suspend(st.thr(i).tcb)
             st.thr(i).alive = false
         }
@@ -2153,6 +2380,8 @@ fn execve(t: u64, path: u64, argv: u64, envp: u64) -> Res {
     while sgn <= 64 { if st.sa(sgn).handler > 1 { *st.sa(sgn) = st.SigAct { handler: 0, flags: 0, mask: 0, restorer: 0 } }; sgn += 1 }
     let mut u: u64 = 0
     while u < 4 { st.ur(u).used = false; u += 1 }
+    // vfork の親はここで再開してよい（子はもう親のメモリを使わない）
+    proc.p(proc.cur()).vfork_parent = 0
     mem.unmap_all()
     let started = exec.start(&src, &img)
     exec.close(&src)
@@ -2167,14 +2396,14 @@ fn execve(t: u64, path: u64, argv: u64, envp: u64) -> Res {
             sys.crate_ipcbuf_set(1, entry)
             sys.crate_ipcbuf_set(2, sp)
             if sys.call(th.tcb, kura_abi.L_TCB_WRITE_REGISTERS, 19, [0, entry, sp, 0]).err() != kura_abi.OK {
-                exit_group(128 + sig.SIGSEGV)
+                die(sig.SIGSEGV)
                 return Res.Gone
             }
             Res.Done(0)
         }
         None => {
             k.log("execve: cannot load the new program; terminating")
-            exit_group(128 + sig.SIGSEGV)
+            die(sig.SIGSEGV)
             Res.Gone
         }
     }
@@ -2245,6 +2474,8 @@ pub fn retry(p: &st.Pend, now: u64) -> Option[i64] {
             if c != 0 { Some(select_scan(n, p.a[1], p.a[2], p.a[3], true)) } else if p.deadline != 0 && now >= p.deadline { select_scan(n, p.a[1], p.a[2], p.a[3], true); Some(0) } else { None }
         }
         st.P_PAUSE => None
+        st.P_WAIT => wait_scan(p.a[0] as i64, p.a[1], p.a[2], p.a[3])
+        st.P_VFORK => if !proc.p(p.a[0]).used || proc.p(p.a[0]).vfork_parent == 0 { Some(p.a[1] as i64) } else { None }
         st.P_CONNECT => {
             let i = p.a[0] as i64
             if !st.valid(i) { return Some(-EBADF) }

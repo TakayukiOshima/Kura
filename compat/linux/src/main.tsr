@@ -10,6 +10,7 @@ use kura_linux.calls
 use kura_linux.calls.Res
 use kura_linux.sig
 use kura_linux.exec
+use kura_linux.proc
 use kura_libos.{io, sys, inv, server, rt}
 use kura_abi
 use kura_abi.boot
@@ -72,7 +73,7 @@ fn finish(t: u64, reply: u64, v: i64, syscall: bool, first: u64) {
         let act = sig.action(s)
         if act == sig.ACT_IGNORE { s = 0; continue }
         if act == sig.ACT_TERM {
-            calls.exit_group(128 + s)
+            calls.die(s)
             calls.free_reply(reply)
             return
         }
@@ -83,7 +84,7 @@ fn finish(t: u64, reply: u64, v: i64, syscall: bool, first: u64) {
                 let saved = st.thr(t).sigmask
                 if !sig.build_frame(t, s, &mut g, saved) || !set_regs(t, &g) {
                     k.log("cannot deliver a signal (no SA_RESTORER or bad stack); terminating")
-                    calls.exit_group(128 + sig.SIGSEGV)
+                    calls.die(sig.SIGSEGV)
                     calls.free_reply(reply)
                     return
                 }
@@ -117,17 +118,26 @@ fn fault_signal(t: u64, label: u64, addr: u64, err: u64, rip: u64, reply: u64) -
 
 /// 待ちの要求を進め（期限・ソケットの状態・futex）、シグナルが来たものは EINTR で終え、alarm を鳴らす
 fn continue_loop(now: u64) {
-    // SAFETY: 互換レイヤは単一スレッド
-    unsafe {
-        if st.ALARM_AT != 0 && now >= st.ALARM_AT {
-            st.PROC_PENDING |= sig.bit(sig.SIGALRM)
-            st.ALARM_AT = if st.ALARM_INTERVAL != 0 { now + st.ALARM_INTERVAL } else { 0 }
+    let mut c: u64 = 0
+    while c < proc.NPROC as u64 {
+        if proc.live(c) {
+            proc.switch_to(c)
+            // SAFETY: 互換レイヤは単一スレッド
+            unsafe {
+                if st.ALARM_AT != 0 && now >= st.ALARM_AT {
+                    st.PROC_PENDING |= sig.bit(sig.SIGALRM)
+                    st.ALARM_AT = if st.ALARM_INTERVAL != 0 { now + st.ALARM_INTERVAL } else { 0 }
+                }
+            }
         }
+        c += 1
     }
     let mut j: usize = 0
     while j < st.NPEND {
         let p = *st.pend(j)
-        if p.kind != st.P_NONE {
+        // 待ちはそのスレッドのプロセスの状態（記述子・メモリ・シグナル）で進める
+        if p.kind != st.P_NONE { proc.switch_to(st.thr(p.thread).proc) }
+        if st.pend(j).kind != st.P_NONE {
             match calls.retry(&p, now) {
                 Some(v) => {
                     st.pend(j).kind = st.P_NONE
@@ -162,6 +172,7 @@ fn kick_running() {
     while t < st.NTHR as u64 {
         let th = *st.thr(t)
         if th.alive && !th.kicked && !waiting(t) {
+            proc.switch_to(th.proc)
             let s = sig.deliverable(t)
             if s != 0 {
                 if sig.action(s) == sig.ACT_IGNORE { sig.take(t, s) } else {
@@ -195,8 +206,7 @@ fn service_queries() {
         if s == 0 || s > 64 { sys.reply(server.S_REPLY, 0, 1, [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0]); }
         else if x { sys.reply(server.S_REPLY, 0, 1, [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]); }
         else {
-            // SAFETY: 同上
-            unsafe { st.PROC_PENDING |= sig.bit(s) }
+            *proc.pending(0) |= sig.bit(s)
             sys.reply(server.S_REPLY, 0, 1, [kura_abi.OK, 0, 0, 0]);
         }
     } else if q.err() == kura_abi.OK {
@@ -219,6 +229,7 @@ extern "C" fn _start(info: u64) -> ! {
     st.alloc_fd(con)
     st.alloc_fd(con)
     // 自分の Endpoint（アプリのスレッドの syscall を受ける）と Reply の置き場
+    proc.init()
     let ep = k.make(kura_abi.OBJ_ENDPOINT, 0)
     // SAFETY: 起動時に一度だけ書く
     unsafe { calls.EP_SLOT = ep }
@@ -248,7 +259,7 @@ extern "C" fn _start(info: u64) -> ! {
     let mut regs: [18]u64 = [0; 18]
     regs[0] = entry
     regs[1] = sp
-    if !calls.spawn_thread(0, &regs) {
+    if !calls.spawn_thread(0, &regs, proc.PID0) {
         k.log("cannot create the application thread")
         loop { service_queries(); sys.recv_timeout(ep, 0, 50_000_000) }
     }
@@ -261,6 +272,8 @@ extern "C" fn _start(info: u64) -> ! {
         if r.err() == kura_abi.OK && r.label() >= 0xF00 && r.label() < 0xF10 && r.badge() >= 1 {
             // このスレッドはカーネルで止まった：割込みの依頼は果たされた（カーネルもフォールトを送るときに落とす）
             st.thr(r.badge() - 1).kicked = false
+            // 要求はそのスレッドのプロセスとして扱う
+            proc.switch_to(st.thr(r.badge() - 1).proc)
         }
         if r.err() == kura_abi.OK && r.label() == kura_abi.L_FAULT_INTERRUPT {
             // 計算中に止めた：届けるシグナルがあればハンドラへ向け（FPU の状態も保存）、なければそのまま再開させる
@@ -278,7 +291,7 @@ extern "C" fn _start(info: u64) -> ! {
                 }
                 if !ok {
                     k.log("bad signal frame in rt_sigreturn; terminating")
-                    calls.exit_group(128 + sig.SIGSEGV)
+                    calls.die(sig.SIGSEGV)
                     calls.free_reply(reply)
                 }
                 continue_loop(now)
@@ -304,6 +317,11 @@ extern "C" fn _start(info: u64) -> ! {
             // ハンドラのない例外：Linux と同じくシグナルで終わる（終了コード 128 + シグナル番号。SIGSEGV なら 139）
             io.puts("linux: ")
             io.put_bytes(name)
+            if proc.cur() != 0 {
+                io.puts(" (process ")
+                io.dec(proc.p(proc.cur()).pid)
+                io.puts(")")
+            }
             io.puts(" fault (label ")
             io.hex(r.label())
             io.puts(", address ")
@@ -311,7 +329,7 @@ extern "C" fn _start(info: u64) -> ! {
             io.puts(", rip ")
             io.hex(r.mr(2))
             io.puts(")\n")
-            calls.exit_group(128 + fault_sig(r.label()))
+            calls.die(fault_sig(r.label()))
             calls.free_reply(reply)
         } else {
             calls.free_reply(reply)

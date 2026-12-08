@@ -21,7 +21,7 @@ pub const S_POLICY_CAPS: u64 = 16
 pub const S_FREE: u64 = 64
 pub const SERVER_CNODE_BITS: u64 = 8
 /// Linux 互換レイヤの CNode（アプリのページごとに Frame のスロットを使うため大きくする）
-pub const LINUX_CNODE_BITS: u64 = 12
+pub const LINUX_CNODE_BITS: u64 = 14
 
 /// 起動情報のページ（BOOTINFO_VA に読取専用でマップ）
 pub const INFO_VA: u64 = 0x0000_7FFF_1000_1000
