@@ -96,7 +96,7 @@ pub struct Tcb {
     pub interrupt: u64
 }
 
-/// FPU・SSE 状態の退避先（TCB の 2 KiB 目から 512 バイト）
+/// FPU・SSE・AVX の状態の退避先（TCB の 2 KiB 目から。FXSAVE なら 512 バイト、XSAVE なら 832 バイト、64 バイト境界）
 pub const TCB_FPU_OFFSET: u64 = 2048
 
 pub fn tcb(pa: u64) -> &'static mut Tcb {

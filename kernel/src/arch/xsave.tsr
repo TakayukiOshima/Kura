@@ -1,0 +1,72 @@
+//! XSAVE（AVX の拡張状態）。CPU が XSAVE と AVX を持てば、CR4.OSXSAVE を立てて XCR0 = x87 | SSE | AVX にし、
+//! スレッドの FPU の状態を XSAVE の標準の形（832 バイト：FXSAVE の 512 バイト、ヘッダ 64 バイト、YMM の上半分 256 バイト）で
+//! TCB に退避・復元する。これでユーザのプログラムは AVX・AVX2 を使え（CPUID の OSXSAVE が 1 になる）、
+//! YMM の上半分もスレッドの切替えを越えて保たれる。持たなければ FXSAVE（512 バイト）のままで、AVX は使えない。
+//! AVX-512 など、より大きな状態は TCB の退避先（2 KiB）に入らないので有効にしない。
+
+use kura_kernel.arch.cpu
+use kura_kernel.console
+
+pub const X87: u64 = 1
+pub const SSE: u64 = 2
+pub const AVX: u64 = 4
+/// 退避先の中の位置：ヘッダ（XSTATE_BV、XCOMP_BV）と YMM の上半分（CPUID.0xD.2 で確かめる）
+pub const HEADER_AT: u64 = 512
+pub const YMM_AT: u64 = 576
+/// 退避先の大きさ（XSAVE を使うとき）
+pub const AREA: u64 = 832
+const CR4_OSXSAVE: u64 = 1 << 18
+
+/// 有効にした状態の組（XCR0）。0 なら XSAVE を使わない
+static mut MASK: u64 = 0
+
+/// CPU の機能を調べる（BSP で一度、コアの設定より前）
+pub fn init() {
+    let (max, _, _, _) = cpu.cpuid(0, 0)
+    let (_, _, ecx, _) = cpu.cpuid(1, 0)
+    let has = max >= 0xD && (ecx >> 26) & 1 == 1 && (ecx >> 28) & 1 == 1
+    if has {
+        // AVX の状態の位置と大きさが標準の形のとおりで、CPU が AVX の状態を XCR0 に許すこと
+        let (lo, _, _, _) = cpu.cpuid(0xD, 0)
+        let (size, off, _, _) = cpu.cpuid(0xD, 2)
+        if lo & 7 == 7 && size == 256 && off == YMM_AT {
+            // SAFETY: 起動処理（BSP だけが動いている）
+            unsafe { MASK = X87 | SSE | AVX }
+        }
+    }
+    console.puts(if mask() != 0 { "kura: XSAVE: x87, SSE and AVX state saved per thread (XCR0 = 7, 832 bytes)\n" }
+        else { "kura: XSAVE not available: FXSAVE only (no AVX for user programs)\n" })
+}
+
+pub fn mask() -> u64 {
+    // SAFETY: 起動時に決めた後は読むだけ
+    unsafe { MASK }
+}
+
+/// 退避先の大きさ（バイト）
+pub fn area() -> u64 { if mask() != 0 { AREA } else { 512 } }
+
+/// コアごとの設定：CR4.OSXSAVE と XCR0
+pub fn init_core() {
+    let m = mask()
+    if m == 0 { return }
+    cpu.write_cr4(cpu.read_cr4() | CR4_OSXSAVE)
+    // SAFETY: CR4.OSXSAVE を立てた後。m は CPU が XCR0 に許す組（init で確かめた）
+    unsafe { asm("xsetbv", "{rcx},{rax},{rdx}", 0, m, 0) }
+}
+
+/// FPU の状態を addr（64 バイト境界、area() バイト）へ退避する
+pub fn save(addr: u64) {
+    let m = mask()
+    if m == 0 { cpu.fxsave(addr); return }
+    // SAFETY: addr は TCB の退避先（64 バイト境界の 832 バイト）
+    unsafe { asm("xsave64 ($0)", "r,{rax},{rdx},~{memory}", addr, m, 0) }
+}
+
+/// addr から FPU の状態を戻す。ヘッダはカーネルだけが書く（XSTATE_BV は mask() の中、XCOMP_BV と予約は 0）
+pub fn restore(addr: u64) {
+    let m = mask()
+    if m == 0 { cpu.fxrstor(addr); return }
+    // SAFETY: addr は save で書いたか、カーネルが組み立てた退避先
+    unsafe { asm("xrstor64 ($0)", "r,{rax},{rdx},~{memory}", addr, m, 0) }
+}

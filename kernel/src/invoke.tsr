@@ -273,10 +273,27 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_FPU) => {
             let tg = c.obj()
             if sched.fpu_live(tg) { return kura_abi.E_ILLEGAL_OPERATION }
+            if a0 > 1 { return kura_abi.E_INVALID_ARGUMENT }
             if tcb(tg).fpu_valid == 0 { sched.reset_fpu(tg) }
+            let base = tg + types.TCB_FPU_OFFSET
+            if a0 == 1 {
+                // 拡張状態（XSAVE）：MR0 = 有効な状態の組（XCR0）、MR1 = XSTATE_BV、MR2..33 = YMM0..15 の上位 128 ビット
+                let m = kura_kernel.arch.xsave.mask()
+                ipc.set_mr(t, 0, m)
+                let bv = if m == 0 { 0 } else { phys.rd64(base + kura_kernel.arch.xsave.HEADER_AT) & m }
+                ipc.set_mr(t, 1, bv)
+                let mut k: u64 = 0
+                while k < 32 {
+                    let v = if bv & kura_kernel.arch.xsave.AVX != 0 { phys.rd64(base + kura_kernel.arch.xsave.YMM_AT + 8 * k) } else { 0 }
+                    ipc.set_mr(t, k + 2, v)
+                    k += 1
+                }
+                t.ctx[ipc.RSI] = kura_abi.tag(0, 34, 0)
+                return kura_abi.OK
+            }
             let mut k: u64 = 0
             while k < 64 {
-                let v = phys.rd64(tg + types.TCB_FPU_OFFSET + 8 * k)
+                let v = phys.rd64(base + 8 * k)
                 ipc.set_mr(t, k, v)
                 k += 1
             }
@@ -286,7 +303,24 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_FPU) => {
             let tg = c.obj()
             if sched.fpu_live(tg) { return kura_abi.E_ILLEGAL_OPERATION }
-            if a0 > 1 || (a0 == 0 && len < 65) { return kura_abi.E_INVALID_ARGUMENT }
+            if a0 > 2 || (a0 == 0 && len < 65) || (a0 == 2 && len < 34) { return kura_abi.E_INVALID_ARGUMENT }
+            if a0 == 2 {
+                // 拡張状態（AVX）だけを書く。x87・SSE の部分はそのまま。MR1 = XSTATE_BV（ビット 2 だけを見る）、MR2..33 = YMM の上位
+                let m = kura_kernel.arch.xsave.mask()
+                if m & kura_kernel.arch.xsave.AVX == 0 { return kura_abi.E_ILLEGAL_OPERATION }
+                if tcb(tg).fpu_valid == 0 { sched.reset_fpu(tg) }
+                let base = tg + types.TCB_FPU_OFFSET
+                let hd = base + kura_kernel.arch.xsave.HEADER_AT
+                let given = ipc.mr(t, 1) & kura_kernel.arch.xsave.AVX
+                phys.wr64(hd, (phys.rd64(hd) & (kura_kernel.arch.xsave.X87 | kura_kernel.arch.xsave.SSE)) | given)
+                let mut k: u64 = 0
+                while k < 32 {
+                    let v = if given != 0 { ipc.mr(t, k + 2) } else { 0 }
+                    phys.wr64(base + kura_kernel.arch.xsave.YMM_AT + 8 * k, v)
+                    k += 1
+                }
+                return kura_abi.OK
+            }
             sched.reset_fpu(tg)
             if a0 == 0 {
                 // MXCSR（バイト 24）の CPU が持たないビットを落とす（fxrstor の #GP を防ぐ）。MXCSR_MASK（バイト 28）は初期状態のまま
@@ -298,6 +332,11 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
                     let v = ipc.mr(t, k + 1)
                     if k == 3 { phys.wr64(base + 24, (v & mask & 0xFFFF_FFFF) | (w3 & 0xFFFF_FFFF_0000_0000)) } else { phys.wr64(base + 8 * k, v) }
                     k += 1
+                }
+                // XSAVE の形なら、書いた x87・SSE の値を xrstor が使うよう XSTATE_BV に立てる（XCOMP_BV と予約部分は初期状態の 0 のまま）
+                if kura_kernel.arch.xsave.mask() != 0 {
+                    let hd = base + kura_kernel.arch.xsave.HEADER_AT
+                    phys.wr64(hd, phys.rd64(hd) | kura_kernel.arch.xsave.X87 | kura_kernel.arch.xsave.SSE)
                 }
             }
             kura_abi.OK

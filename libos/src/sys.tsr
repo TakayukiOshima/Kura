@@ -269,7 +269,7 @@ pub fn rdtsc() -> u64 {
 /// このスレッドが動いているコアの Local APIC ID（CPUID 1 の EBX 31:24。ユーザモードでも読める）
 pub fn apic_id() -> u64 {
     // SAFETY: cpuid は副作用のない命令。RBX は退避して使う
-    let b = unsafe { asm("movq %rbx, %rsi\n cpuid\n xchgq %rbx, %rsi", "={rsi},{rax},{rcx},~{rdx}", 1u64, 0u64) }
+    let b = unsafe { asm("movl $$1, %eax\n xorl %ecx, %ecx\n movq %rbx, %rsi\n cpuid\n xchgq %rbx, %rsi", "={rsi},~{rax},~{rcx},~{rdx}") }
     (b >> 24) & 0xFF
 }
 

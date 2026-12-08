@@ -123,11 +123,12 @@ extern "C" fn kura_main(handoff: u64) {
     kura_kernel.arch.spec.init()
     kura_kernel.arch.pcid.init()
     kura_kernel.arch.cet.init()
+    kura_kernel.arch.xsave.init()
     gdt.init_core(0)
-    // SAFETY: 起動時に BSP だけが実行する。CLEAN_FPU は fxsave に必要な 16 バイト境界の 512 バイトの静的領域
+    // SAFETY: 起動時に BSP だけが実行する。CLEAN_FPU は xsave に必要な 64 バイト境界の 1 KiB の静的領域（CR4.OSXSAVE は init_core で立て済み）
     unsafe {
         asm("fninit", "")
-        cpu.fxsave(&sch.CLEAN_FPU as *const [64]u64 as u64)
+        kura_kernel.arch.xsave.save(&sch.CLEAN_FPU as *const [128]u64 as u64)
     }
     let (smep, smap) = gdt.smep_smap_enabled()
     console.puts(if smep { "kura: SMEP on" } else { "kura: SMEP off" })

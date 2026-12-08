@@ -67,7 +67,7 @@ fn on_panic(msg: &str, loc: &str) -> ! {
 
 fn cpuid_ecx(leaf: u64) -> u64 {
     // SAFETY: cpuid は副作用のない命令
-    unsafe { asm("cpuid", "={rcx},{rax},{rcx},~{rbx},~{rdx}", leaf, 0u64) }
+    unsafe { asm("movq $1, %rax\n xorl %ecx, %ecx\n cpuid", "={rcx},r,~{rax},~{rbx},~{rdx}", leaf) }
 }
 
 fn rdtsc() -> u64 {

@@ -2,8 +2,11 @@
 //! シグナルフレーム（Linux x86-64 の rt_sigframe：戻り先・ucontext・siginfo）の作成と、rt_sigreturn での復元を行う。
 //! 配送するのは、syscall を終えて戻るとき・待っている syscall を EINTR で終えるとき・例外（ページフォールトなど）のとき・
 //! syscall をせずに計算し続けているスレッドをカーネルに止めてもらったとき（L_TCB_INTERRUPT → L_FAULT_INTERRUPT）。
-//! FPU・SSE の状態（FXSAVE の形、512 バイト）はフレームに保存して mcontext の fpstate から指し、ハンドラは初期状態の FPU で始まり
-//! （Linux と同じ）、rt_sigreturn で保存した状態に戻す（ハンドラが変えた XMM・MXCSR・x87 は中断した処理に漏れない）。
+//! FPU・SSE・AVX の状態はフレームに保存して mcontext の fpstate から指し、ハンドラは初期状態の FPU で始まり
+//! （Linux と同じ）、rt_sigreturn で保存した状態に戻す（ハンドラが変えた XMM・YMM・MXCSR・x87 は中断した処理に漏れない）。
+//! カーネルが AVX を有効にしていれば fpstate は Linux の XSAVE の形（64 バイト境界・832 バイト）：FXSAVE の 512 バイトの
+//! sw_reserved（464 バイト目）に fpx_sw_bytes（FP_XSTATE_MAGIC1・大きさ・xfeatures）、512 バイト目に XSAVE のヘッダ、
+//! 576 バイト目に YMM0〜15 の上位 128 ビット、末尾に FP_XSTATE_MAGIC2 を置き、uc_flags に UC_FP_XSTATE を立てる。
 
 use kura_linux.st
 use kura_linux.mem
@@ -28,8 +31,17 @@ pub const ACT_TERM: u64 = 1
 pub const ACT_HANDLER: u64 = 2
 
 /// 戻り先、ucontext、siginfo、FPU の状態（FXSAVE、512 バイト）の大きさ（バイト）。FPU の状態は 16 バイト境界に来る
-const FRAME: u64 = 8 + 304 + 128 + 512
-const FPSTATE_AT: u64 = 8 + 304 + 128
+/// 戻り先・ucontext・siginfo の部分（この後に 64 バイト境界の fpstate を置く）
+const HEAD: u64 = 8 + 304 + 128
+/// fpstate の大きさ（XSAVE の形 832 バイトと FP_XSTATE_MAGIC2 の 4 バイト）
+const XSTATE: u64 = 832
+const FPSTATE: u64 = XSTATE + 4
+const MAGIC1: u64 = 0x4650_5853
+const MAGIC2: u64 = 0x4650_5845
+const UC_FP_XSTATE: u64 = 1
+/// XSAVE の状態の組：x87・SSE・AVX
+const XF_AVX: u64 = 4
+const XF_ALL: u64 = 7
 
 pub fn bit(s: u64) -> u64 { if s == 0 || s > 64 { 0 } else { 1u64 << (s - 1) } }
 fn unblockable() -> u64 { bit(SIGKILL) | bit(SIGSTOP) }
@@ -80,11 +92,14 @@ pub fn build_frame(t: u64, s: u64, regs: &mut [18]u64, saved_mask: u64) -> bool 
     if a.flags & SA_RESTORER == 0 || a.restorer == 0 { return false }
     // 赤ゾーン（128 バイト）を避け、ハンドラに入った時点の rsp が 16 で割って 8 余るように置く。
     // rsp はアプリが決める（rt_sigreturn の枠で 0 にもできる）：置けないほど小さければ作れない（SIGSEGV で終わる。ファジングで見つけた）
-    if regs[1] < 128 + FRAME + 32 { return false }
-    let frame = ((regs[1] - 128 - FRAME) & !15) - 8
-    if !mem.ok(frame, FRAME, true) { return false }
+    // fpstate は 64 バイト境界（XSAVE の形の決まり）で、その下に戻り先・ucontext・siginfo を置く
+    if regs[1] < 128 + FPSTATE + 64 + HEAD + 32 { return false }
+    let fp = (regs[1] - 128 - FPSTATE) & !63
+    let frame = ((fp - HEAD) & !15) - 8
+    let size = fp + FPSTATE - frame
+    if !mem.ok(frame, size, true) { return false }
     let mut z: u64 = 0
-    while z < FRAME { mem.w64(frame + z, 0); z += 8 }
+    while z < size { mem.w32(frame + z, 0); z += 4 }
     mem.w64(frame, a.restorer)
     let uc = frame + 8
     // uc_stack：SS_DISABLE（代替スタックは使わない）
@@ -103,8 +118,9 @@ pub fn build_frame(t: u64, s: u64, regs: &mut [18]u64, saved_mask: u64) -> bool 
         mem.w64(mc + 22 * 8, th.si_addr)
     }
     // FPU の状態をフレームに保存し（fpstate、gregs の後の 23 番目のワード）、ハンドラは初期状態の FPU で始める
-    let fp = frame + FPSTATE_AT
-    if !save_fpu(th.tcb, fp) { return false }
+    let xs = save_fpu(th.tcb, fp)
+    if xs < 0 { return false }
+    if xs == 1 { mem.w64(uc, UC_FP_XSTATE) }
     mem.w64(mc + 23 * 8, fp)
     mem.w64(uc + 296, saved_mask)
     // siginfo：si_signo、si_errno、si_code。例外なら si_addr、そうでなければ送り元（kill：SI_USER、pid と uid）
@@ -132,16 +148,38 @@ pub fn build_frame(t: u64, s: u64, regs: &mut [18]u64, saved_mask: u64) -> bool 
     true
 }
 
-/// スレッドの FPU の状態をアプリのメモリ fp（512 バイト）へ写し、スレッドの FPU を初期状態にする
-fn save_fpu(tcb: u64, fp: u64) -> bool {
+/// スレッドの FPU の状態をアプリのメモリ fp（64 バイト境界、0 で埋めた FPSTATE バイト）へ写し、スレッドの FPU を初期状態にする。
+/// 戻り値：-1 = 失敗、0 = FXSAVE の形（512 バイト）、1 = XSAVE の形（AVX を含む）
+fn save_fpu(tcb: u64, fp: u64) -> i64 {
     let r = sys.call(tcb, kura_abi.L_TCB_READ_FPU, 0, [0; 4])
-    if r.err() != kura_abi.OK { return false }
+    if r.err() != kura_abi.OK { return -1 }
     let mut w: [64]u64 = [0; 64]
     let mut k: u64 = 0
     while k < 64 { w[k as usize] = r.mr(k); k += 1 }
+    // sw_reserved（464〜511 バイト目）は 0 にしてから必要なら fpx_sw_bytes を置く
     k = 0
-    while k < 64 { mem.w64(fp + 8 * k, w[k as usize]); k += 1 }
-    sys.call(tcb, kura_abi.L_TCB_WRITE_FPU, 1, [1, 0, 0, 0]).err() == kura_abi.OK
+    while k < 58 { mem.w64(fp + 8 * k, w[k as usize]); k += 1 }
+    let mut xs: i64 = 0
+    let x = sys.call(tcb, kura_abi.L_TCB_READ_FPU, 0, [1, 0, 0, 0])
+    if x.err() == kura_abi.OK && x.mr(0) & XF_AVX != 0 {
+        let bv = x.mr(1)
+        let mut y: [32]u64 = [0; 32]
+        k = 0
+        while k < 32 { y[k as usize] = x.mr(k + 2); k += 1 }
+        // fpx_sw_bytes：magic1、extended_size、xfeatures、xstate_size
+        mem.w32(fp + 464, MAGIC1 as u32)
+        mem.w32(fp + 468, FPSTATE as u32)
+        mem.w64(fp + 472, XF_ALL)
+        mem.w32(fp + 480, XSTATE as u32)
+        // XSAVE のヘッダ：XSTATE_BV（x87・SSE は常に書いてあるので立てる）。XCOMP_BV と予約部分は 0
+        mem.w64(fp + 512, 3 | (bv & XF_AVX))
+        k = 0
+        while k < 32 { mem.w64(fp + 576 + 8 * k, y[k as usize]); k += 1 }
+        mem.w32(fp + XSTATE, MAGIC2 as u32)
+        xs = 1
+    }
+    if sys.call(tcb, kura_abi.L_TCB_WRITE_FPU, 1, [1, 0, 0, 0]).err() != kura_abi.OK { return -1 }
+    xs
 }
 
 /// アプリのメモリ fp の FPU の状態をスレッドに戻す（fp = 0 なら初期状態。MXCSR の予約ビットはカーネルが落とす）
@@ -150,7 +188,21 @@ fn restore_fpu(tcb: u64, fp: u64) -> bool {
     if !mem.ok(fp, 512, false) { return false }
     let mut k: u64 = 0
     while k < 64 { sys.crate_ipcbuf_set(k + 1, mem.r64(fp + 8 * k)); k += 1 }
-    sys.call(tcb, kura_abi.L_TCB_WRITE_FPU, 65, [0, mem.r64(fp), mem.r64(fp + 8), mem.r64(fp + 16)]).err() == kura_abi.OK
+    if sys.call(tcb, kura_abi.L_TCB_WRITE_FPU, 65, [0, mem.r64(fp), mem.r64(fp + 8), mem.r64(fp + 16)]).err() != kura_abi.OK { return false }
+    // XSAVE の形（fpx_sw_bytes の magic1 と、xstate_size の位置の magic2）で AVX の状態があれば戻す。
+    // なければ AVX は初期状態のまま（WRITE_FPU 0 が初期状態から書くため）
+    if mem.r32(fp + 464) as u64 != MAGIC1 { return true }
+    let ext = mem.r32(fp + 468) as u64
+    let xf = mem.r64(fp + 472)
+    let xsz = mem.r32(fp + 480) as u64
+    if xsz < XSTATE || xsz > 4096 || ext != xsz + 4 || !mem.ok(fp, ext, false) { return true }
+    if mem.r32(fp + xsz) as u64 != MAGIC2 || xf & XF_AVX == 0 { return true }
+    let bv = mem.r64(fp + 512) & XF_AVX
+    let mut k: u64 = 0
+    while k < 32 { sys.crate_ipcbuf_set(k + 2, mem.r64(fp + 576 + 8 * k)); k += 1 }
+    let e = sys.call(tcb, kura_abi.L_TCB_WRITE_FPU, 34, [2, bv, mem.r64(fp + 576), mem.r64(fp + 584)]).err()
+    // カーネルが AVX を持たなければ（IllegalOperation）XMM までを戻したことで足りる
+    e == kura_abi.OK || e == kura_abi.E_ILLEGAL_OPERATION
 }
 
 /// rt_sigreturn：syscall の時点の rsp（= ucontext、戻り先を ret で取り除いた後）からレジスタ・マスク・FPU の状態を戻す
