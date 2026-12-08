@@ -128,10 +128,14 @@ pub const L_TCB_SET_TLS: u64 = 0x28
 /// Intel CET（SR-05）：MR0 の CET_IBT・CET_SHSTK を有効にする。MR1 はシャドースタックの先頭（CET_SHSTK を有効にするとき。
 /// MAP_SHSTK でマップしたページの終わり）。一度有効にしたものは外せない。CPU が持たない機能を求めれば IllegalOperation
 pub const L_TCB_SET_CET: u64 = 0x29
-/// FPU・SSE の状態（FXSAVE の形、512 バイト）を読む → MR0〜63。スレッドが止まっている（どのコアでも動いていない）ときだけ。
-/// まだ FPU を使っていなければ初期状態を返す。動いていれば IllegalOperation
+/// FPU・SSE の状態を読む。スレッドが止まっている（どのコアでも動いていない）ときだけ。動いていれば IllegalOperation。
+/// MR0 = 0：FXSAVE の形の 512 バイト → MR0〜63。MR0 = 1：拡張状態 → MR0 = カーネルが有効にした状態の組（XCR0。0 なら XSAVE なし、
+/// ビット 2 が AVX）、MR1 = XSTATE_BV（ビット 2 が 0 なら YMM の上位は初期状態）、MR2〜33 = YMM0〜15 の上位 128 ビット。
+/// まだ FPU を使っていなければ初期状態を返す
 pub const L_TCB_READ_FPU: u64 = 0x2A
-/// FPU・SSE の状態を書く：MR0 = 0 なら MR1〜64 の 512 バイト（MXCSR の予約ビットは落とす）、1 なら初期状態に戻す。止まっているときだけ
+/// FPU・SSE の状態を書く。止まっているときだけ。MR0 = 0：MR1〜64 の 512 バイト（MXCSR の予約ビットは落とす。AVX の状態は初期状態になる）。
+/// 1：初期状態に戻す。2：AVX の状態だけを書く（MR1 = XSTATE_BV のビット 2、MR2〜33 = YMM の上位。カーネルが AVX を有効にしていなければ
+/// IllegalOperation）。0 の後に 2 を書くと全体を戻せる
 pub const L_TCB_WRITE_FPU: u64 = 0x2B
 /// 計算中のスレッドを止める：次にユーザへ戻る前に L_FAULT_INTERRUPT を fault_handler へ送らせる（すでにフォールトや IPC で
 /// 止まっていれば何もしない）。MR1 = 1 なら依頼した、0 なら止まっていた。動いているコアには再スケジュールを頼む

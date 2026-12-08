@@ -601,7 +601,7 @@ extern "C" fn _start(info: u64) -> ! {
 /// KVM の上で動いているか（CPUID のハイパーバイザの葉 0x4000_0000 の署名 "KVMKVMKVM"）
 fn under_kvm() -> bool {
     // SAFETY: cpuid は副作用のない命令。RBX は LLVM が予約しうるため退避して使う
-    let b = unsafe { asm("movq %rbx, %rsi\n cpuid\n xchgq %rbx, %rsi", "={rsi},{rax},{rcx},~{rdx}", 0x4000_0000u64, 0u64) }
+    let b = unsafe { asm("movl $$0x40000000, %eax\n xorl %ecx, %ecx\n movq %rbx, %rsi\n cpuid\n xchgq %rbx, %rsi", "={rsi},~{rax},~{rcx},~{rdx}") }
     b & 0xFFFF_FFFF == 0x4B4D_564B
 }
 

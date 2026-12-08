@@ -130,6 +130,8 @@ pub fn init_core(i: u64) {
     enable_protections()
     // Intel CET（SR-05）：CR0.WP を立てた後に CR4.CET とカーネルの IBT
     kura_kernel.arch.cet.init_core(i)
+    // XSAVE（AVX の状態）：CR4.OSXSAVE と XCR0
+    kura_kernel.arch.xsave.init_core()
     kura_kernel.arch.spec.init_core()
 }
 

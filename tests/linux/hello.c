@@ -184,6 +184,62 @@ static u32 spin_with_fpu(u64 lim) {
           "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
     return mo;
 }
+/* ---- AVX（YMM の上位 128 ビット）：XSAVE の形のシグナルフレーム ---- */
+static int have_avx(void) {
+    u32 a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (!((c >> 27) & 1) || !((c >> 28) & 1)) return 0;   /* OSXSAVE と AVX */
+    u32 lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return (lo & 6) == 6;
+}
+static u64 yin[64] __attribute__((aligned(32))), yout[64] __attribute__((aligned(32)));
+static volatile int y_hit, y_xstate, y_flags;
+static volatile u64 y_hi0, y_hi15, y_bv;
+static void on_alrm_avx(int s, struct ksiginfo *si, void *uc) {
+    /* uc_flags の UC_FP_XSTATE、fpstate の fpx_sw_bytes（464 バイト目）、XSAVE のヘッダ（512）、YMM の上位（576）、magic2 */
+    y_flags = (int)*(u64 *)uc;
+    u8 *fp = (u8 *)*(u64 *)((u8 *)uc + 40 + 23 * 8);
+    if (fp && ((u64)fp & 63) == 0 && *(u32 *)(fp + 464) == 0x46505853U && (*(u64 *)(fp + 472) & 4)) {
+        u32 xsz = *(u32 *)(fp + 480);
+        if (*(u32 *)(fp + 468) == xsz + 4 && *(u32 *)(fp + xsz) == 0x46505845U) y_xstate = 1;
+        y_bv = *(u64 *)(fp + 512);
+        y_hi0 = *(u64 *)(fp + 576);
+        y_hi15 = *(u64 *)(fp + 576 + 15 * 16 + 8);
+    }
+    /* ハンドラの中で YMM を全部壊す（戻った後の処理に漏れてはいけない） */
+    __asm__ volatile("vpcmpeqd %%ymm0, %%ymm0, %%ymm0\n vpcmpeqd %%ymm1, %%ymm1, %%ymm1\n vpcmpeqd %%ymm2, %%ymm2, %%ymm2\n"
+                     "vpcmpeqd %%ymm3, %%ymm3, %%ymm3\n vpcmpeqd %%ymm4, %%ymm4, %%ymm4\n vpcmpeqd %%ymm5, %%ymm5, %%ymm5\n"
+                     "vpcmpeqd %%ymm6, %%ymm6, %%ymm6\n vpcmpeqd %%ymm7, %%ymm7, %%ymm7\n vpcmpeqd %%ymm8, %%ymm8, %%ymm8\n"
+                     "vpcmpeqd %%ymm9, %%ymm9, %%ymm9\n vpcmpeqd %%ymm10, %%ymm10, %%ymm10\n vpcmpeqd %%ymm11, %%ymm11, %%ymm11\n"
+                     "vpcmpeqd %%ymm12, %%ymm12, %%ymm12\n vpcmpeqd %%ymm13, %%ymm13, %%ymm13\n vpcmpeqd %%ymm14, %%ymm14, %%ymm14\n"
+                     "vpcmpeqd %%ymm15, %%ymm15, %%ymm15\n vzeroupper\n vpcmpeqd %%xmm0, %%xmm0, %%xmm0\n"
+                     ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11",
+                         "xmm12", "xmm13", "xmm14", "xmm15");
+    /* vzeroupper の後にもう一度上位を立てる（AVX の状態を「使用中」にしたまま戻る） */
+    __asm__ volatile("vpcmpeqd %%ymm3, %%ymm3, %%ymm3" ::: "xmm3");
+    y_hit = s;
+    (void)si;
+}
+/* YMM0〜15 に yin を入れ、y_hit が立つまで syscall なしで回り、回り終えた YMM を yout へ */
+static void spin_with_avx(u64 lim) {
+    __asm__ volatile(
+        "vmovdqa 0(%[in]), %%ymm0\n vmovdqa 32(%[in]), %%ymm1\n vmovdqa 64(%[in]), %%ymm2\n vmovdqa 96(%[in]), %%ymm3\n"
+        "vmovdqa 128(%[in]), %%ymm4\n vmovdqa 160(%[in]), %%ymm5\n vmovdqa 192(%[in]), %%ymm6\n vmovdqa 224(%[in]), %%ymm7\n"
+        "vmovdqa 256(%[in]), %%ymm8\n vmovdqa 288(%[in]), %%ymm9\n vmovdqa 320(%[in]), %%ymm10\n vmovdqa 352(%[in]), %%ymm11\n"
+        "vmovdqa 384(%[in]), %%ymm12\n vmovdqa 416(%[in]), %%ymm13\n vmovdqa 448(%[in]), %%ymm14\n vmovdqa 480(%[in]), %%ymm15\n"
+        "rdtsc\n shlq $32, %%rdx\n orq %%rdx, %%rax\n leaq (%%rax, %[lim]), %%r8\n"
+        "1: cmpl $0, %[hit]\n jne 2f\n rdtsc\n shlq $32, %%rdx\n orq %%rdx, %%rax\n cmpq %%r8, %%rax\n jb 1b\n"
+        "2: vmovdqa %%ymm0, 0(%[out])\n vmovdqa %%ymm1, 32(%[out])\n vmovdqa %%ymm2, 64(%[out])\n vmovdqa %%ymm3, 96(%[out])\n"
+        "vmovdqa %%ymm4, 128(%[out])\n vmovdqa %%ymm5, 160(%[out])\n vmovdqa %%ymm6, 192(%[out])\n vmovdqa %%ymm7, 224(%[out])\n"
+        "vmovdqa %%ymm8, 256(%[out])\n vmovdqa %%ymm9, 288(%[out])\n vmovdqa %%ymm10, 320(%[out])\n vmovdqa %%ymm11, 352(%[out])\n"
+        "vmovdqa %%ymm12, 384(%[out])\n vmovdqa %%ymm13, 416(%[out])\n vmovdqa %%ymm14, 448(%[out])\n vmovdqa %%ymm15, 480(%[out])\n"
+        "vzeroupper\n"
+        :
+        : [in] "r"(yin), [out] "r"(yout), [hit] "m"(y_hit), [lim] "r"(lim)
+        : "rax", "rdx", "r8", "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
+          "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+}
 /* 別のスレッドで syscall なしに回り、tgkill されたシグナルのハンドラをそのスレッドで動かす */
 static volatile int c_started, c_hit;
 static volatile i64 c_hit_tid;
@@ -500,6 +556,20 @@ void _start_c(void) {
         result("signal: SIGALRM interrupts a loop without syscalls", spin_hit == 14 && el > 500000000 && el < 4000000000L, 0);
         result("signal: FPU/SSE state saved and restored around the handler",
                same && mo == 0x3F80 && h_mxcsr_in == 0x1F80 && uc_fp_ok && uc_mxcsr == 0x3F80 && uc_xmm0 == xin[0], 0);
+        /* AVX：フレームの fpstate は XSAVE の形（UC_FP_XSTATE、magic1・magic2、YMM の上位）で、ハンドラが壊した YMM は
+           戻った後に元どおり。AVX のない CPU ではとばす */
+        if (have_avx()) {
+            for (int i = 0; i < 64; i++) yin[i] = 0x9e3779b97f4a7c15UL * (u64)(i + 3) ^ ((u64)i << 48);
+            sigact(14, on_alrm_avx);
+            SC(SYS_alarm, 1);
+            spin_with_avx(20000000000UL);
+            int ysame = 1;
+            for (int i = 0; i < 64; i++) if (yout[i] != yin[i]) ysame = 0;
+            result("signal: AVX (YMM) state saved in the XSAVE-format frame and restored around the handler",
+                   y_hit == 14 && ysame && y_xstate && (y_flags & 1) && (y_bv & 4) && y_hi0 == yin[2] && y_hi15 == yin[63], 0);
+        } else {
+            out("LINUX-TEST: signal: AVX not available on this CPU: XSAVE frame test skipped\n");
+        }
         /* tgkill で、syscall をせずに回っている別のスレッドへ */
         sigact(10, on_usr_child);
         u8 *stk2 = (u8 *)SC(SYS_mmap, 0, 65536, 3, 0x22, -1, 0);

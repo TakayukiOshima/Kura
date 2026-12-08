@@ -385,15 +385,15 @@ pub fn next_deadline(ci: u64, now: u64) -> u64 {
     d
 }
 
-/// 新しいスレッドの FPU の初期状態（起動時に fninit してから退避したもの）
-@align(16)
-pub static mut CLEAN_FPU: [64]u64 = [0; 64]
+/// 新しいスレッドの FPU の初期状態（起動時に fninit してから退避したもの。XSAVE の形なら 832 バイト）
+@align(64)
+pub static mut CLEAN_FPU: [128]u64 = [0; 128]
 
 /// スレッド tp の FPU・SSE の退避先を初期状態にする
 pub fn reset_fpu(tp: u64) {
-    // SAFETY: CLEAN_FPU は起動時に書いた 512 バイトの領域
-    let src = unsafe { &CLEAN_FPU as *const [64]u64 as u64 }
-    phys.copy(tp + types.TCB_FPU_OFFSET, phys.pa_of(src), 512)
+    // SAFETY: CLEAN_FPU は起動時に書いた領域（area() バイト）
+    let src = unsafe { &CLEAN_FPU as *const [128]u64 as u64 }
+    phys.copy(tp + types.TCB_FPU_OFFSET, phys.pa_of(src), kura_kernel.arch.xsave.area())
     tcb(tp).fpu_valid = 1
 }
 

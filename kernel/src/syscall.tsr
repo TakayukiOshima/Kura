@@ -342,7 +342,7 @@ extern "C" fn kura_kernel_trap(vec: u64, err: u64, frame: u64, cr2: u64) {
     cpu.hlt_forever()
 }
 
-/// FPU・SSE の状態を入れ替える（カーネルは FPU を使わないので、スレッドが替わるときだけ）
+/// FPU・SSE・AVX の状態を入れ替える（カーネルは FPU を使わないので、スレッドが替わるときだけ）
 fn switch_fpu(ci: u64, next: u64) {
     let c = sched.core(ci)
     if c.fpu_owner == next { return }
@@ -351,7 +351,7 @@ fn switch_fpu(ci: u64, next: u64) {
     if t.fpu_valid == 0 {
         sched.reset_fpu(next)
     }
-    cpu.fxrstor(phys.va(next + types.TCB_FPU_OFFSET))
+    kura_kernel.arch.xsave.restore(phys.va(next + types.TCB_FPU_OFFSET))
     c.fpu_owner = next
 }
 
@@ -360,7 +360,7 @@ fn switch_fpu(ci: u64, next: u64) {
 fn save_fpu(ci: u64) {
     let c = sched.core(ci)
     if c.fpu_owner != 0 {
-        cpu.fxsave(phys.va(c.fpu_owner + types.TCB_FPU_OFFSET))
+        kura_kernel.arch.xsave.save(phys.va(c.fpu_owner + types.TCB_FPU_OFFSET))
         c.fpu_owner = 0
     }
 }
