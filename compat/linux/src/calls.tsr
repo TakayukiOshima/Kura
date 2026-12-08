@@ -2465,11 +2465,14 @@ pub fn retry(p: &st.Pend, now: u64) -> Option[i64] {
             if x == -1000 { None } else { Some(x) }
         }
         st.P_POLL => {
+            // 待つ間に別のスレッドが配列を munmap しうるので、走査のたびに確かめる（ファジングで見つけた）
+            if !mem.ok(p.a[0], p.a[1] * 8, true) { return Some(-EFAULT) }
             let c = poll_scan(p.a[0], p.a[1])
             if c != 0 { Some(c) } else if p.deadline != 0 && now >= p.deadline { Some(0) } else { None }
         }
         st.P_SELECT => {
             let n = p.a[0]
+            if !sets_ok(n, p.a[1], p.a[2], p.a[3]) { return Some(-EFAULT) }
             let c = select_scan(n, p.a[1], p.a[2], p.a[3], false)
             if c != 0 { Some(select_scan(n, p.a[1], p.a[2], p.a[3], true)) } else if p.deadline != 0 && now >= p.deadline { select_scan(n, p.a[1], p.a[2], p.a[3], true); Some(0) } else { None }
         }
