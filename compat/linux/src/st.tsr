@@ -40,11 +40,13 @@ pub struct Fd {
     pub pl: u64
     /// ファイル：書込みで開いた（ビット 0）、O_APPEND（ビット 1）
     pub oflags: u64
+    /// FD_CLOEXEC（execve で閉じる）
+    pub cloexec: bool
 }
 
-pub fn none_fd() -> Fd { Fd { kind: F_NONE, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0 } }
+pub fn none_fd() -> Fd { Fd { kind: F_NONE, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false } }
 
-pub static mut FDS: [64]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0 }; 64]
+pub static mut FDS: [64]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false }; 64]
 
 pub fn fd(i: u64) -> &'static mut Fd {
     // SAFETY: 互換レイヤは単一スレッド。i < 64 を呼出し元が確認する
@@ -81,8 +83,14 @@ pub struct Thread {
     pub si_addr: u64
     /// 計算中のところをカーネルに止めてもらうよう頼んだ（L_TCB_INTERRUPT。次にこのスレッドから要求が来たら落とす）
     pub kicked: bool
+    /// 属するプロセス（proc の表の番号）
+    pub proc: u64
+    /// 使い回すカーネルのオブジェクト：IPC バッファ、SchedContext、フォールトの宛先（badge = スレッド番号 + 1）
+    pub ib: u64
+    pub sc: u64
+    pub fe: u64
 }
-pub static mut THR: [16]Thread = [Thread { alive: false, tcb: 0, tid: 0, clear_tid: 0, fs: 0, sigmask: 0, pending: 0, si_code: 0, si_addr: 0, kicked: false }; 16]
+pub static mut THR: [16]Thread = [Thread { alive: false, tcb: 0, tid: 0, clear_tid: 0, fs: 0, sigmask: 0, pending: 0, si_code: 0, si_addr: 0, kicked: false, proc: 0, ib: 0, sc: 0, fe: 0 }; 16]
 pub fn thr(i: u64) -> &'static mut Thread {
     // SAFETY: 同上
     unsafe { &mut THR[(i as usize) & 15] }
@@ -106,6 +114,10 @@ pub const P_POLL: u8 = 9
 /// pause・rt_sigsuspend（シグナルを待つ。a[5] = 戻すマスク + 1、0 なら戻さない）
 pub const P_PAUSE: u8 = 10
 pub const P_SELECT: u8 = 11
+/// wait4（子プロセスの終了を待つ。a = pid、wstatus、options）
+pub const P_WAIT: u8 = 12
+/// vfork の親（子が execve か終了するまで。a[0] = 子のプロセス、a[1] = 返す pid）
+pub const P_VFORK: u8 = 13
 pub const NPEND: usize = 16
 
 @derive(Clone, Copy)

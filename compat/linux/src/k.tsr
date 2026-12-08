@@ -6,24 +6,29 @@ use kura_abi
 pub const CN: u64 = server.S_CNODE
 pub const VS: u64 = server.S_VSPACE
 pub const UT: u64 = server.S_UNTYPED
-pub const NSLOTS: u64 = 4096
+pub const NSLOTS: u64 = 16384
 
-static mut USED: [64]u64 = [0; 64]
+static mut USED: [256]u64 = [0; 256]
 
-/// 空きスロットを1つ取る
+/// 空きスロットを1つ取る（64 個ずつの語で埋まったものを飛ばす）
 pub fn slot() -> u64 {
-    let mut i: u64 = server.S_FREE
-    while i < NSLOTS {
+    let mut w: u64 = server.S_FREE / 64
+    while w < NSLOTS / 64 {
         // SAFETY: 互換レイヤは単一スレッド
-        unsafe {
-            let w = (i / 64) as usize
-            let b = 1u64 << (i % 64)
-            if USED[w] & b == 0 {
-                USED[w] |= b
-                return i
+        let v = unsafe { USED[w as usize] }
+        if v != 0xFFFF_FFFF_FFFF_FFFF {
+            let mut b: u64 = 0
+            while b < 64 {
+                let i = w * 64 + b
+                if v & (1u64 << b) == 0 && i >= server.S_FREE {
+                    // SAFETY: 同上
+                    unsafe { USED[w as usize] |= 1u64 << b }
+                    return i
+                }
+                b += 1
             }
         }
-        i += 1
+        w += 1
     }
     0
 }

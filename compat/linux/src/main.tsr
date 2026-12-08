@@ -9,10 +9,11 @@ use kura_linux.st
 use kura_linux.calls
 use kura_linux.calls.Res
 use kura_linux.sig
+use kura_linux.exec
+use kura_linux.proc
 use kura_libos.{io, sys, inv, server, rt}
 use kura_abi
 use kura_abi.boot
-use kura_abi.elf
 
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
@@ -45,81 +46,6 @@ fn find_app(name: &[]u8) -> Option[(usize, usize)] {
     None
 }
 
-/// ELF を読み込む：(入口, プログラムヘッダの位置, 個数)
-fn load(img: &[]u8) -> Option[(u64, u64, u64)] {
-    let e = elf.parse(img)?
-    let mut end: u64 = 0
-    let mut phdr_va: u64 = 0
-    let mut i: u64 = 0
-    while i < e.phnum {
-        let ph = elf.phdr(img, &e, i)?
-        if ph.kind == elf.PT_LOAD {
-            let w = ph.flags & elf.PF_W != 0
-            let x = ph.flags & elf.PF_X != 0
-            // 書込み可かつ実行可のセグメントは読み込まない（W^X）
-            if w && x { return None }
-            let mut prot = mem.PROT_READ
-            if w { prot |= mem.PROT_WRITE }
-            if x { prot |= mem.PROT_EXEC }
-            if ph.offset <= e.phoff && e.phoff < ph.offset + ph.filesz { phdr_va = ph.vaddr + e.phoff - ph.offset }
-            let mut va = ph.vaddr & !0xFFF
-            while va < ph.vaddr + ph.memsz {
-                let lo = if va > ph.vaddr { va } else { ph.vaddr }
-                let hi = if ph.vaddr + ph.filesz < va + 4096 { ph.vaddr + ph.filesz } else { va + 4096 }
-                let ok = if lo < hi {
-                    let s = (ph.offset + lo - ph.vaddr) as usize
-                    mem.new_page_with(va, prot, &img[s..s + (hi - lo) as usize], lo - va)
-                } else {
-                    mem.new_page_with(va, prot, "".as_bytes(), 0)
-                }
-                if !ok { return None }
-                va += 4096
-            }
-            if ph.vaddr + ph.memsz > end { end = ph.vaddr + ph.memsz }
-        }
-        i += 1
-    }
-    // SAFETY: 互換レイヤは単一スレッド
-    unsafe {
-        mem.BRK_START = (end + 0xFFF) & !0xFFF
-        mem.BRK = mem.BRK_START
-    }
-    Some((e.entry, phdr_va, e.phnum))
-}
-
-/// 最初のスタック：argc、argv、envp、補助ベクタ（AT_PHDR・AT_PHENT・AT_PHNUM・AT_PAGESZ・AT_ENTRY・AT_RANDOM）
-fn stack(entry: u64, phdr: u64, phnum: u64) -> u64 {
-    let top = mem.STACK_TOP
-    let mut va = top - 0x10_0000
-    while va < top {
-        mem.new_page(va, mem.PROT_READ | mem.PROT_WRITE)
-        va += 4096
-    }
-    // 文字列と乱数を上端に置く
-    let name = calls.app_name()
-    let mut p = top - 64
-    let argv0 = p
-    let mut i: u64 = 0
-    while i < name.len() as u64 && i < 47 { mem.w8(p + i, name[i as usize]); i += 1 }
-    mem.w8(p + i, 0)
-    p -= 16
-    let rnd = p
-    let r = sys.call(calls.CAP_KEYS, kura_abi.KEYS_RANDOM, 1, [16, 0, 0, 0])
-    i = 0
-    while i < 16 { mem.w8(rnd + i, sys.get_byte(i)); i += 1 }
-    let _ = r
-    let aux: [14]u64 = [3, phdr, 4, 56, 5, phnum, 6, 4096, 9, entry, 25, rnd, 0, 0]
-    // argc + argv[0] + NULL + envp の NULL + 補助ベクタ（14 ワード）＝ 18 ワード。16 バイト境界にそろえる
-    let sp = (p - 18 * 8) & !0xF
-    mem.w64(sp, 1)
-    mem.w64(sp + 8, argv0)
-    mem.w64(sp + 16, 0)
-    mem.w64(sp + 24, 0)
-    i = 0
-    while i < 14 { mem.w64(sp + 32 + 8 * i, aux[i as usize]); i += 1 }
-    sp
-}
-
 // ---------------- シグナルの配送 ----------------
 
 fn regs_of(t: u64) -> Option[[18]u64] {
@@ -147,7 +73,7 @@ fn finish(t: u64, reply: u64, v: i64, syscall: bool, first: u64) {
         let act = sig.action(s)
         if act == sig.ACT_IGNORE { s = 0; continue }
         if act == sig.ACT_TERM {
-            calls.exit_group(128 + s)
+            calls.die(s)
             calls.free_reply(reply)
             return
         }
@@ -158,7 +84,7 @@ fn finish(t: u64, reply: u64, v: i64, syscall: bool, first: u64) {
                 let saved = st.thr(t).sigmask
                 if !sig.build_frame(t, s, &mut g, saved) || !set_regs(t, &g) {
                     k.log("cannot deliver a signal (no SA_RESTORER or bad stack); terminating")
-                    calls.exit_group(128 + sig.SIGSEGV)
+                    calls.die(sig.SIGSEGV)
                     calls.free_reply(reply)
                     return
                 }
@@ -192,17 +118,26 @@ fn fault_signal(t: u64, label: u64, addr: u64, err: u64, rip: u64, reply: u64) -
 
 /// 待ちの要求を進め（期限・ソケットの状態・futex）、シグナルが来たものは EINTR で終え、alarm を鳴らす
 fn continue_loop(now: u64) {
-    // SAFETY: 互換レイヤは単一スレッド
-    unsafe {
-        if st.ALARM_AT != 0 && now >= st.ALARM_AT {
-            st.PROC_PENDING |= sig.bit(sig.SIGALRM)
-            st.ALARM_AT = if st.ALARM_INTERVAL != 0 { now + st.ALARM_INTERVAL } else { 0 }
+    let mut c: u64 = 0
+    while c < proc.NPROC as u64 {
+        if proc.live(c) {
+            proc.switch_to(c)
+            // SAFETY: 互換レイヤは単一スレッド
+            unsafe {
+                if st.ALARM_AT != 0 && now >= st.ALARM_AT {
+                    st.PROC_PENDING |= sig.bit(sig.SIGALRM)
+                    st.ALARM_AT = if st.ALARM_INTERVAL != 0 { now + st.ALARM_INTERVAL } else { 0 }
+                }
+            }
         }
+        c += 1
     }
     let mut j: usize = 0
     while j < st.NPEND {
         let p = *st.pend(j)
-        if p.kind != st.P_NONE {
+        // 待ちはそのスレッドのプロセスの状態（記述子・メモリ・シグナル）で進める
+        if p.kind != st.P_NONE { proc.switch_to(st.thr(p.thread).proc) }
+        if st.pend(j).kind != st.P_NONE {
             match calls.retry(&p, now) {
                 Some(v) => {
                     st.pend(j).kind = st.P_NONE
@@ -237,6 +172,7 @@ fn kick_running() {
     while t < st.NTHR as u64 {
         let th = *st.thr(t)
         if th.alive && !th.kicked && !waiting(t) {
+            proc.switch_to(th.proc)
             let s = sig.deliverable(t)
             if s != 0 {
                 if sig.action(s) == sig.ACT_IGNORE { sig.take(t, s) } else {
@@ -270,8 +206,7 @@ fn service_queries() {
         if s == 0 || s > 64 { sys.reply(server.S_REPLY, 0, 1, [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0]); }
         else if x { sys.reply(server.S_REPLY, 0, 1, [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]); }
         else {
-            // SAFETY: 同上
-            unsafe { st.PROC_PENDING |= sig.bit(s) }
+            *proc.pending(0) |= sig.bit(s)
             sys.reply(server.S_REPLY, 0, 1, [kura_abi.OK, 0, 0, 0]);
         }
     } else if q.err() == kura_abi.OK {
@@ -294,6 +229,7 @@ extern "C" fn _start(info: u64) -> ! {
     st.alloc_fd(con)
     st.alloc_fd(con)
     // 自分の Endpoint（アプリのスレッドの syscall を受ける）と Reply の置き場
+    proc.init()
     let ep = k.make(kura_abi.OBJ_ENDPOINT, 0)
     // SAFETY: 起動時に一度だけ書く
     unsafe { calls.EP_SLOT = ep }
@@ -310,19 +246,20 @@ extern "C" fn _start(info: u64) -> ! {
             loop { service_queries(); sys.recv_timeout(ep, 0, 50_000_000) }
         }
     }
-    let img = &initrd()[off..off + len]
-    let (entry, phdr, phnum) = match load(img) {
+    let src = exec.initrd_src(off as u64, len as u64)
+    exec.set_args_simple(name)
+    let started = match exec.check(&src) { Some(img) => exec.start(&src, &img), None => None }
+    let (entry, sp) = match started {
         Some(x) => x
         None => {
-            k.log("cannot load the application (not a static x86-64 ELF, W+X segment, or out of memory)")
+            k.log("cannot load the application (not an x86-64 ELF, W+X segment, missing dynamic linker, or out of memory)")
             loop { service_queries(); sys.recv_timeout(ep, 0, 50_000_000) }
         }
     }
-    let sp = stack(entry, phdr, phnum)
     let mut regs: [18]u64 = [0; 18]
     regs[0] = entry
     regs[1] = sp
-    if !calls.spawn_thread(0, &regs) {
+    if !calls.spawn_thread(0, &regs, proc.PID0) {
         k.log("cannot create the application thread")
         loop { service_queries(); sys.recv_timeout(ep, 0, 50_000_000) }
     }
@@ -335,6 +272,8 @@ extern "C" fn _start(info: u64) -> ! {
         if r.err() == kura_abi.OK && r.label() >= 0xF00 && r.label() < 0xF10 && r.badge() >= 1 {
             // このスレッドはカーネルで止まった：割込みの依頼は果たされた（カーネルもフォールトを送るときに落とす）
             st.thr(r.badge() - 1).kicked = false
+            // 要求はそのスレッドのプロセスとして扱う
+            proc.switch_to(st.thr(r.badge() - 1).proc)
         }
         if r.err() == kura_abi.OK && r.label() == kura_abi.L_FAULT_INTERRUPT {
             // 計算中に止めた：届けるシグナルがあればハンドラへ向け（FPU の状態も保存）、なければそのまま再開させる
@@ -352,7 +291,7 @@ extern "C" fn _start(info: u64) -> ! {
                 }
                 if !ok {
                     k.log("bad signal frame in rt_sigreturn; terminating")
-                    calls.exit_group(128 + sig.SIGSEGV)
+                    calls.die(sig.SIGSEGV)
                     calls.free_reply(reply)
                 }
                 continue_loop(now)
@@ -378,6 +317,11 @@ extern "C" fn _start(info: u64) -> ! {
             // ハンドラのない例外：Linux と同じくシグナルで終わる（終了コード 128 + シグナル番号。SIGSEGV なら 139）
             io.puts("linux: ")
             io.put_bytes(name)
+            if proc.cur() != 0 {
+                io.puts(" (process ")
+                io.dec(proc.p(proc.cur()).pid)
+                io.puts(")")
+            }
             io.puts(" fault (label ")
             io.hex(r.label())
             io.puts(", address ")
@@ -385,7 +329,7 @@ extern "C" fn _start(info: u64) -> ! {
             io.puts(", rip ")
             io.hex(r.mr(2))
             io.puts(")\n")
-            calls.exit_group(128 + fault_sig(r.label()))
+            calls.die(fault_sig(r.label()))
             calls.free_reply(reply)
         } else {
             calls.free_reply(reply)

@@ -1,0 +1,168 @@
+//! プロセス（fork・wait4、FR-25）。1 つの互換レイヤが複数のプロセスを扱う。
+//! プロセスごとの状態（記述子の表・シグナルのハンドラと保留・alarm・umask・作業ディレクトリ・brk と mmap の位置）は、
+//! 今のプロセスのものを st と mem の変数に置き、他のプロセスのものをこの表に保存しておく（switch_to で入れ替える）。
+//! パイプ・eventfd・epoll・ソケット（サーバの資源）は互換レイヤ全体で共有し、fork した子と親で同じものを指す。
+//! スレッドの表（st.THR）も全体で 1 つで、各スレッドは属するプロセスを持つ。
+
+use kura_linux.st
+use kura_linux.mem
+use kura_linux.k
+
+pub const NPROC: usize = mem.NPROC
+/// 最初のプロセスの番号（Linux の pid）。新しいスレッド・プロセスには順に番号を振る
+pub const PID0: u64 = 1000
+
+@derive(Clone, Copy)
+pub struct Proc {
+    pub used: bool
+    /// 終わって親の wait4 を待っている
+    pub zombie: bool
+    pub pid: u64
+    /// 親のプロセス（表の番号）
+    pub parent: u64
+    /// アドレス空間（0 番は互換レイヤと同じ k.VS）。終わった後も使い回す
+    pub vs: u64
+    /// wait4 に返す状態（終了コード << 8、またはシグナル番号）
+    pub status: u64
+    /// vfork の親のスレッド + 1（子が execve か終了するまで親を待たせる）
+    pub vfork_parent: u64
+    // ---- 今のプロセスでないときに保存しておく状態 ----
+    pub fds: [64]st.Fd
+    sa: [65]st.SigAct
+    pub pending: u64
+    pub alarm_at: u64
+    pub alarm_interval: u64
+    umask: u64
+    cwd: [256]u8
+    cwd_len: usize
+    brk_start: u64
+    brk: u64
+    mmap_next: u64
+}
+
+static mut PROCS: [8]Proc = [Proc {
+    used: false, zombie: false, pid: 0, parent: 0, vs: 0, status: 0, vfork_parent: 0,
+    fds: [st.Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false }; 64],
+    sa: [st.SigAct { handler: 0, flags: 0, mask: 0, restorer: 0 }; 65],
+    pending: 0, alarm_at: 0, alarm_interval: 0, umask: 0, cwd: [0; 256], cwd_len: 0, brk_start: 0, brk: 0, mmap_next: 0
+}; 8]
+static mut CUR: u64 = 0
+static mut NEXT_ID: u64 = PID0 + 1
+
+pub fn p(i: u64) -> &'static mut Proc {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe { &mut PROCS[(i as usize) & 7] }
+}
+
+pub fn cur() -> u64 {
+    // SAFETY: 同上
+    unsafe { CUR }
+}
+
+/// 最初のプロセス（互換レイヤと同じ空間）を登録する
+pub fn init() {
+    let q = p(0)
+    q.used = true
+    q.pid = PID0
+    q.parent = 0
+    q.vs = k.VS
+}
+
+/// 新しいスレッド・プロセスの番号
+pub fn new_id() -> u64 {
+    // SAFETY: 同上
+    unsafe {
+        let v = NEXT_ID
+        NEXT_ID += 1
+        v
+    }
+}
+
+/// 今のプロセスの状態を表の i 番に写す（switch_to と fork が使う）
+pub fn save_into(i: u64) {
+    let q = p(i)
+    // SAFETY: 同上
+    unsafe {
+        q.fds = st.FDS
+        q.sa = st.SA
+        q.pending = st.PROC_PENDING
+        q.alarm_at = st.ALARM_AT
+        q.alarm_interval = st.ALARM_INTERVAL
+        q.umask = st.UMASK
+        q.cwd = st.CWD
+        q.cwd_len = st.CWD_LEN
+        q.brk_start = mem.BRK_START
+        q.brk = mem.BRK
+        q.mmap_next = mem.MMAP_NEXT
+    }
+}
+
+fn load(i: u64) {
+    let q = *p(i)
+    // SAFETY: 同上
+    unsafe {
+        st.FDS = q.fds
+        st.SA = q.sa
+        st.PROC_PENDING = q.pending
+        st.ALARM_AT = q.alarm_at
+        st.ALARM_INTERVAL = q.alarm_interval
+        st.UMASK = q.umask
+        st.CWD = q.cwd
+        st.CWD_LEN = q.cwd_len
+        mem.BRK_START = q.brk_start
+        mem.BRK = q.brk
+        mem.MMAP_NEXT = q.mmap_next
+        CUR = i
+    }
+    mem.set_proc(i, q.vs)
+}
+
+/// 今のプロセスを i にする
+pub fn switch_to(i: u64) {
+    if i == cur() { return }
+    save_into(cur())
+    load(i)
+}
+
+/// pid のプロセス（生きているものとゾンビ）
+pub fn find_pid(pid: u64) -> Option[u64] {
+    let mut i: u64 = 0
+    while i < NPROC as u64 {
+        if p(i).used && p(i).pid == pid { return Some(i) }
+        i += 1
+    }
+    None
+}
+
+/// 空いている表の番号（VSpace を残しているものを先に使う）
+pub fn alloc() -> Option[u64] {
+    let mut best: Option[u64] = None
+    let mut i: u64 = 1
+    while i < NPROC as u64 {
+        if !p(i).used {
+            if p(i).vs != 0 { return Some(i) }
+            if best.is_none() { best = Some(i) }
+        }
+        i += 1
+    }
+    best
+}
+
+/// プロセス i に送られた保留中のシグナル（今のプロセスなら st の変数）
+pub fn pending(i: u64) -> &'static mut u64 {
+    // SAFETY: 同上
+    if i == cur() { unsafe { &mut st.PROC_PENDING } } else { &mut p(i).pending }
+}
+
+/// プロセス i の記述子 j（今のプロセスなら st の表）
+pub fn fd_of(i: u64, j: u64) -> st.Fd {
+    if i == cur() { *st.fd(j) } else { p(i).fds[(j as usize) & 63] }
+}
+
+/// プロセス i のシグナル s のハンドラ（今のプロセスなら st の表）
+pub fn handler_of(i: u64, s: u64) -> u64 {
+    if i == cur() { st.sa(s).handler } else { p(i).sa[(s as usize) % 65].handler }
+}
+
+/// 生きている（ゾンビでない）プロセスか
+pub fn live(i: u64) -> bool { p(i).used && !p(i).zombie }

@@ -184,7 +184,7 @@ core = 3
 initrd = true
 linux_app = "hello-linux"
 caps = [
-  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3003 },
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3013 },
   { to = "net",   kind = "endpoint", rights = "W", badge = 0x11F90 },
   { to = "keys",  kind = "endpoint", rights = "W", badge = 2 },
   # TCP のソケットのデータをネットワークサーバと共有リングで受け渡す（ゼロコピー）

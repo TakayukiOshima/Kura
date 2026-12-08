@@ -7,6 +7,7 @@
 
 use kura_linux.st
 use kura_linux.mem
+use kura_linux.proc
 use kura_libos.sys
 use kura_abi
 
@@ -21,8 +22,6 @@ const SA_RESTORER: u64 = 0x0400_0000
 const SA_NODEFER: u64 = 0x4000_0000
 const SA_RESETHAND: u64 = 0x8000_0000
 
-/// アプリのプロセス番号（calls.PID と同じ）
-const PID: u64 = 1000
 
 pub const ACT_IGNORE: u64 = 0
 pub const ACT_TERM: u64 = 1
@@ -117,7 +116,7 @@ pub fn build_frame(t: u64, s: u64, regs: &mut [18]u64, saved_mask: u64) -> bool 
         st.thr(t).si_code = 0
         st.thr(t).si_addr = 0
     } else {
-        mem.w32(info + 16, PID as u32)
+        mem.w32(info + 16, proc.p(proc.cur()).pid as u32)
     }
     regs[0] = a.handler
     regs[1] = frame

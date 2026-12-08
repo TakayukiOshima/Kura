@@ -137,6 +137,22 @@ def build_linux_test(name="hello"):
     return out
 
 
+def build_dyn_tests():
+    """動的リンクの試験（FR-25）：同じ C のプログラムを musl と glibc で動的リンクし（PIE）、動的リンカと libc を initrd の lib/・lib64/ に入れる。
+    互換レイヤは PT_INTERP の動的リンカを /lib・/lib64（ファイルサーバが署名済みの initrd から読取専用で出す）から読み込む"""
+    src = os.path.join(KURA, "tests", "linux", "dyn.c")
+    musl = os.path.join(BUILD, "dyn-musl")
+    glibc = os.path.join(BUILD, "dyn-glibc")
+    os.makedirs(BUILD, exist_ok=True)
+    sh(["musl-gcc", "-O2", "-Wl,--build-id=none", "-o", musl, src])
+    sh(["gcc", "-O2", "-o", glibc, src])
+    rd = lambda p: open(os.path.realpath(p), "rb").read()
+    return [("bin/dyn-musl", rd(musl)), ("bin/dyn-glibc", rd(glibc)),
+            ("lib/ld-musl-x86_64.so.1", rd("/lib/ld-musl-x86_64.so.1")),
+            ("lib64/ld-linux-x86-64.so.2", rd("/lib64/ld-linux-x86-64.so.2")),
+            ("lib/x86_64-linux-gnu/libc.so.6", rd("/lib/x86_64-linux-gnu/libc.so.6"))]
+
+
 # 本物の nginx（T-12、FR-25）。Ubuntu のアーカイブにある上流の tar（nginx.org の配布物と同じもの）を SHA-256 で確かめて使う
 NGINX_VERSION = "1.24.0"
 NGINX_URL = "http://archive.ubuntu.com/ubuntu/pool/main/n/nginx/nginx_%s.orig.tar.gz" % NGINX_VERSION
@@ -355,6 +371,7 @@ def build(tamper=False, fuzz=False, nginx=False):
         files.append((name, data))
     files.append(("hello-linux", open(build_linux_test(), "rb").read()))
     files.append(("httpd-linux", open(build_linux_test("httpd"), "rb").read()))
+    files += build_dyn_tests()
     files.append(("www/big.bin", big_file()))
     if nginx:
         files.append(("nginx-linux", open(build_nginx(), "rb").read()))

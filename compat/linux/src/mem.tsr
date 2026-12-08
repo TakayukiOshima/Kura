@@ -1,5 +1,8 @@
-//! アプリのメモリ（同じアドレス空間）：ページの表、ELF・brk・mmap・スタック、アプリのメモリの読み書き（範囲の検査付き）。
+//! アプリのメモリ：プロセスごとのページの表、ELF・brk・mmap・スタック、アプリのメモリの読み書き（範囲の検査付き）。
 //! 書込み可かつ実行可のページは作らない（W^X、SR-04）：PROT_WRITE と PROT_EXEC を同時に求められたら EACCES。
+//! 最初のプロセス（0 番）は互換レイヤと同じアドレス空間にあり、そのまま読み書きする。fork で作ったプロセスは自分の VSpace を持ち、
+//! 互換レイヤはそのページの Frame の複製を自分の空間の「窓」（WIN）にマップして読み書きする（要求ごとに作り直す）。
+//! 外した Frame は捨てずに取っておき、ゼロにして使い回す（カーネルの Untyped は切り出すだけで、解放しても戻らないため）。
 
 use kura_linux.k
 use kura_libos.inv
@@ -10,26 +13,70 @@ pub const PROT_READ: u64 = 1
 pub const PROT_WRITE: u64 = 2
 pub const PROT_EXEC: u64 = 4
 
-/// アプリのページ（仮想アドレス → Frame のスロットと権限）。開番地法のハッシュ表
-const NP: usize = 8192
-static mut PVA: [8192]u64 = [0; 8192]
-static mut PSLOT: [8192]u64 = [0; 8192]
-static mut PPROT: [8192]u8 = [0; 8192]
+/// アプリのページ（キー = 仮想アドレス | プロセス番号 → Frame のスロットと権限）。全プロセスで 1 つの開番地法のハッシュ表。
+/// キー 0 は空き、1 は削除の印（どちらもページ 0 で、使われない）
+const NP: usize = 16384
+static mut PVA: [16384]u64 = [0; 16384]
+static mut PSLOT: [16384]u64 = [0; 16384]
+static mut PPROT: [16384]u8 = [0; 16384]
 
+/// 今のプロセス（proc が切り替える）とその VSpace
+static mut CURP: u64 = 0
+static mut VSP: u64 = k.VS
+
+/// 今のプロセスの brk と mmap の位置（proc がプロセスごとに保存する）
 pub static mut BRK_START: u64 = 0
 pub static mut BRK: u64 = 0
 pub static mut MMAP_NEXT: u64 = 0x0000_0010_0000_0000
+pub const MMAP_BASE: u64 = 0x0000_0010_0000_0000
 pub const STACK_TOP: u64 = 0x0000_7FF0_0000_0000
 
-fn h(va: u64) -> usize { ((va >> 12).wrapping_mul(0x9E37_79B9) % (NP as u64)) as usize }
+/// 他のプロセスのページを読み書きする窓（互換レイヤの空間の、アプリが使えない範囲 [1 GiB, 64 GiB) の中）
+const WIN: u64 = 0x0000_0008_0000_0000
+const WINP: usize = 1024
+static mut WKEY: [1024]u64 = [0; 1024]
+static mut WSLOT: [1024]u64 = [0; 1024]
+static mut WNEXT: usize = 0
+/// 最後に引いた窓の範囲（同じページを続けて読むとき、表を探さない）
+static mut LAST_KEY: u64 = 0
+static mut LAST_I: usize = 0
+static mut LAST_N: usize = 0
+/// 内容を書く・ゼロにする・写すときに Frame を一時的に置く場所（2 ページ）
+const SCRATCH: u64 = 0x0000_0009_0000_0000
 
-fn find(va: u64) -> Option[usize] {
-    let mut i = h(va)
+/// 使い回す Frame（マップしていない、内容は残っている）
+const NFREE: usize = 2048
+static mut FREE: [2048]u64 = [0; 2048]
+static mut NFREE_USED: usize = 0
+
+/// プロセスごとに作ったページテーブル（VSpace と一緒に使い回すので数えるだけ）
+pub const NPROC: usize = 8
+
+pub fn proc() -> u64 {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe { CURP }
+}
+
+/// 今のプロセスを p（VSpace vs）にする。窓は前のプロセスのものなので捨てる
+pub fn set_proc(p: u64, vs: u64) {
+    win_reset()
+    // SAFETY: 同上
+    unsafe {
+        CURP = p
+        VSP = vs
+    }
+}
+
+fn key(va: u64) -> u64 { (va & !0xFFF) | proc() }
+fn h(kk: u64) -> usize { (((kk >> 12) ^ ((kk & 0xFFF) << 24)).wrapping_mul(0x9E37_79B9) % (NP as u64)) as usize }
+
+fn find_key(kk: u64) -> Option[usize] {
+    let mut i = h(kk)
     let mut n = 0
     while n < NP {
         // SAFETY: 互換レイヤは単一スレッド
         let v = unsafe { PVA[i] }
-        if v == va { return Some(i) }
+        if v == kk { return Some(i) }
         if v == 0 { return None }
         i = (i + 1) % NP
         n += 1
@@ -37,14 +84,16 @@ fn find(va: u64) -> Option[usize] {
     None
 }
 
-fn insert(va: u64, slot: u64, prot: u64) -> bool {
-    let mut i = h(va)
+fn find(va: u64) -> Option[usize] { find_key(key(va)) }
+
+fn insert_key(kk: u64, slot: u64, prot: u64) -> bool {
+    let mut i = h(kk)
     let mut n = 0
     while n < NP {
         // SAFETY: 同上
         unsafe {
             if PVA[i] == 0 || PVA[i] == 1 {
-                PVA[i] = va
+                PVA[i] = kk
                 PSLOT[i] = slot
                 PPROT[i] = prot as u8
                 return true
@@ -60,43 +109,107 @@ fn perm_of(prot: u64) -> u64 {
     if prot & PROT_EXEC != 0 { kura_abi.MAP_RX } else if prot & PROT_WRITE != 0 { kura_abi.MAP_RW } else { kura_abi.MAP_R }
 }
 
+/// Frame を空間 vs の va にマップする。途中の表がなければ作る
+fn map_in(vs: u64, f: u64, va: u64, perm: u64) -> u64 {
+    let mut n = 0
+    loop {
+        let e = inv.frame_map(f, vs, va, perm)
+        if e != kura_abi.E_FAILED_LOOKUP || n > 3 { return e }
+        let pt = k.make(kura_abi.OBJ_PAGE_TABLE, 0)
+        if pt == 0 { return kura_abi.E_NOT_ENOUGH_MEMORY }
+        inv.pt_map(pt, vs, va)
+        n += 1
+    }
+}
+
+fn map_page(f: u64, va: u64, perm: u64) -> u64 {
+    // SAFETY: 同上
+    map_in(unsafe { VSP }, f, va, perm)
+}
+
+/// Frame f を互換レイヤの空間の SCRATCH + at に読み書き可でマップする
+fn scratch(f: u64, at: u64) -> bool { k.map(f, SCRATCH + at, kura_abi.MAP_RW) == kura_abi.OK }
+
+fn zero_at(va: u64) {
+    let mut o: u64 = 0
+    // SAFETY: va は直前に読み書き可でマップした 4 KiB
+    while o < 4096 { unsafe { intrinsics.volatile_store((va + o) as *mut u64, 0) }; o += 8 }
+}
+
+/// 新しいゼロの Frame（使い回せるものがあればゼロにして使う）
+fn frame() -> u64 {
+    // SAFETY: 同上
+    unsafe {
+        while NFREE_USED > 0 {
+            NFREE_USED -= 1
+            let f = FREE[NFREE_USED]
+            if scratch(f, 0) {
+                zero_at(SCRATCH)
+                inv.frame_unmap(f)
+                return f
+            }
+            k.free_slot(f)
+        }
+    }
+    k.make(kura_abi.OBJ_FRAME, 12)
+}
+
+/// Frame を外して取っておく（置き場がいっぱいなら捨てる）
+fn release(f: u64) {
+    inv.frame_unmap(f)
+    // SAFETY: 同上
+    unsafe {
+        if NFREE_USED < NFREE {
+            FREE[NFREE_USED] = f
+            NFREE_USED += 1
+            return
+        }
+    }
+    k.free_slot(f)
+}
+
 /// va（4 KiB 境界）に新しいゼロのページを作る
 pub fn new_page(va: u64, prot: u64) -> bool {
     if find(va).is_some() { return true }
-    let f = k.make(kura_abi.OBJ_FRAME, 12)
+    let f = frame()
     if f == 0 { return false }
-    if k.map(f, va, perm_of(prot)) != kura_abi.OK {
-        k.free_slot(f)
+    if map_page(f, va, perm_of(prot)) != kura_abi.OK {
+        release(f)
         return false
     }
-    insert(va, f, prot)
+    insert_key(key(va), f, prot)
 }
 
-/// 内容付きのページ：まず RW でマップして写し、最終の権限でマップし直す
+/// 内容付きのページ：一時的に互換レイヤの空間にマップして写し、最終の権限でアプリの空間にマップする
 pub fn new_page_with(va: u64, prot: u64, data: &[]u8, off: u64) -> bool {
-    let f = k.make(kura_abi.OBJ_FRAME, 12)
+    let f = frame()
     if f == 0 { return false }
-    if k.map(f, va, kura_abi.MAP_RW) != kura_abi.OK { return false }
+    if !scratch(f, 0) {
+        release(f)
+        return false
+    }
     let mut i: u64 = 0
     while i < data.len() as u64 && off + i < 4096 {
-        // SAFETY: va は直前に読み書き可でマップした 4 KiB
-        unsafe { *((va + off + i) as *mut u8) = data[i as usize] }
+        // SAFETY: SCRATCH は直前に読み書き可でマップした 4 KiB
+        unsafe { *((SCRATCH + off + i) as *mut u8) = data[i as usize] }
         i += 1
     }
-    if perm_of(prot) != kura_abi.MAP_RW {
-        inv.frame_unmap(f)
-        if k.map(f, va, perm_of(prot)) != kura_abi.OK { return false }
+    inv.frame_unmap(f)
+    if map_page(f, va, perm_of(prot)) != kura_abi.OK {
+        release(f)
+        return false
     }
-    insert(va, f, prot)
+    insert_key(key(va), f, prot)
 }
 
 pub fn free_page(va: u64) {
     match find(va) {
         Some(i) => {
+            // 窓に複製があれば先に捨てる（同じアドレスに別のページが来たとき古い内容を見ないように）
+            win_reset()
             // SAFETY: 互換レイヤは単一スレッド
             let s = unsafe { PSLOT[i] }
-            inv.frame_unmap(s)
-            k.free_slot(s)
+            release(s)
             // SAFETY: 同上（削除の印 1）
             unsafe { PVA[i] = 1 }
         }
@@ -116,7 +229,7 @@ pub fn protect(addr: u64, len: u64, prot: u64) -> i64 {
                 // SAFETY: 同上
                 let s = unsafe { PSLOT[i] }
                 inv.frame_unmap(s)
-                if k.map(s, va, perm_of(prot)) != kura_abi.OK { return -12 }
+                if map_page(s, va, perm_of(prot)) != kura_abi.OK { return -12 }
                 // SAFETY: 同上
                 unsafe { PPROT[i] = prot as u8 }
             }
@@ -150,37 +263,117 @@ pub fn ok(addr: u64, len: u64, write: bool) -> bool {
     true
 }
 
+// ---------------- 窓 ----------------
+
+/// 窓を空にする（複製した Frame を外して消す）
+pub fn win_reset() {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe {
+        let mut i: usize = 0
+        while i < WNEXT {
+            inv.frame_unmap(WSLOT[i])
+            k.free_slot(WSLOT[i])
+            WKEY[i] = 0
+            i += 1
+        }
+        WNEXT = 0
+        LAST_N = 0
+    }
+}
+
+/// 今のプロセスの [addr, addr+len)（ok() で検査済み）を互換レイヤから読み書きできるアドレス。
+/// 0 番のプロセスはそのまま、他は窓に続けてマップする（一度に WINP ページまで）
+fn at(addr: u64, len: u64) -> u64 {
+    if proc() == 0 || len == 0 { return addr }
+    let first = addr & !0xFFF
+    let n = ((((addr + len - 1) & !0xFFF) - first) >> 12) as usize + 1
+    let kf = key(first)
+    // SAFETY: 同上
+    unsafe {
+        if LAST_N > 0 && kf >= LAST_KEY && kf + ((n as u64 - 1) << 12) < LAST_KEY + ((LAST_N as u64) << 12) {
+            return WIN + ((LAST_I as u64) << 12) + (kf - LAST_KEY) + (addr & 0xFFF)
+        }
+        let mut i: usize = 0
+        while i + n <= WNEXT {
+            if WKEY[i] == kf {
+                let mut j: usize = 1
+                while j < n && WKEY[i + j] == kf + ((j as u64) << 12) { j += 1 }
+                if j == n {
+                    LAST_KEY = kf
+                    LAST_I = i
+                    LAST_N = n
+                    return WIN + ((i as u64) << 12) + (addr & 0xFFF)
+                }
+            }
+            i += 1
+        }
+    }
+    if n > WINP { return 0 }
+    // SAFETY: 同上
+    if unsafe { WNEXT } + n > WINP { win_reset() }
+    // SAFETY: 同上
+    let base = unsafe { WNEXT }
+    let mut j: usize = 0
+    while j < n {
+        let va = first + ((j as u64) << 12)
+        let i = match find(va) { Some(x) => x, None => return 0 }
+        let s = k.slot()
+        if s == 0 { return 0 }
+        // SAFETY: 同上
+        let src = unsafe { PSLOT[i] }
+        if inv.copy(k.CN, s, k.CN, src, kura_abi.R_ALL) != kura_abi.OK { k.free_slot(s); return 0 }
+        if k.map(s, WIN + (((base + j) as u64) << 12), kura_abi.MAP_RW) != kura_abi.OK { k.free_slot(s); return 0 }
+        // SAFETY: 同上
+        unsafe {
+            WKEY[base + j] = key(va)
+            WSLOT[base + j] = s
+            WNEXT = base + j + 1
+        }
+        j += 1
+    }
+    // SAFETY: 同上
+    unsafe {
+        LAST_KEY = kf
+        LAST_I = base
+        LAST_N = n
+    }
+    WIN + ((base as u64) << 12) + (addr & 0xFFF)
+}
+
+/// 一度に読み書きしてよい大きさ（他のプロセスの窓に収まる）
+pub const CHUNK: u64 = 256 * 1024
+
 pub fn bytes(addr: u64, len: u64) -> &'static []u8 {
-    // SAFETY: 呼出し元が ok() で検査した範囲
-    unsafe { intrinsics.slice_from_raw_parts(addr as *const u8, len as usize) }
+    // SAFETY: 呼出し元が ok() で検査した範囲（窓にマップ済み）
+    unsafe { intrinsics.slice_from_raw_parts(at(addr, len) as *const u8, len as usize) }
 }
 pub fn bytes_mut(addr: u64, len: u64) -> &'static mut []u8 {
     // SAFETY: 同上（書込み可を検査済み）
-    unsafe { intrinsics.slice_from_raw_parts_mut(addr as *mut u8, len as usize) }
+    unsafe { intrinsics.slice_from_raw_parts_mut(at(addr, len) as *mut u8, len as usize) }
 }
 pub fn r64(addr: u64) -> u64 {
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_load(addr as *const u64) }
+    unsafe { intrinsics.volatile_load(at(addr, 8) as *const u64) }
 }
 pub fn r32(addr: u64) -> u32 {
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_load(addr as *const u32) }
+    unsafe { intrinsics.volatile_load(at(addr, 4) as *const u32) }
 }
 pub fn w64(addr: u64, v: u64) {
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_store(addr as *mut u64, v) }
+    unsafe { intrinsics.volatile_store(at(addr, 8) as *mut u64, v) }
 }
 pub fn w32(addr: u64, v: u32) {
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_store(addr as *mut u32, v) }
+    unsafe { intrinsics.volatile_store(at(addr, 4) as *mut u32, v) }
 }
 pub fn w16(addr: u64, v: u16) {
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_store(addr as *mut u16, v) }
+    unsafe { intrinsics.volatile_store(at(addr, 2) as *mut u16, v) }
 }
 pub fn w8(addr: u64, v: u8) {
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_store(addr as *mut u8, v) }
+    unsafe { intrinsics.volatile_store(at(addr, 1) as *mut u8, v) }
 }
 
 /// NUL 終端の文字列を読む（最大 255 バイト）。読めなければ None
@@ -231,15 +424,57 @@ pub fn mmap_anon(len: u64, prot: u64) -> i64 {
     base as i64
 }
 
+/// [addr, addr+len) にアプリのページを置いてよいか（互換レイヤの領域・スタックの上と重ならない）
+pub fn app_range(addr: u64, len: u64) -> bool {
+    if addr < 0x1000 || bad_range(addr, len) { return false }
+    let hi = addr + len
+    !(hi > 0x4000_0000 && addr < 0x10_0000_0000) && hi <= STACK_TOP
+}
+
+/// 表の i 番が今のプロセスのページなら、その仮想アドレス
+fn mine(i: usize) -> Option[u64] {
+    // SAFETY: 互換レイヤは単一スレッド
+    let v = unsafe { PVA[i] }
+    if v > 1 && v & 0xFFF == proc() { Some(v & !0xFFF) } else { None }
+}
+
+/// 今のプロセスのページをすべて外す（execve・exit）。brk と mmap の位置も最初に戻す
+pub fn unmap_all() {
+    win_reset()
+    let mut live = false
+    let mut i: usize = 0
+    while i < NP {
+        match mine(i) {
+            Some(va) => free_page(va)
+            None => {}
+        }
+        // SAFETY: 同上
+        if unsafe { PVA[i] } > 1 { live = true }
+        i += 1
+    }
+    // SAFETY: 同上
+    unsafe {
+        // どのプロセスのページも残っていなければ削除の印を消す（探す長さを戻す）
+        if !live {
+            let mut j: usize = 0
+            while j < NP { PVA[j] = 0; j += 1 }
+        }
+        MMAP_NEXT = MMAP_BASE
+        BRK_START = 0
+        BRK = 0
+    }
+}
+
 pub fn munmap(addr: u64, len: u64) -> i64 {
     if addr & 0xFFF != 0 || bad_range(addr, len) { return -22 }
     if len / 4096 > NP as u64 {
         // 大きな範囲：表の中の、範囲に入るページだけを外す
         let mut i: usize = 0
         while i < NP {
-            // SAFETY: 互換レイヤは単一スレッド
-            let v = unsafe { PVA[i] }
-            if v > 1 && v >= addr && v < addr + len { free_page(v) }
+            match mine(i) {
+                Some(v) => if v >= addr && v < addr + len { free_page(v) }
+                None => {}
+            }
             i += 1
         }
         return 0
@@ -250,4 +485,50 @@ pub fn munmap(addr: u64, len: u64) -> i64 {
         va += 4096
     }
     0
+}
+
+/// fork：今のプロセスのページをすべて、プロセス child（VSpace vs）の同じアドレスに写す（書込み時の複製はしない）。
+/// 失敗なら false（途中まで作ったページは child の表に残るので、呼出し側が child を片付ける）
+pub fn copy_to(child: u64, vs: u64) -> bool {
+    win_reset()
+    let mut i: usize = 0
+    while i < NP {
+        match mine(i) {
+            Some(va) => {
+                // SAFETY: 互換レイヤは単一スレッド
+                let (src, prot) = unsafe { (PSLOT[i], PPROT[i] as u64) }
+                let f = frame()
+                if f == 0 { return false }
+                if !scratch(f, 0) { release(f); return false }
+                // 0 番のプロセスのページは互換レイヤの空間で読める（PROT_NONE も読取専用でマップしている）。他は複製を SCRATCH の 2 ページ目に置く
+                let mut tmp: u64 = 0
+                if proc() != 0 {
+                    tmp = k.slot()
+                    if tmp == 0 || inv.copy(k.CN, tmp, k.CN, src, kura_abi.R_ALL) != kura_abi.OK || !scratch(tmp, 4096) {
+                        if tmp != 0 { k.free_slot(tmp) }
+                        inv.frame_unmap(f)
+                        release(f)
+                        return false
+                    }
+                }
+                let from = if tmp == 0 { va } else { SCRATCH + 4096 }
+                let mut o: u64 = 0
+                while o < 4096 {
+                    // SAFETY: 写し先は SCRATCH にマップ済み、写し元は読めるアプリのページか、その複製
+                    unsafe { intrinsics.volatile_store((SCRATCH + o) as *mut u64, intrinsics.volatile_load((from + o) as *const u64)) }
+                    o += 8
+                }
+                if tmp != 0 {
+                    inv.frame_unmap(tmp)
+                    k.free_slot(tmp)
+                }
+                inv.frame_unmap(f)
+                if map_in(vs, f, va, perm_of(prot)) != kura_abi.OK { release(f); return false }
+                if !insert_key(va | child, f, prot) { release(f); return false }
+            }
+            None => {}
+        }
+        i += 1
+    }
+    true
 }

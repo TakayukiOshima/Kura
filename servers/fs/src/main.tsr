@@ -23,8 +23,18 @@ const AUDIT: &str = "/data/audit"
 const ETC: &str = "/srv/etc"
 const ETC_PREFIX: &str = "etc/"
 
-/// initrd の領域（AREA_WWW・AREA_ETC）の中のファイル名の接頭辞
-fn prefix(area: u64) -> &'static str { if area == AREA_ETC { ETC_PREFIX } else { WWW_PREFIX } }
+/// システムのファイル（Linux の動的リンカ・共有ライブラリ・実行ファイル）：署名済み initrd の lib/・lib64/・bin/（読取専用）
+const LIB: &str = "/lib"
+const LIB64: &str = "/lib64"
+const BIN: &str = "/bin"
+
+/// initrd の領域（AREA_WWW・AREA_ETC・AREA_LIB・AREA_LIB64・AREA_BIN）の中のファイル名の接頭辞
+fn prefix(area: u64) -> &'static str {
+    if area == AREA_ETC { ETC_PREFIX } else if area == AREA_LIB { "lib/" } else if area == AREA_LIB64 { "lib64/" } else if area == AREA_BIN { "bin/" } else { WWW_PREFIX }
+}
+
+/// initrd の中の読取専用の領域か
+fn initrd_area(area: u64) -> bool { area == AREA_WWW || area == AREA_ETC || area == AREA_LIB || area == AREA_LIB64 || area == AREA_BIN }
 
 const H_FREE: u64 = 0
 const H_ROFILE: u64 = 1
@@ -109,6 +119,9 @@ const AREA_DATA: u64 = 2
 const AREA_ETC: u64 = 3
 /// /data/audit（相対パスは /data からの "audit/..."）
 const AREA_AUDIT: u64 = 4
+const AREA_LIB: u64 = 5
+const AREA_LIB64: u64 = 6
+const AREA_BIN: u64 = 7
 
 /// 要求のパス（IPC バッファの from から n バイト）を正規化し、公開ディレクトリと相対パスに分ける。
 /// 許されていなければ PermissionDenied。戻り値は（エラー、領域、相対パスの開始、長さ）。正規化したパスは out
@@ -133,6 +146,18 @@ fn resolve(badge: u64, from: u64, n: u64, write: bool, out: &mut [256]u8) -> (u6
         match under(q, ETC) {
             Some(s) => return (if write { kura_abi.E_PERMISSION_DENIED } else { kura_abi.OK }, AREA_ETC, s, k),
             None => {}
+        }
+    }
+    if badge & kura_abi.FS_DIR_SYS != 0 {
+        let areas: [3]u64 = [AREA_LIB, AREA_LIB64, AREA_BIN]
+        let dirs: [3]&str = [LIB, LIB64, BIN]
+        let mut a: usize = 0
+        while a < 3 {
+            match under(q, dirs[a]) {
+                Some(s) => return (if write { kura_abi.E_PERMISSION_DENIED } else { kura_abi.OK }, areas[a], s, k),
+                None => {}
+            }
+            a += 1
         }
     }
     match under(q, AUDIT) {
@@ -189,7 +214,7 @@ fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
     let (e, area, s, k) = resolve(badge, 0, n, write, &mut norm)
     if e != kura_abi.OK { return [e, 0, 0, 0] }
     let rel = &norm[s..k]
-    if area == AREA_WWW || area == AREA_ETC {
+    if initrd_area(area) {
         if rel.len() == 0 {
             // ディレクトリのハンドルの off は領域（ReadDir で接頭辞を選ぶ）
             return match new_handle(Handle { kind: H_WWWDIR, owner: badge, off: area, len: 0, ino: 0, write: false, append: false }) {
