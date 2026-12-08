@@ -921,6 +921,28 @@ fn attest_tests() {
     let d1 = sys.call(CAP_TPM, kura_abi.TPM_QUOTE, sys.words_for(32), [0x3FF, 32, 0, 0]).mr(0)
     let d2 = sys.call(CAP_TPM, kura_abi.TPM_EVENT_LOG, 1, [0, 0, 0, 0]).mr(0)
     result("AT-3", d1 == kura_abi.E_PERMISSION_DENIED && d2 == kura_abi.E_PERMISSION_DENIED, "Quote and the event log need the attestation badge")
+    // AT-5：製造者が NV に入れた EK の証明書を少しずつ読み、全体が DER の SEQUENCE（30 82 長さ）で長さが合うこと。
+    // 権限のない送信権では拒まれる（署名と EK との一致はホストの検証者が確かめる）。swtpm-tools がなく EK の証明書がなければ SKIP
+    let c0 = sys.call(CAP_TPM_ATTEST, kura_abi.TPM_EK_CERT, 1, [0, 0, 0, 0])
+    if c0.mr(0) != kura_abi.OK {
+        io.puts("KTEST: AT-5 SKIP no EK certificate in the TPM's NV\n")
+        return
+    }
+    let total = c0.mr(2)
+    let head = [sys.get_byte(0), sys.get_byte(1), sys.get_byte(2), sys.get_byte(3)]
+    let mut got: u64 = c0.mr(1)
+    while got < total {
+        let r = sys.call(CAP_TPM_ATTEST, kura_abi.TPM_EK_CERT, 1, [got, 0, 0, 0])
+        if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { break }
+        got += r.mr(1)
+    }
+    let der_len = ((head[2] as u64) << 8 | head[3] as u64) + 4
+    let d3 = sys.call(CAP_TPM, kura_abi.TPM_EK_CERT, 1, [0, 0, 0, 0]).mr(0)
+    io.puts("KTEST: AT-5 EK certificate ")
+    io.dec(total)
+    io.puts(" bytes\n")
+    result("AT-5", got == total && head[0] == 0x30 && head[1] == 0x82 && der_len == total && d3 == kura_abi.E_PERMISSION_DENIED,
+           "the TPM's EK certificate is read from NV in chunks (a whole DER certificate) and needs the attestation badge")
 }
 
 /// AT-4：ホストの検証者（tools/kura.py）が TCP でエージェントに問い合わせ、Quote の署名・nonce・イベントログの再生・

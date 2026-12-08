@@ -3,7 +3,8 @@
 //! 封印した鍵と版の記録は PCR 8 が閉じているため、このサーバからも読み書きできない（ブートローダの中でだけ）。
 //! 遠隔証明（TPM_BADGE_ATTEST の送信権だけ）：ブートローダが渡したイベントログを返し、保証階層の主鍵の AK で PCR に署名し（Quote）、
 //! 検証者が EK に宛てて作った資格情報を開く（ActivateCredential：AK が EK と同じ TPM にあることの証明）。EK と AK は最初の要求のときに
-//! CreatePrimary で作り（同じ TPM なら毎回同じ鍵）、一時的なハンドルのまま持ち続ける。
+//! CreatePrimary で作り（同じ TPM なら毎回同じ鍵）、一時的なハンドルのまま持ち続ける。製造者が NV に入れた EK の証明書も返す
+//! （検証者が製造者の CA までたどり、EK が本物の TPM のものと確かめる）。
 //! TIS：ACCESS で locality を取り、STS の commandReady → FIFO へ書く → tpmGo → dataAvail の間 FIFO から読む。
 
 use kura_libos.{io, sys, server, rt}
@@ -312,6 +313,33 @@ fn activate(blob: &[]u8, secret: &[]u8, out: &mut [928]u8) -> Option[usize] {
     }
 }
 
+/// EK の証明書（NV_EK_CERT_RSA）の大きさ（なければ None）
+fn ek_cert_size() -> Option[u64] {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    tpm.nv_read_public(&mut c, tpm.NV_EK_CERT_RSA)
+    let (rc, n) = run(&c, &mut r)
+    if rc != 0 { return None }
+    tpm.nv_public_size(&r[0..n])
+}
+
+/// EK の証明書の pos から n バイト（n ≤ 512）を IPC バッファに置く
+fn ek_cert_chunk(pos: u64, n: u64) -> bool {
+    let mut c = Buf.new()
+    let mut r: [1024]u8 = [0; 1024]
+    tpm.nv_read(&mut c, tpm.NV_EK_CERT_RSA, 0, n, pos)
+    let (rc, rn) = run(&c, &mut r)
+    if rc != 0 { return false }
+    match tpm.nv_data(&r[0..rn]) {
+        Some((a, l)) => {
+            if l as u64 != n { return false }
+            sys.put_bytes(&r[a..a + l]);
+            true
+        }
+        None => false
+    }
+}
+
 /// 遠隔証明の要求が許された badge か（許されなければ監査に記録する）
 fn attest_allowed(badge: u64, label: u64) -> bool {
     if badge & kura_abi.TPM_BADGE_ATTEST != 0 { return true }
@@ -438,6 +466,22 @@ extern "C" fn _start(info: u64) -> ! {
                                 [kura_abi.OK, n as u64, 0, 0]
                             }
                             None => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
+                        }
+                    }
+                }
+                kura_abi.TPM_EK_CERT => {
+                    if !attest_allowed(badge, kura_abi.TPM_EK_CERT) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                        match ek_cert_size() {
+                            Some(total) => {
+                                let pos = if r.mr(0) > total { total } else { r.mr(0) }
+                                // NV_Read の 1 回の上限（TPM_PT_NV_BUFFER_MAX）より小さく切る
+                                let n = if total - pos > 512 { 512 } else { total - pos }
+                                if n > 0 && !ek_cert_chunk(pos, n) { [kura_abi.E_FAILED_LOOKUP, 1, 0, 0] } else {
+                                    len = sys.words_for(n)
+                                    [kura_abi.OK, n, total, 0]
+                                }
+                            }
+                            None => [kura_abi.E_FAILED_LOOKUP, 0, 0, 0]
                         }
                     }
                 }

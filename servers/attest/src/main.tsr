@@ -1,6 +1,6 @@
 //! 遠隔証明のエージェント（SR-07）。TCP の ATTEST_PORT（kura_abi.ATTEST_PORT）で検証者（tools/kura.py attest など）の要求を受け、
 //! TPM サーバに取り次ぐ：AK・EK の公開部分、ブートローダが渡したイベントログ、nonce を入れた Quote（AK の署名）、
-//! 検証者が EK に宛てて作った資格情報の ActivateCredential（AK が EK と同じ TPM にあることの証明）。
+//! 検証者が EK に宛てて作った資格情報の ActivateCredential（AK が EK と同じ TPM にあることの証明）、製造者が署名した EK の証明書。
 //! 持つのはネットワークサーバへの送信権（ATTEST_PORT の待受だけ）と、TPM サーバへの遠隔証明の送信権（TPM_BADGE_ATTEST）だけ。
 //! 秘密は持たない：返すものはどれも TPM が署名したか、検証者が Quote と照らして確かめる公開の情報（判断は検証者がする）。
 //! 要求・応答の形は kura_abi.ATTEST_PORT の説明を参照。
@@ -92,15 +92,15 @@ fn op_public(s: u64) -> bool {
     send_head(s, 0, n as u64) && send_all(s, &buf[0..n])
 }
 
-/// 'L'：イベントログ（TPM サーバから少しずつ受けて流す）
-fn op_log(s: u64) -> bool {
-    let first = sys.call(CAP_TPM, kura_abi.TPM_EVENT_LOG, 1, [0, 0, 0, 0])
+/// 'L'：イベントログ、'C'：EK の証明書（どちらも TPM サーバから少しずつ受けて流す。label は TPM_EVENT_LOG か TPM_EK_CERT）
+fn op_chunked(s: u64, label: u64) -> bool {
+    let first = sys.call(CAP_TPM, label, 1, [0, 0, 0, 0])
     if first.mr(0) != kura_abi.OK { return fail(s) }
     let total = first.mr(2)
     if !send_head(s, 0, total) { return false }
     let mut pos: u64 = 0
     while pos < total {
-        let r = sys.call(CAP_TPM, kura_abi.TPM_EVENT_LOG, 1, [pos, 0, 0, 0])
+        let r = sys.call(CAP_TPM, label, 1, [pos, 0, 0, 0])
         if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { return false }
         let mut chunk: [928]u8 = [0; 928]
         let mut k: u64 = 0
@@ -156,7 +156,8 @@ fn serve(s: u64) {
         let body = &req[0..n]
         let ok = match h[0] {
             0x50 => op_public(s)
-            0x4C => op_log(s)
+            0x4C => op_chunked(s, kura_abi.TPM_EVENT_LOG)
+            0x43 => op_chunked(s, kura_abi.TPM_EK_CERT)
             0x51 => op_quote(s, body)
             0x41 => op_activate(s, body)
             0x44 => {
