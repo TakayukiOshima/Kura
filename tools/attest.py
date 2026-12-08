@@ -202,8 +202,10 @@ def reference(esp, authenticode=None):
             "sig": hashlib.sha256(rd("kura/boot.sig")).digest(), "loader": authenticode(rd("EFI/BOOT/BOOTX64.EFI"))}
 
 
-def verify(host, port, ref, report, secure_boot=None):
-    """エージェントに問い合わせて確かめる。report(ok, msg) を検査ごとに呼ぶ。全部よければ True"""
+def verify(host, port, ref, report, secure_boot=None, negative=True):
+    """エージェントに問い合わせて確かめる。report(ok, msg) を検査ごとに呼ぶ。全部よければ True。
+    negative なら、別の名前で作った資格情報を TPM が開かないことも確かめる。これは EK での完全性の検査の失敗として TPM の
+    辞書攻撃の失敗回数を 1 つ増やす（TCG の EK のテンプレートは noDA でない）ので、同じ TPM で何度も行わないこと"""
     results = []
 
     def check(ok, msg):
@@ -226,11 +228,12 @@ def verify(host, port, ref, report, secure_boot=None):
         blob, enc = make_credential(ek, akname, secret)
         st, cert = ag.req("A", struct.pack(">H", len(blob)) + blob + enc)
         check(st == 0 and cert == secret, "ActivateCredential: the TPM holding the EK opened a credential bound to the AK's name")
-        wrong = bytearray(akname)
-        wrong[-1] ^= 1
-        blob2, enc2 = make_credential(ek, bytes(wrong), os.urandom(32))
-        st2, _ = ag.req("A", struct.pack(">H", len(blob2)) + blob2 + enc2)
-        check(st2 != 0, "a credential bound to another key's name is not opened")
+        if negative:
+            wrong = bytearray(akname)
+            wrong[-1] ^= 1
+            blob2, enc2 = make_credential(ek, bytes(wrong), os.urandom(32))
+            st2, _ = ag.req("A", struct.pack(">H", len(blob2)) + blob2 + enc2)
+            check(st2 != 0, "a credential bound to another key's name is not opened")
         # 2. Quote
         nonce = os.urandom(32)
         mask = sum(1 << i for i in QUOTE_PCRS)

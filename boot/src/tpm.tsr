@@ -48,6 +48,8 @@ pub struct Tpm {
     pub nonce: u64
     pub r: [1024]u8
     pub rn: usize
+    /// 次のポリシーのセッションで外す PCR（ファームウェアの更新の窓の封印を読むとき。0 なら通常）
+    pub window: u64
 }
 
 /// TCG2 プロトコルを探し、TPM が答えるか（PCR 0 を読めるか）確かめる
@@ -57,7 +59,7 @@ pub fn open(e: &Efi, nonce: u64) -> Option[Tpm] {
     efi.guid(gp, 0x607f766c, 0x7455, 0x42be, [0x93, 0x0b, 0xe4, 0xd7, 0x6d, 0xb2, 0x72, 0x0f])
     let mut iface: u64 = 0
     if call3(rd(e.bs + BS_LOCATE_PROTOCOL), gp, 0, &mut iface as *mut u64 as u64) != efi.EFI_SUCCESS || iface == 0 { return None }
-    let mut t = Tpm { p: iface, nonce: nonce, r: [0; 1024], rn: 0 }
+    let mut t = Tpm { p: iface, nonce: nonce, r: [0; 1024], rn: 0, window: 0 }
     let mut v: [32]u8 = [0; 32]
     if !t.pcr(0, &mut v) { return None }
     Some(t)
@@ -130,6 +132,51 @@ impl Tpm {
     /// 封印のポリシー（PCR 0・2・4・7・8 の今の値での PolicyPCR）の policyDigest
     pub fn seal_policy(&mut self) -> Option[[32]u8] { self.seal_policy_with(None, None) }
 
+    /// TPM のリセットの回数（ReadClock の resetCount、起動のたびに 1 増える）
+    pub fn reset_count(&mut self) -> Option[u64] {
+        let mut c = Buf.new()
+        tpm.read_clock(&mut c)
+        if self.run(&c) != 0 { return None }
+        tpm.clock_reset_count(self.resp())
+    }
+
+    /// ファームウェアの更新の窓の policyDigest：PolicyPCR（SEAL_PCRS から free を除いたもの、今の値）に続けて
+    /// PolicyCounterTimer（resetCount == reset）。TPM のリセットの回数が reset のとき（その 1 回の起動）だけ満たせる
+    pub fn window_policy(&mut self, free: u64, reset: u64) -> Option[[32]u8] {
+        let mask = tpm.pcr_mask(&tpm.SEAL_PCRS) & !free
+        let mut vals: [160]u8 = [0; 160]
+        let mut n: usize = 0
+        let mut k = 0
+        while k < 5 {
+            let i = tpm.SEAL_PCRS[k]
+            if mask >> i & 1 == 1 {
+                let mut v: [32]u8 = [0; 32]
+                if !self.pcr(i, &mut v) { return None }
+                let mut j = 0
+                while j < 32 { vals[n + j] = v[j]; j += 1 }
+                n += 32
+            }
+            k += 1
+        }
+        let pd = sha256.hash(&vals[0..n])
+        let mut c = Buf.new()
+        tpm.policy_pcr_prefix(&mut c, mask)
+        let mut m: [96]u8 = [0; 96]
+        let mut i = 0
+        while i < c.n { m[32 + i] = c.b[i]; i += 1 }
+        let mut j = 0
+        while j < 32 { m[32 + c.n + j] = pd[j]; j += 1 }
+        let d1 = sha256.hash(&m[0..32 + c.n + 32])
+        // policyDigest = H(d1 || CC_PolicyCounterTimer || H(operandB || offset || operation))
+        tpm.counter_timer_args(&mut c, reset, tpm.TIME_RESET_COUNT)
+        let args = sha256.hash(&c.b[0..c.n])
+        let mut m2: [68]u8 = [0; 68]
+        i = 0
+        while i < 32 { m2[i] = d1[i]; m2[36 + i] = args[i]; i += 1 }
+        m2[32] = 0; m2[33] = 0; m2[34] = 0x01; m2[35] = 0x6D
+        Some(sha256.hash(&m2))
+    }
+
     /// pcr4・pcr7 を与えれば、PCR 4（新しいブートローダ）・PCR 7（新しい dbx）だけその予測値にした policyDigest
     pub fn seal_policy_with(&mut self, pcr4: Option[[32]u8], pcr7: Option[[32]u8]) -> Option[[32]u8] {
         let mut vals: [160]u8 = [0; 160]
@@ -165,8 +212,15 @@ impl Tpm {
         if self.run(&c) != 0 { return 0 }
         let s = tpm.session_handle(self.resp())
         if s == 0 { return 0 }
-        tpm.policy_pcr(&mut c, s, tpm.pcr_mask(&tpm.SEAL_PCRS))
+        let free = self.window
+        tpm.policy_pcr(&mut c, s, tpm.pcr_mask(&tpm.SEAL_PCRS) & !free)
         if self.run(&c) != 0 { self.flush(s); return 0 }
+        if free != 0 {
+            // 窓の封印：今の TPM のリセットの回数（封印したときの次の起動の値でなければ、authPolicy と合わない）
+            let r = match self.reset_count() { Some(x) => x, None => { self.flush(s); return 0 } }
+            tpm.policy_counter_timer(&mut c, s, r, tpm.TIME_RESET_COUNT)
+            if self.run(&c) != 0 { self.flush(s); return 0 }
+        }
         s
     }
 
@@ -552,12 +606,20 @@ fn seal_into(t: &mut Tpm, owner: &[32]u8, slot: usize, policy: &[32]u8, key: &[3
 
 fn slot_name(s: usize) -> &'static str { if s == 0 { "A" } else { "B" } }
 
+/// 窓の封印で外す PCR の組（PCR 0 だけ、PCR 2 だけ、両方）
+const WINDOW_FREES: [3]u64 = [1, 4, 5]
+
 /// 機械の秘密を TPM から取り出す（どちらの置き場もなければ file_key か TPM の乱数で作って封印する）。
-/// 戻り値は (Handoff.tpm に加える旗, 取り出した置き場（0・1、取り出せなければ 2）)
-pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) -> (u64, usize) {
+/// まず通常のポリシー（PCR 0・2・4・7・8）で、だめならファームウェアの更新の窓のポリシー（PCR 0・2 を見ず、TPM のリセットの回数が
+/// 封印した次の起動のときだけ）で読む。戻り値は (Handoff.tpm に加える旗, 取り出した置き場（0・1、取り出せなければ 2）, 窓で外した PCR（通常は 0）)
+pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) -> (u64, usize, u64) {
     let mut kb: [32]u8 = [0; 32]
-    let policy = match t.seal_policy() { Some(p) => p, None => { serial.puts("KURA-BOOT: TPM: cannot read the PCRs\n"); return (0, 2) } }
+    let policy = match t.seal_policy() { Some(p) => p, None => { serial.puts("KURA-BOOT: TPM: cannot read the PCRs\n"); return (0, 2, 0) } }
     let mut written = false
+    let mut pass: usize = 0
+    while pass < 4 {
+    // pass 0 は通常のポリシー、1〜3 は窓のポリシー（WINDOW_FREES）
+    t.window = if pass == 0 { 0 } else { WINDOW_FREES[pass - 1] }
     let mut s: usize = 0
     while s < 2 {
         match t.nv_attrs(tpm.NV_KEY_SLOTS[s]) {
@@ -565,18 +627,26 @@ pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) 
                 if a & tpm.NV_WRITTEN != 0 {
                     written = true
                     if t.nv_read(tpm.NV_KEY_SLOTS[s], true, &mut kb) == 0 {
+                        let free = t.window
+                        t.window = 0
                         if file_key.is_some() {
                             serial.puts("KURA-BOOT: TPM: the machine key is sealed in the TPM; \\kura\\machine.key on the ESP is ignored (remove it)\n")
                         }
                         serial.puts("KURA-BOOT: TPM: machine key unsealed from slot ")
                         serial.puts(slot_name(s))
-                        serial.puts(" (PCR 0, 2, 4, 7, 8 match)\n")
+                        if free == 0 { serial.puts(" (PCR 0, 2, 4, 7, 8 match)\n") } else {
+                            serial.puts(" with the firmware update window (")
+                            serial.puts(free_name(free))
+                            serial.puts(" not checked, this boot only; ")
+                            serial.puts(kept_name(free))
+                            serial.puts(" match)\n")
+                        }
                         let auth = owner_auth(&kb)
                         let mut f = boot.TPM_KEY_SEALED
                         if ensure_owner_auth(t, &auth) { f |= boot.TPM_OWNER_AUTH } else { serial.puts("KURA-BOOT: TPM: WARNING: the owner authorization is not Kura's\n") }
                         *out = kb
                         wipe(&mut kb)
-                        return (f, s)
+                        return (f, s, free)
                     }
                 }
             }
@@ -584,9 +654,13 @@ pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) 
         }
         s += 1
     }
+    if !written { break }
+    pass += 1
+    }
+    t.window = 0
     if written {
         serial.puts("KURA-BOOT: TPM refused to unseal the machine key: firmware or boot loader differs from the sealed state; storage is unavailable\n")
-        return (boot.TPM_KEY_REFUSED, 2)
+        return (boot.TPM_KEY_REFUSED, 2, 0)
     }
     // 初回：ESP の鍵（なければ TPM の乱数）を封印する
     let from_file = match file_key {
@@ -600,12 +674,12 @@ pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) 
         }
         None => false
     }
-    if !from_file && !t.random(&mut kb) { serial.puts("KURA-BOOT: TPM: GetRandom failed\n"); return (0, 2) }
+    if !from_file && !t.random(&mut kb) { serial.puts("KURA-BOOT: TPM: GetRandom failed\n"); return (0, 2, 0) }
     let auth = owner_auth(&kb)
     if !ensure_owner_auth(t, &auth) {
         serial.puts("KURA-BOOT: TPM: the owner authorization is already set and does not come from this machine key; clear the TPM to provision\n")
         wipe(&mut kb)
-        return (if from_file { 0 } else { boot.TPM_KEY_REFUSED }, 2)
+        return (if from_file { 0 } else { boot.TPM_KEY_REFUSED }, 2, 0)
     }
     // 書かれていない置き場（前の封印の途中で止まったもの）は消す
     if t.nv_attrs(tpm.NV_KEY_SLOTS[1]).is_some() { t.nv_undefine(&auth, tpm.NV_KEY_SLOTS[1]); }
@@ -615,12 +689,12 @@ pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) 
         serial.hex(rc)
         serial.puts(")\n")
         wipe(&mut kb)
-        return (if from_file { 0 } else { boot.TPM_KEY_REFUSED }, 2)
+        return (if from_file { 0 } else { boot.TPM_KEY_REFUSED }, 2, 0)
     }
     serial.puts(if from_file { "KURA-BOOT: TPM: machine key from \\kura\\machine.key sealed to PCR 0, 2, 4, 7, 8 in slot A (write-locked)\n" } else { "KURA-BOOT: TPM: new machine key from the TPM's RNG sealed to PCR 0, 2, 4, 7, 8 in slot A (write-locked)\n" })
     *out = kb
     wipe(&mut kb)
-    (boot.TPM_KEY_SEALED | boot.TPM_KEY_PROVISIONED | boot.TPM_OWNER_AUTH, 0)
+    (boot.TPM_KEY_SEALED | boot.TPM_KEY_PROVISIONED | boot.TPM_OWNER_AUTH, 0, 0)
 }
 
 /// 新しいブートローダ（Authenticode のハッシュ app）のために、もう一方の置き場へ機械の秘密を封印し直す。
@@ -666,6 +740,61 @@ pub fn reseal_for_pcr7(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, p
     hex4(pcr7)
     serial.puts(".. from the event log)\n")
     Some(ns)
+}
+
+fn kept_name(free: u64) -> &'static str { if free == 1 { "PCR 2, 4, 7, 8" } else if free == 4 { "PCR 0, 4, 7, 8" } else { "PCR 4, 7, 8" } }
+
+fn free_name(free: u64) -> &'static str { if free == 1 { "PCR 0" } else if free == 4 { "PCR 2" } else { "PCR 0 and 2" } }
+
+/// ファームウェアの更新の窓を開く：PCR free（0・2）を見ず、TPM のリセットの回数が次の起動の値のときだけ読めるポリシーで、
+/// もう一方の置き場に機械の秘密を封印する。PCR 4・7・8 は今の値に結び付けたまま（Kura のブートローダの中で、同じ Secure Boot の
+/// 設定のときだけ）。次の起動で使われなくても、その次の起動からは TPM が満たさない。封印した置き場を返す
+pub fn open_window(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, free: u64) -> Option[usize] {
+    let r = match t.reset_count() { Some(x) => x, None => { serial.puts("KURA-BOOT: TPM: cannot read the reset count\n"); return None } }
+    let policy = match t.window_policy(free, r + 1) { Some(p) => p, None => return None }
+    let ns = 1 - slot
+    let rc = seal_into(t, owner, ns, &policy, key)
+    if rc != 0 { serial.puts("KURA-BOOT: TPM: sealing for the firmware update failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
+    serial.puts("KURA-BOOT: TPM: firmware update window opened: machine key sealed in slot ")
+    serial.puts(slot_name(ns))
+    serial.puts(" without ")
+    serial.puts(free_name(free))
+    serial.puts(" for the next boot only (TPM reset count ")
+    serial.dec(r + 1)
+    serial.puts("); update the firmware and reboot\n")
+    Some(ns)
+}
+
+/// 窓の封印（置き場 wslot）から鍵を取り出した起動で、新しいファームウェアの PCR（今の値）でもう一方の置き場に封印し直す。
+/// 窓の置き場は呼び出し側が消す（remove_other_seal）。封印した置き場を返す
+pub fn reseal_after_window(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, wslot: usize) -> Option[usize] {
+    let policy = match t.seal_policy() { Some(p) => p, None => return None }
+    let ns = 1 - wslot
+    let rc = seal_into(t, owner, ns, &policy, key)
+    if rc != 0 { serial.puts("KURA-BOOT: TPM: resealing for the new firmware failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
+    let mut p0: [32]u8 = [0; 32]
+    t.pcr(0, &mut p0);
+    serial.puts("KURA-BOOT: TPM: machine key resealed in slot ")
+    serial.puts(slot_name(ns))
+    serial.puts(" for the new firmware (PCR 0 ")
+    hex4(&p0)
+    serial.puts("..); the firmware update window is closed\n")
+    Some(ns)
+}
+
+/// 今のファームウェアの PCR 0・2 を表示する（ファームウェアの更新の申込みに書く値）
+pub fn show_firmware_pcrs(t: &mut Tpm) {
+    let mut p0: [32]u8 = [0; 32]
+    let mut p2: [32]u8 = [0; 32]
+    if !t.pcr(0, &mut p0) || !t.pcr(2, &mut p2) { return }
+    let d = "0123456789abcdef".as_bytes()
+    serial.puts("KURA-BOOT: TPM: firmware PCR 0 ")
+    let mut i = 0
+    while i < 32 { serial.putc(d[(p0[i] >> 4) as usize]); serial.putc(d[(p0[i] & 15) as usize]); i += 1 }
+    serial.puts(", PCR 2 ")
+    i = 0
+    while i < 32 { serial.putc(d[(p2[i] >> 4) as usize]); serial.putc(d[(p2[i] & 15) as usize]); i += 1 }
+    serial.puts("\n")
 }
 
 /// 置き場 s の封印を消す（dbx の更新をファームウェアが拒んだときの後始末）

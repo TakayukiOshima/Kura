@@ -58,6 +58,7 @@ integration() {
     python3 tools/kura.py test-rollback
     python3 tools/kura.py test-loader-update
     python3 tools/kura.py test-dbx
+    python3 tools/kura.py test-fw-update
     python3 tools/kura.py test-nginx
     KURA_SMP=1 python3 tools/kura.py test
     KURA_SMP=2 python3 tools/kura.py test

@@ -41,6 +41,12 @@ pub const CC_GET_CAPABILITY: u64 = 0x17A
 pub const CC_GET_RANDOM: u64 = 0x17B
 pub const CC_PCR_READ: u64 = 0x17E
 pub const CC_POLICY_PCR: u64 = 0x17F
+pub const CC_POLICY_COUNTER_TIMER: u64 = 0x16D
+pub const CC_READ_CLOCK: u64 = 0x181
+/// TPM_EO_EQ（PolicyCounterTimer の比較：等しい）
+pub const EO_EQ: u64 = 0
+/// TPMS_TIME_INFO の resetCount の位置（time 8 + clock 8）
+pub const TIME_RESET_COUNT: u64 = 16
 
 pub const RH_OWNER: u64 = 0x4000_0001
 pub const RH_NULL: u64 = 0x4000_0007
@@ -94,6 +100,8 @@ pub const NV_DISK_COUNTER: u64 = 0x0180_4B02
 /// 封印に使う PCR：0（ファームウェア）、2（オプション ROM）、4（ブートローダ）、7（セキュアブートの設定）、
 /// 8（Kura のブートローダが最後に「終わり」を記録する。0 のままの間 = ブートローダの中でだけ満たせる）
 pub const SEAL_PCRS: [5]u64 = [0, 2, 4, 7, 8]
+/// ファームウェアの更新の窓（次の 1 回の起動だけ）で外せる PCR（0：ファームウェア、2：オプション ROM）
+pub const FW_PCRS_MASK: u64 = 0x5
 /// 起動したイメージ（カーネル・initrd・署名ファイル）を記録する PCR
 pub const PCR_IMAGES: u64 = 9
 /// ブートローダの終わりを記録する PCR
@@ -275,6 +283,28 @@ pub fn policy_pcr(c: &mut Buf, session: u64, mask: u64) {
 }
 
 pub fn flush_context(c: &mut Buf, handle: u64) { c.header(ST_NO_SESSIONS, CC_FLUSH_CONTEXT); c.u32(handle); c.finish() }
+
+/// ReadClock（TPMS_TIME_INFO を返す）
+pub fn read_clock(c: &mut Buf) { c.header(ST_NO_SESSIONS, CC_READ_CLOCK); c.finish() }
+
+/// ReadClock の応答の resetCount（TPM がリセットされた回数。起動のたびに 1 増える）
+pub fn clock_reset_count(r: &[]u8) -> Option[u64] {
+    if rc(r) != 0 || r.len() < 10 + 25 { return None }
+    Some(be(r, 10 + TIME_RESET_COUNT as usize, 4))
+}
+
+/// PolicyCounterTimer：TPMS_TIME_INFO の offset からの 4 バイト（u32）が value と等しいこと
+pub fn policy_counter_timer(c: &mut Buf, session: u64, value: u64, offset: u64) {
+    c.header(ST_NO_SESSIONS, CC_POLICY_COUNTER_TIMER)
+    c.u32(session)
+    c.u16(4); c.u32(value)
+    c.u16(offset)
+    c.u16(EO_EQ)
+    c.finish()
+}
+
+/// PolicyCounterTimer の policyDigest の計算の入力：CC_PolicyCounterTimer || H(operandB || offset || operation) の H の中身
+pub fn counter_timer_args(c: &mut Buf, value: u64, offset: u64) { c.n = 0; c.u32(value); c.u16(offset); c.u16(EO_EQ) }
 
 /// PolicyPCR の後の policyDigest を計算するための入力：CC_PolicyPCR || TPML_PCR_SELECTION（この後に PCR の値の連結のハッシュを付けて、
 /// 0 が 32 個の後ろに置いたもののハッシュが NV の authPolicy）
@@ -488,6 +518,24 @@ fn build_nv_define_and_parse() {
     assert(rc_base(0x18B) == RC_HANDLE)
     assert(rc_base(0x14C) == RC_NV_DEFINED)
     assert(pcr_mask(&SEAL_PCRS) == 0x195)
+}
+
+@test
+fn build_firmware_window_commands() {
+    let mut c = Buf.new()
+    policy_counter_timer(&mut c, 0x0300_0000, 7, TIME_RESET_COUNT)
+    // ヘッダ 10 + セッション 4 + operandB (2 + 4) + offset 2 + operation 2
+    assert(c.n == 24 && be(c.as_slice(), 6, 4) == CC_POLICY_COUNTER_TIMER && be(c.as_slice(), 14, 2) == 4)
+    assert(be(c.as_slice(), 16, 4) == 7 && be(c.as_slice(), 20, 2) == 16 && be(c.as_slice(), 22, 2) == EO_EQ)
+    counter_timer_args(&mut c, 7, TIME_RESET_COUNT)
+    assert(c.n == 8 && be(c.as_slice(), 0, 4) == 7)
+    read_clock(&mut c)
+    assert(c.n == 10 && be(c.as_slice(), 6, 4) == CC_READ_CLOCK)
+    // ReadClock の応答：time 8 | clock 8 | resetCount 4 | restartCount 4 | safe 1
+    let mut r: [35]u8 = [0; 35]
+    r[1] = 0xC4; r[5] = 35; r[29] = 9
+    assert(clock_reset_count(&r) == Some(9))
+    assert(pcr_mask(&SEAL_PCRS) & !FW_PCRS_MASK == 0x190)
 }
 
 @test

@@ -11,6 +11,7 @@
   python3 tools/kura.py test-loader-update  # ブートローダの更新：古いブートローダが鍵を封印し直して入れ替え、新しいブートローダが読めること
   python3 tools/kura.py test-rollback    # ディスク全体を古い写しに戻すと検知すること、古い版のイメージを拒むこと（TPM）
   python3 tools/kura.py test-secureboot  # UEFI Secure Boot：未署名・改ざん・db にない鍵で署名したブートローダをファームウェアが拒むこと（FR-01）
+  python3 tools/kura.py test-fw-update   # ファームウェアの更新：署名した申込みで次の 1 回だけ PCR 0 を見ない封印を作り、新しいファームウェアで封印し直すこと
   python3 tools/kura.py test-dbx         # dbx の更新：KEK で署名した失効をブートローダが PCR 7 を予測して封印し直してから足し、失効したブートローダが拒まれること
 
 TPM を使う起動では毎回、ホストの検証者（tools/attest.py）がゲストの証明のエージェント（TCP 7700、ホストの KURA_ATTEST_PORT）に
@@ -525,9 +526,16 @@ def use_tpm():
     return os.environ.get("KURA_TPM", "1") != "0" and shutil.which("swtpm") is not None
 
 
+# 遠隔証明の「別の名前の資格情報は開かない」検査は TPM の辞書攻撃の失敗回数を 1 つ増やす（swtpm は 3 回で締め出す）ので、
+# TPM を新しくした後の最初の起動でだけ行う
+ATTEST_NEGATIVE = True
+
+
 def new_tpm():
     """TPM を工場出荷の状態に戻す（封印した鍵・版の記録・ディスクのカウンタを消す）"""
+    global ATTEST_NEGATIVE
     shutil.rmtree(TPM_DIR, ignore_errors=True)
+    ATTEST_NEGATIVE = True
 
 
 def start_swtpm():
@@ -1073,6 +1081,9 @@ def key_check(out):
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 
 
+# Secure Boot 版の OVMF のコード（test-fw-update は版の文字列を変えた「更新後のファームウェア」に替える）
+OVMF_CODE_SB = os.environ.get("KURA_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd")
+
 # 真なら OVMF の変数ストアを起動のたびに作り直さない（test-dbx：dbx の更新が次の起動に残ることを確かめる）
 KEEP_VARS = False
 
@@ -1084,7 +1095,7 @@ def firmware_args(vars_fd, sb, enroll=True):
         if enroll and not (KEEP_VARS and os.path.exists(vars_fd)):
             secureboot.enroll(OVMF_VARS, vars_fd, secureboot.keys(SB_KEYS))
         return ["-global", "driver=cfi.pflash01,property=secure,value=on",
-                "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
+                "-drive", "if=pflash,format=raw,readonly=on,file=" + OVMF_CODE_SB,
                 "-drive", "if=pflash,format=raw,file=" + vars_fd]
     shutil.copy(OVMF_VARS, vars_fd)
     return ["-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
@@ -1186,8 +1197,11 @@ def attest_reference():
 def attest_remote(ref, report):
     """ホストの検証者として、ゲストの証明のエージェントに Quote・イベントログ・AK と EK の結び付きを問い合わせて確かめる"""
     import attest
+    global ATTEST_NEGATIVE
+    negative = ATTEST_NEGATIVE
+    ATTEST_NEGATIVE = False
     try:
-        ok = attest.verify("127.0.0.1", ATTEST_PORT, ref, report, secure_boot=use_secureboot())
+        ok = attest.verify("127.0.0.1", ATTEST_PORT, ref, report, secure_boot=use_secureboot(), negative=negative)
         report(ok, "remote attestation %s" % ("verified" if ok else "NOT verified"))
     except Exception as ex:
         report(False, "remote attestation failed: %r" % ex)
@@ -1432,6 +1446,78 @@ def stage_loader_update(files, efi, version, corrupt=False):
     files["KURA/UPDATE/BOOTX64.EFI"] = efi
     files["KURA/UPDATE/LOADER.SIG"] = body + sig
     return authenticode(efi)
+
+
+FW_UPDATE_MAGIC = struct.unpack("<Q", b"KURAFWU1")[0]
+
+
+def stage_fw_request(files, pcr0, pcr2, free=1, corrupt=False):
+    """ESP（files）に、開発用の鍵で署名したファームウェアの更新の申込み（\\kura\\fwupd.sig）を置く。
+    pcr0・pcr2 は今のファームウェアの PCR の値（ブートローダが KURA-BOOT: TPM: firmware PCR 0 .. と表示する）、free は外す PCR のマスク"""
+    body = struct.pack("<QQ", FW_UPDATE_MAGIC, free) + pcr0 + pcr2
+    sig = key().sign(body)
+    if corrupt:
+        sig = bytes([sig[0] ^ 1]) + sig[1:]
+    files["KURA/FWUPD.SIG"] = body + sig
+
+
+def firmware_pcrs(out):
+    """ブートローダが表示した今のファームウェアの PCR 0・2"""
+    m = re.findall(r"KURA-BOOT: TPM: firmware PCR 0 ([0-9a-f]{64}), PCR 2 ([0-9a-f]{64})", out)
+    return (bytes.fromhex(m[-1][0]), bytes.fromhex(m[-1][1])) if m else (None, None)
+
+
+def updated_ovmf(src, out):
+    """ファームウェアの更新を模した OVMF を作る：圧縮された FVMAIN_COMPACT（LZMA）を展開し、ファームウェアの版の文字列
+    （EV_S_CRTM_VERSION として PCR 0 に計測される、"2024.02-..." の形の UTF-16）の最後の 1 文字を変えて圧縮し直す。
+    PEI・DXE の FV（同じく PCR 0）の中身も変わるので、PCR 0 だけが変わり、PCR 2・4・7 は変わらない。版の文字列を返す"""
+    import lzma
+    d = bytearray(open(src, "rb").read())
+    hlen = struct.unpack_from("<H", d, 48)[0]
+    assert d[40:44] == b"_FVH", "not a firmware volume"
+    ffs = hlen
+    ext = struct.unpack_from("<H", d, 52)[0]
+    if ext:
+        # 拡張ヘッダ（EFI_FIRMWARE_VOLUME_EXT_HEADER：FvName 16、ExtHeaderSize 4）の後ろ
+        ffs = ext + struct.unpack_from("<I", d, ext + 16)[0]
+    ffs = (ffs + 7) & ~7
+    sec = ffs + 24
+    fsize = int.from_bytes(d[ffs + 20:ffs + 23], "little")
+    ssize = int.from_bytes(d[sec:sec + 3], "little")
+    assert d[sec + 3] == 0x02 and uuid_le(d[sec + 4:sec + 20]) == "ee4e5898-3914-4259-9d6e-dc7bd79403cf", "FVMAIN_COMPACT is not LZMA"
+    off = struct.unpack_from("<H", d, sec + 20)[0]
+    comp = bytes(d[sec + off:sec + ssize])
+    raw = lzma.decompress(comp, format=lzma.FORMAT_ALONE)
+    m = re.search(rb"(?:\d\x00){4}\.\x00(?:\d\x00){2}(?:[^\x00]\x00)*?\x00\x00", raw)
+    assert m, "no firmware version string"
+    ver = m.group(0)[:-2]
+    last = ver[-2:].decode("utf-16le")
+    nv = ver[:-2] + (str((int(last) + 1) % 10) if last.isdigit() else "X").encode("utf-16le")
+    assert raw.count(ver) >= 1
+    new = raw.replace(ver + b"\x00\x00", nv + b"\x00\x00")
+    c = lzma.compress(new, format=lzma.FORMAT_ALONE, filters=[{"id": lzma.FILTER_LZMA1, "dict_size": 1 << 24, "lc": 3, "lp": 0, "pb": 2}])
+    # EDK2 の LZMA の見出しは展開後の大きさを持つ（Python は「不明」を書く）
+    c = c[:5] + struct.pack("<Q", len(new)) + c[13:]
+    flen = struct.unpack_from("<Q", d, 32)[0]
+    nss = off + len(c)
+    nfs = 24 + nss
+    assert ffs + nfs <= flen - 64, "the recompressed firmware does not fit"
+    end = max(ffs + fsize, ffs + nfs)
+    d[sec:sec + 3] = nss.to_bytes(3, "little")
+    d[ffs + 20:ffs + 23] = nfs.to_bytes(3, "little")
+    d[sec + off:sec + off + len(c)] = c
+    d[ffs + nfs:end] = b"\xff" * (end - ffs - nfs)
+    # FFS のヘッダの検査和（State と File の検査和を 0 として、ヘッダの和が 0）
+    h = bytearray(d[ffs:ffs + 24])
+    h[16] = h[17] = h[23] = 0
+    d[ffs + 16] = (-sum(h)) & 0xFF
+    open(out, "wb").write(bytes(d))
+    return nv.decode("utf-16le")
+
+
+def uuid_le(b):
+    import uuid
+    return str(uuid.UUID(bytes_le=bytes(b)))
 
 
 def probe_vars(name, vars_from):
@@ -1749,6 +1835,89 @@ def main():
               " / revoked loader denied %s / forged, self-revoking, repeated updates refused %s" % tuple("ok" if x else "NG" for x in (ok0, ok1, ok2, ok3, ok4, ok5)))
         ok = ok0 and ok1 and ok2 and ok3 and ok4 and ok5
         print("kura: dbx update", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-fw-update":
+        # SR-07（運用）：ファームウェアを更新しても /data を読めること。封印した鍵は PCR 0（ファームウェア）に結び付いているため、
+        # 署名した申込み（\\kura\\fwupd.sig）でブートローダが「次の 1 回の起動だけ PCR 0 を見ない」封印を作り（TPM の resetCount の
+        # PolicyCounterTimer）、新しいファームウェアで初めて起動したブートローダがその PCR で封印し直す。ファームウェアの更新は、
+        # OVMF の版の文字列を変えて圧縮し直したもので模す。ESP は本物の FAT16 のイメージ
+        if not use_tpm() or not use_secureboot():
+            sys.exit("kura: test-fw-update needs swtpm and the Secure Boot OVMF")
+        global OVMF_CODE_SB
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        old_fw = OVMF_CODE_SB
+        new_fw = os.path.join(BUILD, "OVMF_CODE_updated.fd")
+        ver = updated_ovmf(old_fw, new_fw)
+        ESP_IMAGE = os.path.join(BUILD, "esp.img")
+        R = "KURA/FWUPD.SIG"
+        files = esp_files()
+        try:
+            # 1. 初回の起動（鍵を置き場 A に封印）
+            fat_build(files, ESP_IMAGE)
+            rc1, out1 = qemu(timeout=t)
+            p0, p2 = firmware_pcrs(out1)
+            assert p0 is not None, "no firmware PCRs from the boot loader"
+            # 2. 申込みを置いて、更新前のファームウェアで起動：窓を開く（置き場 B、PCR 0 なし、次の起動だけ）
+            files = fat_read(ESP_IMAGE)
+            files.pop("KURA/MACHINE.KEY", None)
+            stage_fw_request(files, p0, p2)
+            fat_build(files, ESP_IMAGE)
+            print("\nkura: staged a firmware update request for PCR 0 %s.." % p0.hex()[:16])
+            rc2, out2 = qemu(timeout=t)
+            files = fat_read(ESP_IMAGE)
+            removed = R not in files
+            # 3. ファームウェアを更新して起動：窓の封印から鍵が出て、新しい PCR 0 で封印し直す（署名の壊れた申込みは拒む）
+            OVMF_CODE_SB = new_fw
+            print("kura: firmware updated to version %s (%s)" % (ver, new_fw))
+            stage_fw_request(files, p0, p2, corrupt=True)
+            fat_build(files, ESP_IMAGE)
+            rc3, out3 = qemu(timeout=t)
+            q0, q2 = firmware_pcrs(out3)
+            # 4. 新しいファームウェアでもう一度：通常のポリシーで鍵が出る。古いファームウェアの申込みの使い回しは拒む
+            files = fat_read(ESP_IMAGE)
+            stage_fw_request(files, p0, p2)
+            fat_build(files, ESP_IMAGE)
+            print("\nkura: staged the old firmware's request again")
+            rc4, out4 = qemu(timeout=t)
+            # 5. 新しいファームウェアの申込みで窓を開き、6. 鍵を使わない起動（ブートローダが署名の検証で止まる）を挟むと、
+            # 7. 窓は TPM が閉じる：ファームウェアを戻しても（PCR 0 以外は同じでも）鍵は出ない
+            files = fat_read(ESP_IMAGE)
+            stage_fw_request(files, q0, q2)
+            fat_build(files, ESP_IMAGE)
+            rc5, out5 = qemu(timeout=t)
+            files = fat_read(ESP_IMAGE)
+            good_sig = files["KURA/BOOT.SIG"]
+            bad = dict(files)
+            bad["KURA/BOOT.SIG"] = bytes([good_sig[0] ^ 1]) + good_sig[1:]
+            fat_build(bad, ESP_IMAGE)
+            print("\nkura: boot that does not reach the TPM (corrupted boot.sig)")
+            rc6, out6 = qemu(timeout=120)
+            fat_build(files, ESP_IMAGE)
+            OVMF_CODE_SB = old_fw
+            print("\nkura: firmware back to the old version; the window of step 5 has expired")
+            rc7, out7 = qemu(timeout=t)
+        finally:
+            ESP_IMAGE = None
+            OVMF_CODE_SB = old_fw
+        ok1 = "sealed to PCR 0, 2, 4, 7, 8 in slot A" in out1 and "KTEST: ALL PASSED" in out1
+        ok2 = ("firmware update request: signature OK" in out2 and "firmware update window opened: machine key sealed in slot B without PCR 0 for the next boot only" in out2
+               and "KTEST: ALL PASSED" in out2 and removed)
+        ok3 = ("TPM: firmware PCR 0 " + p0.hex() not in out3 and q0 is not None and q2 == p2
+               and "machine key unsealed from slot B with the firmware update window (PCR 0 not checked" in out3
+               and "machine key resealed in slot A for the new firmware" in out3 and "removed the previous seal of the machine key (slot B)" in out3
+               and "firmware update request refused: bad signature" in out3
+               and "KTEST: F-0 PASS" in out3 and "KTEST: ALL PASSED" in out3 and attest_ok(out3))
+        ok4 = ("machine key unsealed from slot A (PCR 0, 2, 4, 7, 8 match)" in out4 and "firmware update request refused: it is for another firmware" in out4
+               and "KTEST: F-0 PASS" in out4 and "KTEST: ALL PASSED" in out4)
+        ok5 = "firmware update window opened: machine key sealed in slot B" in out5 and "KTEST: ALL PASSED" in out5
+        ok6 = "KURA-BOOT: REFUSED" in out6 and "machine key" not in out6
+        ok7 = "TPM refused to unseal the machine key" in out7 and "KTEST: F-0 PASS" not in out7
+        print("\nkura: provision %s / window opened %s / new firmware unseals from the window and reseals %s / stale request refused %s"
+              " / window reopened %s / boot without the TPM %s / expired window refused %s" % tuple("ok" if x else "NG" for x in (ok1, ok2, ok3, ok4, ok5, ok6, ok7)))
+        ok = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7
+        print("kura: firmware update", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-rollback":
         # SR-08：(1) ディスク全体を前の起動の後の写しに戻すと、ブロックサーバが TPM のカウンタとの違いで検知する。
