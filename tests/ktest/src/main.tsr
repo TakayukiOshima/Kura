@@ -2014,10 +2014,13 @@ fn smp_tests() {
         tc += 1
     }
     inv.tcb_set_affinity(tcbs[1], target)
-    busy_ns(50_000_000)
+    // 移し先のコアでは ktest や他のサーバ（Linux の試験など）と時分割で動くので、移ったことと進むことを最大 2 秒ずつ待つ
+    let mut w: u64 = 0
+    while w < 200 && rd(c1 + 8) != ids[target as usize] { busy_ns(10_000_000); w += 1 }
     let after = rd(c1 + 8)
     let n1 = rd(c1)
-    busy_ns(20_000_000)
+    w = 0
+    while w < 200 && rd(c1) <= n1 { busy_ns(10_000_000); w += 1 }
     result("S-3", after != before && after == ids[target as usize] && rd(c1) > n1, "migration to another core")
     k = 1
     while k < cores && k < 8 { inv.tcb_suspend(tcbs[k as usize]); k += 1 }
