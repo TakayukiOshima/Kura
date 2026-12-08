@@ -21,9 +21,9 @@ pub fn rdtsc() -> u64 {
     unsafe { asm("rdtsc\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},~{rdx}") }
 }
 pub fn cpuid(leaf: u64, sub: u64) -> (u64, u64, u64, u64) {
-    // SAFETY: cpuid は副作用のない命令。RBX は LLVM が予約しうるため退避して使う。
     // 各回でリーフとサブリーフを asm の中で RAX・RCX に入れ、cpuid が書き換えるレジスタはすべて書き換えると宣言する
     // （入力に縛った RAX を書き換えると宣言しないと、LLVM は次の cpuid でリーフを入れ直さない）
+    // SAFETY: cpuid は副作用のない命令。RBX は LLVM が予約しうるため退避して使う
     let a = unsafe { asm("movq $1, %rax\n movq $2, %rcx\n cpuid", "=&{rax},r,r,~{rbx},~{rcx},~{rdx}", leaf, sub) }
     let b = unsafe { asm("movq $1, %rax\n movq $2, %rcx\n movq %rbx, %rsi\n cpuid\n xchgq %rbx, %rsi", "={rsi},r,r,~{rax},~{rcx},~{rdx}", leaf, sub) }
     let c = unsafe { asm("movq $1, %rax\n movq $2, %rcx\n cpuid", "={rcx},r,r,~{rax},~{rbx},~{rdx}", leaf, sub) }
