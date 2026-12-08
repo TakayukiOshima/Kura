@@ -460,7 +460,10 @@ fn net1(label: u64, a: u64) -> sys.Regs { sys.call(CAP_NET, label, 2, [a, 0, 0, 
 /// ストリームから最大 n バイトを受け取る。データがなければ Err(EAGAIN)
 fn stream_recv(id: u64, dst: u64, n: u64) -> i64 {
     if ring.has(id) {
-        return match ring.recv(CAP_NET, id, dst, n) { Ok(g) => g as i64, Err(true) => -ECONNRESET, Err(false) => -EAGAIN }
+        // 共有リングは互換レイヤから写すので、アプリのバッファは互換レイヤから見えるアドレスにして渡す（0 番以外のプロセスは窓）
+        let m = if n > mem.CHUNK { mem.CHUNK } else { n }
+        let d = mem.bytes_mut(dst, m).as_ptr() as u64
+        return match ring.recv(CAP_NET, id, d, m) { Ok(g) => g as i64, Err(true) => -ECONNRESET, Err(false) => -EAGAIN }
     }
     let want = if n > sys.BYTES_MAX { sys.BYTES_MAX } else { n }
     let r = sys.call(CAP_NET, kura_abi.NET_RECV, 2, [id, want, 0, 0])
@@ -477,7 +480,9 @@ fn stream_recv(id: u64, dst: u64, n: u64) -> i64 {
 /// ストリームへ送る（バッファが埋まったらそこまで）
 fn stream_send(id: u64, src: u64, n: u64) -> i64 {
     if ring.has(id) {
-        return match ring.send(CAP_NET, id, src, n) { Ok(w) => if w == 0 && n > 0 { -EAGAIN } else { w as i64 }, Err(_) => -EPIPE }
+        let m = if n > mem.CHUNK { mem.CHUNK } else { n }
+        let s0 = mem.bytes(src, m).as_ptr() as u64
+        return match ring.send(CAP_NET, id, s0, m) { Ok(w) => if w == 0 && m > 0 { -EAGAIN } else { w as i64 }, Err(_) => -EPIPE }
     }
     let mut done: u64 = 0
     while done < n {
@@ -537,14 +542,16 @@ pub fn close(i: i64) -> i64 {
             _ => {}
         }
     }
-    // epoll の監視対象からも外す
-    let mut e: u64 = 0
-    while e < st.NEP as u64 {
-        if st.ep(e).used {
+    // このプロセスの epoll の監視対象からも外す（監視は記述子の番号で持つので、番号の空間が別の他のプロセスの epoll には触れない）
+    let mut j: u64 = 0
+    while j < st.NFD as u64 {
+        let g = *fd(j)
+        if j != u && g.kind == F_EPOLL && st.ep(g.id).used {
+            let e = st.ep(g.id)
             let mut k: usize = 0
-            while k < st.NINT { if st.ep(e).fds[k] == i { st.ep(e).fds[k] = -1 }; k += 1 }
+            while k < st.NINT { if e.fds[k] == i { e.fds[k] = -1 }; k += 1 }
         }
-        e += 1
+        j += 1
     }
     *fd(u) = st.none_fd()
     0

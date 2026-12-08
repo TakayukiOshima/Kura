@@ -81,7 +81,7 @@ fn kick(cap: u64, id: u64, k: usize) -> u64 {
     ring(k).kick(cap, id)
 }
 
-/// 受け取る（dst は確かめ済みのアプリのバッファ）。データがあれば写した数、相手が閉じていれば 0、
+/// 受け取る（dst は確かめ済みのアプリのバッファを互換レイヤから書けるようにしたアドレス。mem.bytes_mut）。データがあれば写した数、相手が閉じていれば 0、
 /// 壊れていれば Err(true)、まだなければ Err(false)
 pub fn recv(cap: u64, id: u64, dst: u64, n: u64) -> Result[u64, bool] {
     let k = match slot_of(id) { Some(k) => k, None => return Err(true) }
@@ -108,7 +108,7 @@ pub fn recv(cap: u64, id: u64, dst: u64, n: u64) -> Result[u64, bool] {
     Ok(got)
 }
 
-/// 送る（src は確かめ済みのアプリのバッファ）。書けた数（0 は空きがない）、壊れていれば Err
+/// 送る（src は確かめ済みのアプリのバッファを互換レイヤから読めるようにしたアドレス。mem.bytes）。書けた数（0 は空きがない）、壊れていれば Err
 pub fn send(cap: u64, id: u64, src: u64, n: u64) -> Result[u64, ()] {
     let k = match slot_of(id) { Some(k) => k, None => return Err(()) }
     let r = ring(k)

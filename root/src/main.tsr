@@ -872,7 +872,8 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     loop {
         let badge = r.badge()
         let label = r.label()
-        if badge >= FAULT_BADGE && badge < FAULT_BADGE + 12 {
+        // フォールトの送り先はサーバごとに FAULT_BADGE + 番号（ポリシーのサーバは最大 16）
+        if badge >= FAULT_BADGE && badge < FAULT_BADGE + n as u64 {
             let id = badge - FAULT_BADGE
             let p = ps[id as usize]
             io.puts("root: fault in ")
