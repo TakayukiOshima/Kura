@@ -239,7 +239,7 @@ fn fly_drop(p: u64) {
         if *st.fly_p(i) == p {
             *st.fly_p(i) = st.NOPIPE
             let f = *st.fly(i)
-            pipe_ref(&f, -1)
+            drop_ref(&f)
         }
         i += 1
     }
@@ -284,7 +284,7 @@ fn fly_recv(m: u64, p: u64) {
             *st.fly_p(i) = st.NOPIPE
             let f = *st.fly(i)
             let r = if n < room { st.alloc_fd(f) } else { -1 }
-            if r >= 0 { mem.w32(ctl + 16 + 4 * n, r as u32); n += 1 } else { pipe_ref(&f, -1); trunc = true }
+            if r >= 0 { mem.w32(ctl + 16 + 4 * n, r as u32); n += 1 } else { drop_ref(&f); trunc = true }
         }
         i += 1
     }
@@ -500,18 +500,17 @@ fn stream_send(id: u64, src: u64, n: u64) -> i64 {
 
 // ---------------- ファイル記述子の操作 ----------------
 
-fn shared(i: u64) -> bool {
-    // 同じ資源を指す他の記述子があるか（dup と、fork で写した他のプロセスの記述子）
-    let f = *fd(i)
+/// f と同じ資源を指すものが他にあるか：生きているプロセスの記述子（プロセス sp の記述子 sj を除く。dup と fork で写したもの）と、
+/// SCM_RIGHTS で運ばれている途中の記述子（FLY）
+fn referenced(f: &Fd, sp: u64, sj: u64) -> bool {
     if f.kind == F_CONSOLE { return false }
-    let me = proc.cur()
     let mut q: u64 = 0
     while q < proc.NPROC as u64 {
         if proc.live(q) {
             let mut j: u64 = 0
             while j < st.NFD as u64 {
-                if q != me || j != i {
-                    let g = proc.fd_of(q, j)
+                if q != sp || j != sj {
+                    let g = st.fd_in(q, j)
                     if g.kind == f.kind && g.id == f.id { return true }
                 }
                 j += 1
@@ -519,7 +518,20 @@ fn shared(i: u64) -> bool {
         }
         q += 1
     }
+    let mut i: u64 = 0
+    while i < st.NFLY as u64 {
+        if *st.fly_p(i) != st.NOPIPE && st.fly(i).kind == f.kind && st.fly(i).id == f.id { return true }
+        i += 1
+    }
     false
+}
+
+fn shared(i: u64) -> bool { referenced(fd(i), proc.cur(), i) }
+
+/// 運ばれている途中で捨てた記述子（FLY から外した後）の参照を返し、他に指すものがなければ資源を閉じる
+fn drop_ref(f: &Fd) {
+    pipe_ref(f, -1)
+    if !referenced(f, proc.NPROC as u64, 0) { release(f) }
 }
 
 pub fn close(i: i64) -> i64 {
@@ -527,21 +539,7 @@ pub fn close(i: i64) -> i64 {
     let u = i as u64
     let f = *fd(u)
     pipe_ref(&f, -1)
-    if !shared(u) {
-        match f.kind {
-            F_UDP => { if f.id != st.UNBOUND { net1(kura_abi.NET_CLOSE, f.id); } }
-            // SAFETY: 互換レイヤは単一スレッド
-            F_EVENTFD => unsafe { st.EVF_USED[(f.id as usize) % st.NEVF] = false }
-            F_FILE | F_DIR => { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [f.id, 0, 0, 0]); }
-            F_LISTEN | F_STREAM => {
-                if f.kind == F_STREAM { ring.release(f.id) }
-                net1(kura_abi.NET_CLOSE, f.id);
-            }
-            F_EPOLL => { st.ep(f.id).used = false }
-            F_URING => { st.ur(f.id).used = false }
-            _ => {}
-        }
-    }
+    if !shared(u) { release(&f) }
     // このプロセスの epoll の監視対象からも外す（監視は記述子の番号で持つので、番号の空間が別の他のプロセスの epoll には触れない）
     let mut j: u64 = 0
     while j < st.NFD as u64 {
@@ -555,6 +553,23 @@ pub fn close(i: i64) -> i64 {
     }
     *fd(u) = st.none_fd()
     0
+}
+
+/// 最後の参照がなくなった資源を閉じる（パイプは pipe_ref が数える）
+fn release(f: &Fd) {
+    match f.kind {
+        F_UDP => { if f.id != st.UNBOUND { net1(kura_abi.NET_CLOSE, f.id); } }
+        // SAFETY: 互換レイヤは単一スレッド
+        F_EVENTFD => unsafe { st.EVF_USED[(f.id as usize) % st.NEVF] = false }
+        F_FILE | F_DIR => { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [f.id, 0, 0, 0]); }
+        F_LISTEN | F_STREAM => {
+            if f.kind == F_STREAM { ring.release(f.id) }
+            net1(kura_abi.NET_CLOSE, f.id);
+        }
+        F_EPOLL => { st.ep(f.id).used = false }
+        F_URING => { st.ur(f.id).used = false }
+        _ => {}
+    }
 }
 
 fn read(i: i64, buf: u64, n: u64, nonblock_override: bool) -> i64 {
@@ -1130,11 +1145,12 @@ fn fork(t: u64, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> Res {
     q.pending = 0
     q.alarm_at = 0
     q.alarm_interval = 0
-    let mut j: usize = 0
-    while j < st.NFD {
-        let g = q.fds[j]
-        if g.kind == F_PIPE { pipe_ref(&g, 1) }
-        if g.kind == F_URING { q.fds[j] = st.none_fd() }
+    st.copy_fds(me, c)
+    let mut j: u64 = 0
+    while j < st.NFD as u64 {
+        let g = st.fd_in(c, j)
+        if g.kind == F_PIPE { pipe_ref(g, 1) }
+        if g.kind == F_URING { *g = st.none_fd() }
         j += 1
     }
     if !mem.copy_to(c, vs) {
@@ -1353,7 +1369,9 @@ pub fn app_name() -> &'static []u8 {
 }
 
 // ---------------- Reply の置き場 ----------------
-pub static mut REPLY_FREE: [16]u64 = [0; 16]
+/// 待っているスレッドごとに 1 つと、受けるための 1 つ（main が NREPLY 個作る）
+pub const NREPLY: usize = st.NTHR + 1
+pub static mut REPLY_FREE: [65]u64 = [0; 65]
 pub static mut NREPLY_FREE: u64 = 0
 pub fn take_reply() -> u64 {
     // SAFETY: 同上
@@ -2277,12 +2295,12 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             0
         }
         97 | 302 => {
-            // getrlimit / prlimit64：スタック 8 MiB、記述子 64、その他は無制限
+            // getrlimit / prlimit64：スタック 8 MiB、記述子 st.NFD、その他は無制限
             let out = if nr == 97 { a[1] } else { a[3] }
             let res = if nr == 97 { a[0] } else { a[1] }
             if out != 0 {
                 if !mem.ok(out, 16, true) { -EFAULT } else {
-                    let v: u64 = match res { 3 => 8 * 1048576, 7 => 64, _ => 0xFFFF_FFFF_FFFF_FFFF }
+                    let v: u64 = match res { 3 => 8 * 1048576, 7 => st.NFD as u64, _ => 0xFFFF_FFFF_FFFF_FFFF }
                     mem.w64(out, v)
                     mem.w64(out + 8, v)
                     0
@@ -2413,7 +2431,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             let mut e: u64 = 0
             while e < st.NEP as u64 && st.ep(e).used { e += 1 }
             if e == st.NEP as u64 { -ENOMEM } else {
-                *st.ep(e) = st.Epoll { used: true, fds: [-1; 32], events: [0; 32], data: [0; 32] }
+                *st.ep(e) = st.Epoll { used: true, fds: [-1; 64], events: [0; 64], data: [0; 64] }
                 let mut f = st.none_fd()
                 f.kind = F_EPOLL
                 f.id = e
@@ -2492,7 +2510,7 @@ fn execve(t: u64, path: u64, argv: u64, envp: u64) -> Res {
         }
         i += 1
     }
-    let mut ce: [64]bool = [false; 64]
+    let mut ce: [256]bool = [false; 256]
     exec.cloexec_fds(&mut ce)
     let mut f: u64 = 0
     while f < st.NFD as u64 { if ce[f as usize] { close(f as i64); }; f += 1 }

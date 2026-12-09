@@ -234,7 +234,7 @@ extern "C" fn _start(info: u64) -> ! {
     // SAFETY: 起動時に一度だけ書く
     unsafe { calls.EP_SLOT = ep }
     let mut i = 0
-    while i < 16 {
+    while i < calls.NREPLY {
         let r = k.make(kura_abi.OBJ_REPLY, 0)
         calls.free_reply(r)
         i += 1

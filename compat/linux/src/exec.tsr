@@ -372,7 +372,7 @@ pub fn check(src: &Src) -> Option[Image] {
 pub fn initrd_src(off: u64, len: u64) -> Src { Src { fsid: 0, off: off, size: len, initrd: true, ro: off + 1 } }
 
 /// 実行のための FD の後始末（O_CLOEXEC）。閉じるのは呼出し側（calls.close）
-pub fn cloexec_fds(out: &mut [64]bool) {
+pub fn cloexec_fds(out: &mut [256]bool) {
     let mut i: usize = 0
     while i < st.NFD {
         out[i] = st.fd(i as u64).kind != st.F_NONE && st.fd(i as u64).cloexec
