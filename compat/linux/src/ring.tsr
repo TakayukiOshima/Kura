@@ -157,3 +157,43 @@ pub fn poll(id: u64) -> u64 {
     if pb & kura_abi.NET_POLL_OUT != 0 && r.writable() > 0 { b |= kura_abi.NET_POLL_OUT }
     b
 }
+
+// ---------------- UDP（データグラムの記録） ----------------
+
+pub static mut DGRAMS_OUT: u64 = 0
+pub static mut DGRAMS_IN: u64 = 0
+
+/// データグラムを 1 つ送る（src は確かめ済みのアプリのバッファ。宛先は v6・h・l・port）。戻り値はネットワークサーバのエラーコード。
+/// 送信領域に書いて知らせる（データは IPC を通らない）。ネットワークサーバは知らせのたびにそろった記録を全部送るので、空きはいつもある
+pub fn send_dgram(cap: u64, id: u64, v6: bool, h: u64, l: u64, port: u64, src: u64, n: u64) -> u64 {
+    let k = match slot_of(id) { Some(k) => k, None => return kura_abi.E_INVALID_ARGUMENT }
+    let r = ring(k)
+    if !r.write_dgram_from(v6, h, l, port, src, n) {
+        // 前の記録が残っていれば送らせてから、もう一度
+        r.kick_dgrams(cap, id);
+        if !r.write_dgram_from(v6, h, l, port, src, n) { return kura_abi.E_NOT_ENOUGH_MEMORY }
+    }
+    // SAFETY: 互換レイヤは単一スレッド（この module の static mut はすべて同じ）
+    unsafe { KICKS += 1; BYTES_OUT += n }
+    let (sent, err) = r.kick_dgrams(cap, id)
+    if sent > 0 {
+        // SAFETY: 同上
+        unsafe { DGRAMS_OUT += sent }
+    }
+    err
+}
+
+/// 次のデータグラムの（長さ、IPv6 か、送信元ポート、送信元アドレスの上位・下位）
+pub fn peek_dgram(id: u64) -> Option[(u64, bool, u64, u64, u64)] {
+    let k = slot_of(id)?
+    ring(k).peek_dgram()
+}
+
+/// 次のデータグラムを dst に最大 n バイト写す（残りは捨てる）。IPC は要らない（ネットワークサーバは次を置く前に読んだ位置を見る）
+pub fn recv_dgram(id: u64, dst: u64, n: u64) -> Option[u64] {
+    let k = slot_of(id)?
+    let got = ring(k).read_dgram_to(dst, n)?
+    // SAFETY: 同上
+    unsafe { DGRAMS_IN += 1; BYTES_IN += got }
+    Some(got)
+}

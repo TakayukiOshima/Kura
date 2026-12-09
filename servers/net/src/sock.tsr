@@ -277,6 +277,11 @@ pub fn ring_user(r: u64) -> u64 {
 
 /// ソケット i を共有リング r（全体の番号 + 1）に結び付ける。今までのバッファの中身（順序の乱れたデータも）を、先頭をそろえてリングに写す
 pub fn attach(i: u64, r: u64) {
+    if s(i).kind == UDP {
+        // UDP：IPC でためていた送りかけ（NET_SEND_MORE）は記録の形ではないので捨て、読みかけの位置も戻す（記録を丸ごと見せる）
+        s(i).tx_len = 0
+        s(i).rcv_nxt = 0
+    }
     let k = *s(i)
     let x = (i % 32) as usize
     let base = server.RING_VA + (r - 1) * kura_abi.RING_BYTES
@@ -323,6 +328,8 @@ pub fn detach(i: u64) {
     let m = s(i)
     m.head = 0
     m.tx_head = 0
+    // UDP：送りかけの記録は IPC の送信の形ではないので捨てる
+    if m.kind == UDP { m.tx_len = 0 }
     // SAFETY: 単一スレッド
     unsafe { RING[x] = 0 }
 }
@@ -362,15 +369,23 @@ pub fn publish(i: u64) {
     let k = *s(i)
     // SAFETY: 単一スレッド
     let (rc, tp) = unsafe { (R_CONS[x], T_PROD[x]) }
-    let f = (if k.peer_closed { kura_abi.RING_F_EOF } else { 0 }) | (if k.reset { kura_abi.RING_F_ERR } else { 0 }) | (if k.st >= T_ESTABLISHED { kura_abi.RING_F_EST } else { 0 })
+    let udp = k.kind == UDP
+    let f = if udp { kura_abi.RING_F_EST } else {
+        (if k.peer_closed { kura_abi.RING_F_EOF } else { 0 }) | (if k.reset { kura_abi.RING_F_ERR } else { 0 }) | (if k.st >= T_ESTABLISHED { kura_abi.RING_F_EST } else { 0 })
+    }
     virtio.w64(ctl(r, kura_abi.RING_TX_HEAD), tp.wrapping_sub(k.tx_len))
     virtio.w64(ctl(r, kura_abi.RING_FLAGS), f)
-    // 状態のビット（tcp.poll と同じ判定）
+    // 状態のビット（tcp.poll と同じ判定。UDP は読めるか、と常に書ける）
     let mut pb: u64 = 0
-    if k.len > 0 || k.peer_closed { pb |= kura_abi.NET_POLL_IN }
-    if !k.reset && !k.fin_pending && (k.st == T_ESTABLISHED || k.st == T_CLOSE_WAIT) && tx_space(i) > 0 { pb |= kura_abi.NET_POLL_OUT }
-    if k.reset { pb |= kura_abi.NET_POLL_HUP | kura_abi.NET_POLL_ERR }
-    if k.peer_closed && (k.fin_sent || k.st == T_CLOSED) { pb |= kura_abi.NET_POLL_HUP }
+    if udp {
+        if k.len > 0 { pb |= kura_abi.NET_POLL_IN }
+        pb |= kura_abi.NET_POLL_OUT
+    } else {
+        if k.len > 0 || k.peer_closed { pb |= kura_abi.NET_POLL_IN }
+        if !k.reset && !k.fin_pending && (k.st == T_ESTABLISHED || k.st == T_CLOSE_WAIT) && tx_space(i) > 0 { pb |= kura_abi.NET_POLL_OUT }
+        if k.reset { pb |= kura_abi.NET_POLL_HUP | kura_abi.NET_POLL_ERR }
+        if k.peer_closed && (k.fin_sent || k.st == T_CLOSED) { pb |= kura_abi.NET_POLL_HUP }
+    }
     virtio.w64(ctl(r, kura_abi.RING_POLL), pb)
     // データを書いてから位置を見せる（x86 は書込みの順序を保つ）
     virtio.w64(ctl(r, kura_abi.RING_RX_TAIL), rc.wrapping_add(k.len))
