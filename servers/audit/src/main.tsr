@@ -6,6 +6,8 @@
 //! - 記録はいったんメモリの輪にため、まとめてファイルサーバへ書く（Call にはタイムアウトを付け、ファイルサーバが止まっても固まらない）。
 //! - /data/audit は FS_DIR_AUDIT を持つこのサーバだけが使え、ファイルサーバが追記専用にしている（書き換え・切詰め・改名はできない）。
 //! - リングが追い越された・輪があふれたときは失った件数を AUD_LOST として記録する（黙って失わない）。
+//! - カーネルのリングは優先度の高い区画と低い区画（ProcessFault・CapGrant・FaultRepeat）を別々に読む。輪の最後の RESERVE 件は
+//!   優先度の高い記録のために空けておき、低い記録で埋まらないようにする（フォールトが続いても権限の拒否などは失わない）。
 
 use kura_libos.{io, sys, server, rt}
 use kura_crypto.sha256
@@ -28,6 +30,9 @@ const BATCH: u64 = 7
 /// ファイルサーバがまだ受け付けていないかを確かめる Call のタイムアウトと、ふつうの Call のタイムアウト
 const PROBE_NS: u64 = 50_000_000
 const IO_NS: u64 = 2_000_000_000
+/// 輪（とディスクを待つ間の取り置き）の最後のこの件数は、優先度の高い記録（カーネルの低い区画のもの以外）だけが使う
+const RESERVE: u64 = 64
+const EARLY_RESERVE: u64 = 256
 /// 書きためる上限：この件数になるか、最も古い記録が FLUSH_NS より古くなったらディスクへ書く
 const FLUSH_AT: u64 = 32
 const FLUSH_NS: u64 = 500_000_000
@@ -82,6 +87,8 @@ fn kind_name(k: u64) -> &'static str {
         kura_abi.AUD_LOST => "Lost"
         kura_abi.AUD_LOG_START => "LogStart"
         kura_abi.AUD_LOG_ROTATE => "LogRotate"
+        kura_abi.AUD_CLOCK_SET => "ClockSet"
+        kura_abi.AUD_FAULT_REPEAT => "FaultRepeat"
         _ => "Other"
     }
 }
@@ -159,12 +166,17 @@ struct Log {
     flushed: u64
     boot: u64
     /// カーネルのリングの読んだ数
+    /// カーネルのリングの高い区画・低い区画で読んだ数
     seen: u64
+    seen_lo: u64
     /// この起動で記録した数と、種別ごとの数
     n: u64
     counts: [16]u64
+    /// 失った数：リングの高い区画・低い区画が追い越された、輪があふれた、低い記録を捨てて場所を空けた
     lost_ring: u64
+    lost_ring_lo: u64
     lost_buf: u64
+    lost_low: u64
     nearly: u64
     /// 書き込み中のセグメント：ハンドル（0 なら開いていない）、最初の通し番号（NONE なら次の書込みで新しく作る）、件数
     seg_h: u64
@@ -220,7 +232,10 @@ impl Log {
 
     /// 出来事を記録する。まだディスクを使えるか分からなければ取っておく。輪が一杯なら失った数を数える
     fn commit(&mut self, t: u64, src: u64, kind: u64, a: u64, b: u64) {
+        // 優先度の低い記録はカーネルのもの（サーバが送るフォールトの記録は、アプリを終わらせたものだけなので低くしない）
+        let low = src == 0 && kura_abi.audit_low_priority(kind)
         if self.st == ST_WAIT {
+            if low && self.nearly + EARLY_RESERVE >= EARLY { self.lost_low += 1; return }
             if self.nearly >= EARLY { self.lost_buf += 1; return }
             let o = (self.nearly * 5) as usize
             ev()[o] = t
@@ -231,8 +246,9 @@ impl Log {
             self.nearly += 1
             return
         }
-        // 失った件数の記録のために 2 件分は空けておく
-        if self.next - self.flushed + 3 > CAP { self.lost_buf += 1; return }
+        // 失った件数の記録のために 4 件分は空けておく。低い記録は RESERVE 件をさらに空けておく
+        if low && self.next - self.flushed + 5 + RESERVE > CAP { self.lost_low += 1; return }
+        if self.next - self.flushed + 5 > CAP { self.lost_buf += 1; return }
         if self.lost_ring > 0 {
             let c = self.lost_ring
             self.lost_ring = 0
@@ -243,29 +259,49 @@ impl Log {
             self.lost_buf = 0
             self.append(t, 0, kura_abi.AUD_LOST, c, 1)
         }
+        if self.lost_ring_lo > 0 {
+            let c = self.lost_ring_lo
+            self.lost_ring_lo = 0
+            self.append(t, 0, kura_abi.AUD_LOST, c, 2)
+        }
+        if self.lost_low > 0 {
+            let c = self.lost_low
+            self.lost_low = 0
+            self.append(t, 0, kura_abi.AUD_LOST, c, 3)
+        }
         self.append(t, src, kind, a, b)
     }
 
-    /// カーネルの監査リングの新しい記録を取り込む
+    /// カーネルの監査リングの新しい記録を取り込む（優先度の高い区画を先に）
     fn poll_ring(&mut self) {
         if server.info().has_audit_ring == 0 { return }
         let base = server.AUDIT_RING_VA
-        // SAFETY: root task が監査リングを読取専用でマップしている
-        let total = unsafe { std.intrinsics.volatile_load(base as *const u64) }
-        // 追い越された分（リングは 127 件）は失った件数として記録する
-        if total > self.seen + 127 {
-            self.lost_ring += total - 127 - self.seen
-            self.seen = total - 127
-        }
         let now = sys.time_ns()
-        while self.seen < total {
-            let e = base + 8 + (self.seen % 127) * 32
-            // SAFETY: 同上（リングの範囲内）
-            let (kind, thread, a) = unsafe {
-                (std.intrinsics.volatile_load(e as *const u64), std.intrinsics.volatile_load((e + 8) as *const u64), std.intrinsics.volatile_load((e + 16) as *const u64))
+        let mut lo = false
+        loop {
+            // SAFETY: root task が監査リングを読取専用でマップしている（書込み数は 0 と 8 バイト目）
+            let total = unsafe { std.intrinsics.volatile_load((base + if lo { 8 } else { 0 }) as *const u64) }
+            let area = base + if lo { kura_abi.AUDIT_RING_LO_OFF } else { kura_abi.AUDIT_RING_HI_OFF }
+            let slots = kura_abi.AUDIT_RING_SLOTS
+            let mut seen = if lo { self.seen_lo } else { self.seen }
+            // 追い越された分は失った件数として記録する
+            if total > seen + slots {
+                if lo { self.lost_ring_lo += total - slots - seen } else { self.lost_ring += total - slots - seen }
+                seen = total - slots
             }
-            self.commit(now, 0, kind, thread, a)
-            self.seen += 1
+            while seen < total {
+                let e = area + (seen % slots) * 32
+                // SAFETY: 同上（リングの範囲内）
+                let (kind, thread, a) = unsafe {
+                    (std.intrinsics.volatile_load(e as *const u64), std.intrinsics.volatile_load((e + 8) as *const u64), std.intrinsics.volatile_load((e + 16) as *const u64))
+                }
+                seen += 1
+                if lo { self.seen_lo = seen } else { self.seen = seen }
+                self.commit(now, 0, kind, thread, a)
+            }
+            if lo { self.seen_lo = seen } else { self.seen = seen }
+            if lo { break }
+            lo = true
         }
     }
 
@@ -279,7 +315,7 @@ impl Log {
         while i < self.nearly {
             let o = (i * 5) as usize
             // 輪が一杯になりそうならディスクへ書いてから続ける
-            if self.next - self.flushed + 8 > CAP { self.flush(true) }
+            if self.next - self.flushed + 8 + RESERVE > CAP { self.flush(true) }
             self.commit(ev()[o], ev()[o + 1], ev()[o + 2], ev()[o + 3], ev()[o + 4])
             i += 1
         }
@@ -558,8 +594,8 @@ impl Log {
 extern "C" fn _start(info: u64) -> ! {
     io.puts("audit: started (hash-chained log, SHA-256, persisted to /data/audit)\n")
     let mut log = Log {
-        st: ST_WAIT, chain: [0; 32], next: 0, flushed: 0, boot: 0, seen: 0, n: 0, counts: [0; 16],
-        lost_ring: 0, lost_buf: 0, nearly: 0, seg_h: 0, cur_first: NONE, cur_cnt: 0, segs: [0; 16], nseg: 0, retry_at: 0,
+        st: ST_WAIT, chain: [0; 32], next: 0, flushed: 0, boot: 0, seen: 0, seen_lo: 0, n: 0, counts: [0; 16],
+        lost_ring: 0, lost_ring_lo: 0, lost_buf: 0, lost_low: 0, nearly: 0, seg_h: 0, cur_first: NONE, cur_cnt: 0, segs: [0; 16], nseg: 0, retry_at: 0,
     }
     loop {
         let r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, 50_000_000)

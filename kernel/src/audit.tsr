@@ -1,20 +1,45 @@
 //! 監査イベントの記録（SR-11、詳細設計書 10.1）。カーネルは監査サーバへ直接 IPC せず、
 //! root task に渡す1ページのリングバッファに追記する。監査サーバがこれを読み、ハッシュ鎖のログに書く。
-//! リング：0 書込み位置（件数）、8 以降に 32 バイトの記録（種別、スレッド ID、値1、値2）を 127 件
+//! リングは優先度の高い区画と低い区画（ProcessFault・CapGrant・FaultRepeat）に分かれ（形は kura_abi の AUDIT_RING_*）、
+//! フォールトが続いても権限の拒否などの記録は追い越されない。
+//! 同じスレッドが同じフォールトを続けて起こしたとき（フォールトのループ）は、最初の 1 件の後は繰返しの回数が
+//! 2 のべきになったときだけ AUD_FAULT_REPEAT を記録する（黙らずに、件数は対数でしか増えない）
 
+use kura_abi
 use kura_kernel.mm.phys
 
 pub static mut RING: u64 = 0
+/// 最後に記録したフォールト（スレッド ID・種類・アドレス）と、その後の同じフォールトの数
+static mut LAST_FAULT: [3]u64 = [0; 3]
+static mut REPEAT: u64 = 0
 
 pub fn record(kind: u64, thread: u64, a: u64, b: u64) {
-    // SAFETY: 起動時に一度だけ設定される
+    // SAFETY: RING は起動時に一度だけ設定される。LAST_FAULT・REPEAT はビッグカーネルロックの下でだけ触る
     let r = unsafe { RING }
     if r == 0 { return }
-    let n = phys.rd64(r)
-    let e = r + 8 + (n % 127) * 32
+    if kind == kura_abi.AUD_PROCESS_FAULT {
+        // SAFETY: 同上
+        unsafe {
+            if LAST_FAULT[0] == thread && LAST_FAULT[1] == a && LAST_FAULT[2] == b {
+                REPEAT += 1
+                if REPEAT & (REPEAT - 1) == 0 { put(r, true, kura_abi.AUD_FAULT_REPEAT, thread, REPEAT, b) }
+                return
+            }
+            LAST_FAULT = [thread, a, b]
+            REPEAT = 0
+        }
+    }
+    put(r, kura_abi.audit_low_priority(kind), kind, thread, a, b)
+}
+
+fn put(r: u64, low: bool, kind: u64, thread: u64, a: u64, b: u64) {
+    let cnt = if low { r + 8 } else { r }
+    let base = r + if low { kura_abi.AUDIT_RING_LO_OFF } else { kura_abi.AUDIT_RING_HI_OFF }
+    let n = phys.rd64(cnt)
+    let e = base + (n % kura_abi.AUDIT_RING_SLOTS) * 32
     phys.wr64(e, kind)
     phys.wr64(e + 8, thread)
     phys.wr64(e + 16, a)
     phys.wr64(e + 24, b)
-    phys.wr64(r, n + 1)
+    phys.wr64(cnt, n + 1)
 }
