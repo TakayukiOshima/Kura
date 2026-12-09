@@ -94,6 +94,8 @@ pub struct Tcb {
     pub foreign_abi: u64
     /// L_TCB_INTERRUPT：次にユーザへ戻る前に L_FAULT_INTERRUPT を送る（フォールトを送ると落とす）
     pub interrupt: u64
+    /// 監査の設定（L_TCB_SET_AUDIT。kura_abi.AUDIT_QUIET_PAGE_FAULT）
+    pub audit_flags: u64
 }
 
 /// FPU・SSE・AVX の状態の退避先（TCB の 2 KiB 目から。FXSAVE なら 512 バイト、XSAVE なら 832 バイト、64 バイト境界）

@@ -140,6 +140,11 @@ pub const L_TCB_WRITE_FPU: u64 = 0x2B
 /// 計算中のスレッドを止める：次にユーザへ戻る前に L_FAULT_INTERRUPT を fault_handler へ送らせる（すでにフォールトや IPC で
 /// 止まっていれば何もしない）。MR1 = 1 なら依頼した、0 なら止まっていた。動いているコアには再スケジュールを頼む
 pub const L_TCB_INTERRUPT: u64 = 0x2C
+/// 監査（SR-11）：MR0 の AUDIT_QUIET_PAGE_FAULT を立てると、このスレッドのページフォールトを ProcessFault として記録しない。
+/// ページフォールトを自分で解決するページャ（Linux 互換レイヤの書込み時の複製・遅延マップ）がそのスレッドに使う。
+/// 解決できずに終わらせたものはページャが監査サーバに記録する。他の例外（#GP・#UD など）はいつも記録する
+pub const L_TCB_SET_AUDIT: u64 = 0x2D
+pub const AUDIT_QUIET_PAGE_FAULT: u64 = 1
 pub const CET_IBT: u64 = 1
 pub const CET_SHSTK: u64 = 2
 pub const L_SC_CONFIGURE: u64 = 0x30
@@ -599,7 +604,8 @@ pub const AUD_UNSUPPORTED_SYSCALL: u64 = 6
 pub const AUD_WX_REMAP: u64 = 7
 /// ディスクの改ざんを検知した（ブロックサーバ）
 pub const AUD_INTEGRITY: u64 = 8
-/// 記録を失った（MR1 = 件数、MR2 = 0 カーネルのリングが追い越された・1 監査サーバのバッファがあふれた）
+/// 記録を失った（MR1 = 件数、MR2 = 0 カーネルのリングの高い区画が追い越された・1 監査サーバのバッファがあふれた・
+/// 2 カーネルのリングの低い区画が追い越された・3 監査サーバが他の記録のために場所を空けておくため優先度の低い記録を捨てた）
 pub const AUD_LOST: u64 = 9
 /// 監査サーバがディスクのログを継いで記録を始めた（MR1 = 起動の番号、MR2 = それまでの通し番号の数）
 pub const AUD_LOG_START: u64 = 10
@@ -607,6 +613,18 @@ pub const AUD_LOG_START: u64 = 10
 pub const AUD_LOG_ROTATE: u64 = 11
 /// 実時間の時計を合わせた（MR1 = 前後の差（符号付きの ns を u64 で）、MR2 = 合わせた回数）
 pub const AUD_CLOCK_SET: u64 = 12
+/// 同じスレッドが同じフォールト（種類とアドレス）を続けて起こした（カーネル。MR1 = 最初の記録からの繰返しの回数、2 のべきのときだけ記録する）。
+/// 値 = スレッド ID・回数（ProcessFault の記録と同じ並び）
+pub const AUD_FAULT_REPEAT: u64 = 13
+/// 優先度の低い記録（量が多くなりうるもの）：カーネルのリングの別の区画に入り、監査サーバの輪では他の記録のために場所を空けておく
+pub fn audit_low_priority(kind: u64) -> bool { kind == AUD_PROCESS_FAULT || kind == AUD_CAP_GRANT || kind == AUD_FAULT_REPEAT }
+/// カーネルの監査リング（1 ページ）：0 優先度の高い区画の書込み数、8 低い区画の書込み数、
+/// AUDIT_RING_HI_OFF から高い区画、AUDIT_RING_LO_OFF から低い区画（どちらも 32 バイトの記録（種別、スレッド ID、値1、値2）を
+/// AUDIT_RING_SLOTS 件。書込み数 % AUDIT_RING_SLOTS 番目に書き、古いものを上書きする）。フォールトが多くても、
+/// 権限の拒否などの記録は低い区画に追い越されない
+pub const AUDIT_RING_SLOTS: u64 = 63
+pub const AUDIT_RING_HI_OFF: u64 = 16
+pub const AUDIT_RING_LO_OFF: u64 = 16 + 63 * 32
 /// 監査イベント種別の数（件数の表の大きさ）
 pub const AUD_KINDS: u64 = 16
 
@@ -619,6 +637,12 @@ pub const NET_BADGE_UDP: u64 = 1 << 16
 pub const NET_BADGE_CONNECT: u64 = 1 << 17
 /// ネットワークの試験用の操作（NET_TEST）を許す（ktest だけ）
 pub const NET_BADGE_TEST: u64 = 1 << 18
+
+@test
+fn audit_ring_fits_in_a_page() {
+    assert(AUDIT_RING_LO_OFF == AUDIT_RING_HI_OFF + AUDIT_RING_SLOTS * 32 && AUDIT_RING_LO_OFF + AUDIT_RING_SLOTS * 32 <= 4096)
+    assert(audit_low_priority(AUD_PROCESS_FAULT) && !audit_low_priority(AUD_PERMISSION_DENIED) && !audit_low_priority(AUD_LOST))
+}
 
 @test
 fn tag_roundtrip() {

@@ -316,21 +316,13 @@ extern "C" fn _start(info: u64) -> ! {
     let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
     let ro = slot()
     inv.mint(CN, ro, CN, ep, kura_abi.R_READ, 0)
-    let mut e = sys.send(ro, 1, 0, [0; 4])
-    // 監査サーバはリングを 50 ms ごとに読む（ディスクへの書出しの最中は遅れるので、2 秒まで待つ）。
-    // 起動の直後は他の記録（Linux のプロセスの fork の後の書込み時の複製など）が多く、リングがあふれると記録は
-    // Lost にまとめられる。そのときは送り直す（4 回まで）
-    let mut after = before
-    let mut tries = 0
-    while after <= before && tries < 4 {
-        if tries > 0 { e = sys.send(ro, 1, 0, [0; 4]) }
-        let ta = sys.time_ns()
+    let e = sys.send(ro, 1, 0, [0; 4])
+    // 監査サーバはリングを 50 ms ごとに読む（ディスクへの書出しの最中は遅れるので、2 秒まで待つ）
+    let ta = sys.time_ns()
+    let mut after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    while after <= before && sys.time_ns() - ta < 2_000_000_000 {
+        busy_ns(50_000_000)
         after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
-        while after <= before && sys.time_ns() - ta < 2_000_000_000 {
-            busy_ns(50_000_000)
-            after = audit_count(kura_abi.AUD_PERMISSION_DENIED)
-        }
-        tries += 1
     }
     result("T-02", e == kura_abi.E_PERMISSION_DENIED && after > before, kura_abi.error_name(e))
 
@@ -578,6 +570,7 @@ extern "C" fn _start(info: u64) -> ! {
     tpm_tests()
     attest_tests()
     audit_tests()
+    audit_flood_tests()
     attest_remote_wait()
 
     // T-13（NUMA）：2 ノード以上のとき、自分のメモリ（root task が配った Untyped）が自分のコアのノードにある
@@ -659,6 +652,8 @@ fn key_memory_tests() {
 // ---------------- SR-05：CET（シャドースタック・IBT） ----------------
 
 const CET_TEST_VA: u64 = 0x0000_6B00_0000_0000
+/// A-5 のフォールトのループが読む、何もマップしないアドレス
+const AUDIT_FAULT_VA: u64 = 0x0000_6C00_0000_0000
 
 /// 書く（シャドースタックのページへの普通の書込みはページフォールトになるはず）
 extern "C" fn writer(dst: u64, out: u64) {
@@ -1073,6 +1068,113 @@ fn audit_tests() {
     result("A-4", ent.mr(0) == kura_abi.OK && o.mr(0) == kura_abi.OK && w0.mr(0) == pd && w0.mr(1) == 0 && tr == pd && st3.mr(1) == o.mr(2)
            && ot == pd && rn == pd && rd == pd && v2.mr(0) == kura_abi.OK,
            "the audit log is append-only: overwriting, truncating, renaming and removing the directory are refused; the chain still verifies")
+}
+
+/// A-5 用：フォールトを受けるスレッド（TCB・フォールトの Endpoint・Reply・スタックの上端）。SchedContext は 1 つだけ作る
+fn fault_thread(idx: u64) -> (u64, u64, u64, u64) {
+    let fep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let rp = new_obj(kura_abi.OBJ_REPLY, 0)
+    let t = new_obj(kura_abi.OBJ_TCB, 0)
+    let ib = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(ib, sys.ipc_buffer_va(idx), kura_abi.MAP_RW)
+    let st = T2_STACK + 0x100000 * idx
+    let mut k: u64 = 0
+    while k < 2 {
+        let f = new_obj(kura_abi.OBJ_FRAME, 12)
+        map(f, st - (k + 1) * 4096, kura_abi.MAP_RW)
+        k += 1
+    }
+    inv.tcb_configure(t, fep, sys.ipc_buffer_va(idx), CN, VS, ib)
+    inv.tcb_set_priority(t, server.S_TCB, 100, 100)
+    let sc = new_obj(kura_abi.OBJ_SCHED_CONTEXT, 0)
+    inv.sc_configure(sc, server.S_SCHED_CONTROL, 1_000_000, 10_000_000)
+    inv.sc_bind(sc, t)
+    (t, fep, rp, st)
+}
+
+/// スレッドに kva（マップしていない）を読ませ、ページフォールトを n 回受けて、そのたびに再開させる。
+/// quiet なら L_TCB_SET_AUDIT でページフォールトを記録しないようにする。受けたフォールトの数
+fn fault_loop(th: (u64, u64, u64, u64), kva: u64, n: u64, quiet: bool) -> u64 {
+    let (t, fep, rp, st) = th
+    sys.call(t, kura_abi.L_TCB_SET_AUDIT, 1, [if quiet { kura_abi.AUDIT_QUIET_PAGE_FAULT } else { 0 }, 0, 0, 0]);
+    inv.tcb_write_registers5(t, false, fnaddr2(reader), st - 8, kva, st - 2 * 4096)
+    inv.tcb_resume(t)
+    let mut got: u64 = 0
+    while got < n {
+        let r = sys.recv_timeout(fep, rp, 2_000_000_000)
+        if r.err() != kura_abi.OK || r.label() != kura_abi.L_FAULT_PAGE || r.mr(0) != kva { break }
+        got += 1
+        // 返信すると同じ命令からやり直す（また同じフォールト）。最後のフォールトには返信せず、止めてから次に使う
+        if got < n { sys.reply(rp, 0, 0, [0; 4]); }
+    }
+    inv.tcb_suspend(t)
+    got
+}
+
+/// 監査サーバの種別ごとの件数が落ち着くまで待つ（リングは 50 ms ごとに読まれる）
+fn audit_settle() { busy_ns(300_000_000) }
+
+/// A-5（SR-11・FR-27）：記録があふれても大事な記録を失わない。
+/// (1) ページャが解決するページフォールト（L_TCB_SET_AUDIT）は記録しない。
+/// (2) 同じフォールトのループは、最初の 1 件と、繰返しが 2 のべきのときの FaultRepeat だけになる（1,000 回で 11 件）。
+/// (3) 優先度の低い記録（CapGrant）を大量に出した直後の権限の拒否も、1 回で記録される
+fn audit_flood_tests() {
+    let kva: u64 = AUDIT_FAULT_VA
+    audit_settle()
+    let pf0 = audit_count(kura_abi.AUD_PROCESS_FAULT)
+    let rp0 = audit_count(kura_abi.AUD_FAULT_REPEAT)
+    let th = fault_thread(26)
+    let q = fault_loop(th, kva, 50, true)
+    audit_settle()
+    let pf1 = audit_count(kura_abi.AUD_PROCESS_FAULT)
+    let rp1 = audit_count(kura_abi.AUD_FAULT_REPEAT)
+    let l = fault_loop(th, kva + 4096, 1000, false)
+    audit_settle()
+    let pf2 = audit_count(kura_abi.AUD_PROCESS_FAULT)
+    let rp2 = audit_count(kura_abi.AUD_FAULT_REPEAT)
+    // CapGrant を 400 件（カーネルのリングの低い区画は 63 件）。その直後に権限の拒否を 1 回
+    let lost0 = audit_count(kura_abi.AUD_LOST)
+    let pd0 = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let s = slot()
+    let mut i: u64 = 0
+    while i < 400 {
+        inv.mint(CN, s, CN, ep, kura_abi.R_READ, i)
+        inv.delete(CN, s)
+        i += 1
+    }
+    inv.mint(CN, s, CN, ep, kura_abi.R_READ, 0)
+    let e2 = sys.send(s, 1, 0, [0; 4])
+    let ta = sys.time_ns()
+    let mut pd1 = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    while pd1 < pd0 + 1 && sys.time_ns() - ta < 2_000_000_000 {
+        busy_ns(50_000_000)
+        pd1 = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    }
+    audit_settle()
+    let lost1 = audit_count(kura_abi.AUD_LOST)
+    io.puts("KTEST: A-5 quiet page faults: ")
+    io.dec(q)
+    io.puts(" -> ProcessFault +")
+    io.dec(pf1 - pf0)
+    io.puts(", FaultRepeat +")
+    io.dec(rp1 - rp0)
+    io.puts("; fault loop: ")
+    io.dec(l)
+    io.puts(" -> ProcessFault +")
+    io.dec(pf2 - pf1)
+    io.puts(", FaultRepeat +")
+    io.dec(rp2 - rp1)
+    io.puts("; 400 CapGrant then PermissionDenied: +")
+    io.dec(pd1 - pd0)
+    io.puts(" (Lost records +")
+    io.dec(lost1 - lost0)
+    io.puts(")\n")
+    let quiet_ok = q == 50 && pf1 == pf0 && rp1 == rp0
+    // 他のスレッドのフォールトが間に入ると繰返しが分かれるので、件数は上限で見る
+    let loop_ok = l == 1000 && pf2 > pf1 && rp2 >= rp1 + 9 && (pf2 - pf1) + (rp2 - rp1) <= 40
+    let pd_ok = e2 == kura_abi.E_PERMISSION_DENIED && pd1 >= pd0 + 1
+    result("A-5", quiet_ok && loop_ok && pd_ok, "audit flood: pager page faults not recorded, a fault loop recorded logarithmically, a PermissionDenied right after 400 low-priority records is kept")
 }
 
 fn fsd(cap: u64, label: u64, path: &str, mr1: u64) -> sys.Regs {

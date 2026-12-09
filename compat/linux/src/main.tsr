@@ -332,6 +332,8 @@ extern "C" fn _start(info: u64) -> ! {
             io.puts(", rip ")
             io.hex(r.mr(2))
             io.puts(")\n")
+            // ページフォールトはカーネルが記録しない（L_TCB_SET_AUDIT）ので、アプリを終わらせるものはここで監査サーバに記録する
+            if r.label() == kura_abi.L_FAULT_PAGE { sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PROCESS_FAULT, r.label(), r.mr(0), 0]) }
             calls.die(fault_sig(r.label()))
             calls.free_reply(reply)
         } else {

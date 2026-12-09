@@ -40,6 +40,7 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_FPU) => (kura_abi.R_READ, 0, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_FPU) => (w, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_INTERRUPT) => (w, 0, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_AUDIT) => (w, 1, 0)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => (w, 3, 1)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => (w, 1, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
@@ -261,6 +262,11 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_FOREIGN_ABI) => {
             tcb(c.obj()).foreign_abi = if a0 != 0 { 1 } else { 0 }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_AUDIT) => {
+            if a0 & !kura_abi.AUDIT_QUIET_PAGE_FAULT != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            tcb(c.obj()).audit_flags = a0
             kura_abi.OK
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_TLS) => {
