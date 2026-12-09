@@ -223,6 +223,22 @@ pub fn sc_available(scp: u64, now: u64) -> u64 {
     if s.refill_time[h] > now { 0 } else { s.refill_amount[h] }
 }
 
+/// 今から動き続けたときに予算が尽きる時刻：先頭の補充を使い切ったら、その時刻までに来ている次の補充を続けて使う。
+/// 消費のたびに補充が細かく分かれても（sc_charge）、動いている間この時刻は変わらない（タイマを書き直さずに済む、PR-01）
+pub fn sc_exhausted_at(scp: u64, now: u64) -> u64 {
+    let s = sched_context(scp)
+    if s.configured == 0 || s.refill_count == 0 { return now }
+    let mut t = now
+    let mut k: u64 = 0
+    while k < s.refill_count {
+        let i = refill_idx(s, k)
+        if s.refill_time[i] > t { break }
+        t += s.refill_amount[i]
+        k += 1
+    }
+    t
+}
+
 /// 次に予算が使えるようになる時刻
 pub fn sc_next_release(scp: u64) -> u64 {
     let s = sched_context(scp)
@@ -376,8 +392,8 @@ pub fn next_deadline(ci: u64, now: u64) -> u64 {
     if c.current != 0 {
         let sc = tcb(c.current).sched_context
         if sc != 0 {
-            let a = sc_available(sc, now)
-            if now + a < d { d = now + a }
+            let a = sc_exhausted_at(sc, now)
+            if a < d { d = a }
         }
     }
     if c.release_head != 0 && sched_context(c.release_head).release_at < d { d = sched_context(c.release_head).release_at }
