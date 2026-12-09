@@ -383,7 +383,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | T-05 | ドライバの強制終了 | 合格（試験用ドライバ：root task が 約 7 ms で再起動、通信再開まで 約 18 ms。virtio-net ドライバ（N-7）：約 15〜23 ms で再起動し、TCP の通信が 約 1.1 秒で再開（再送タイマの初期値 1 秒、RFC 6298）。再起動は NR-01 の 1 秒以内） |
 | T-06 | badge 443 で 80 番ポートを待受 | 合格（PermissionDenied、443 は可） |
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
-| T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
+| T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは数 ms まで。計測の間だけ ktest を優先度 150（同じコアの httpd・nginx の 100 より上、無限ループの 200 より下）に上げ、同じ優先度のサーバとの順番の待ちを除く） |
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`） |
 | C-1〜C-3 | RTC を 2026-01-02 にして起動し、ホストの NTP サーバ（問い合わせごとにまず originate の違う 2030 年の偽の応答、次に正しい応答）に合わせさせる（FR-26） | 合格（NTP サーバがカーネルの時計を合わせ（出どころ CLOCK_SRC_SET）、ゲストの実時間がホストの時刻の ±5 秒に入る（`CLOCK-CHECK`）。ClockControl を持たない ktest は合わせられず、偽の応答はすべて拒まれる） |
 | SB-1 | UEFI Secure Boot（PK・KEK・db を登録した OVMF）で起動（FR-01） | 合格（ブートローダは SecureBoot = 1・SetupMode = 0 を読み、root task・ktest まで状態が届く。`test-secureboot`：未署名・改ざん・db にない鍵のブートローダはファームウェアが Access Denied、署名のない更新はブートローダが拒否） |
