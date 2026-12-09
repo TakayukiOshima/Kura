@@ -161,6 +161,14 @@ fn write_file(root: u64, name: &str, addr: u64, len: u64) -> bool {
         if rd(ip + 8) > len {
             wr(ip + 8, len)
             ok = efi.call4(rd(h + efi.FILE_SET_INFO), h, gp, isz, ip) == 0
+            if !ok {
+                // FAT のディレクトリの日時が正しくない（0 など）と SetInfo が拒む：作成・アクセスの日時を、書いたときに付いた更新の日時
+                // （EFI_FILE_INFO の 56 バイト目）にして試し直す
+                let mut k: u64 = 0
+                while k < 16 { let m = rd(ip + 56 + k); wr(ip + 24 + k, m); wr(ip + 40 + k, m); k += 8 }
+                ok = efi.call4(rd(h + efi.FILE_SET_INFO), h, gp, isz, ip) == 0
+            }
+            if !ok { serial.puts("KURA-BOOT: cannot shrink the file (SetInfo failed)\n") }
         }
     } else { ok = false }
     let fl = efi.call1(rd(h + efi.FILE_FLUSH), h) == 0

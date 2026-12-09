@@ -1571,7 +1571,9 @@ def fat_build(files, path):
             c = fat[c]
 
     def entry(name, attr, clus, size):
-        return name + bytes([attr]) + bytes(14) + struct.pack("<HI", clus, size)
+        # 作成・アクセス・更新の日時は 2026-01-01 00:00（0 は FAT の日付として正しくなく、UEFI の SetInfo が拒む）
+        d = ((2026 - 1980) << 9) | (1 << 5) | 1
+        return name + bytes([attr]) + struct.pack("<BBHHHHHH", 0, 0, 0, d, d, 0, 0, d) + struct.pack("<HI", clus, size)
 
     def write_dir(node, me, parent):
         ents = []
