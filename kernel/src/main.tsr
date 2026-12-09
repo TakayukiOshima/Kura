@@ -160,6 +160,7 @@ extern "C" fn kura_main(handoff: u64) {
     cpu.write_cr3(unsafe { vspace.KERNEL_PML4 })
     // カーネルの半分のマップが確定した：PCID を使い始める（AP はロックを取った後、同じ時点以降に始める）
     kura_kernel.arch.pcid.enable_core(0, unsafe { vspace.KERNEL_PML4 })
+    bench_primitives()
     console.puts("kura: entering user space\n")
     // SAFETY: root task を実行可能にした。entry.S が次のスレッドを選んで戻る
     unsafe { kura_return_to_user() }
@@ -180,4 +181,60 @@ extern "C" fn kura_ap_main(core: u64) {
     kura_kernel.arch.pcid.enable_core(core, unsafe { vspace.KERNEL_PML4 })
     // SAFETY: このコアの準備ができた。entry.S が次のスレッドを選んで戻る（なければアイドル）
     unsafe { kura_return_to_user() }
+}
+
+/// 性能の調べ（PR-01〜PR-03）：システムコール・IPC の経路で使う操作 1 回あたりのサイクル（1,000 回の平均）を起動時に出す。
+/// 仮想マシンでは、VM exit になる操作がここで大きく出る
+@align(64)
+static mut BENCH_FPU: [128]u64 = [0; 128]
+
+fn bench_primitives() {
+    let n: u64 = 1000
+    console.puts("kura: cycles per operation (average of 1000):")
+    let mut i: u64 = 0
+    let t = cpu.rdtsc()
+    while i < n { let _ = cpu.rdtsc(); i += 1 }
+    bench_item(" rdtsc ", cpu.rdtsc() - t, n)
+    let cr3 = cpu.read_cr3()
+    let keep = if kura_kernel.arch.pcid.on(0) { 1u64 << 63 } else { 0 }
+    i = 0
+    let t = cpu.rdtsc()
+    while i < n { cpu.write_cr3(cr3 | keep); i += 1 }
+    bench_item(", CR3 write ", cpu.rdtsc() - t, n)
+    i = 0
+    let t = cpu.rdtsc()
+    // SAFETY: verw はセグメントの検査（と CPU バッファの消去）だけで状態を変えない
+    while i < n { unsafe { asm("verw %ax", "{ax}", 0x23u64) }; i += 1 }
+    bench_item(", verw ", cpu.rdtsc() - t, n)
+    i = 0
+    let t = cpu.rdtsc()
+    // SAFETY: 2 回の swapgs で GS ベースは元に戻る（割込みは禁止中）
+    while i < n { unsafe { asm("swapgs\n swapgs", "") }; i += 1 }
+    bench_item(", swapgs x2 ", cpu.rdtsc() - t, n)
+    if apic.deadline_mode() {
+        i = 0
+        let t = cpu.rdtsc()
+        while i < n { cpu.wrmsr(0x6E0, 0); i += 1 }
+        bench_item(", TSC-deadline write ", cpu.rdtsc() - t, n)
+    }
+    i = 0
+    let t = cpu.rdtsc()
+    while i < n { cpu.wrmsr(0xC000_0100, 0); i += 1 }
+    bench_item(", FS-base write ", cpu.rdtsc() - t, n)
+    i = 0
+    let t = cpu.rdtsc()
+    while i < n { smp.unlock(); smp.lock(); i += 1 }
+    bench_item(", unlock+lock ", cpu.rdtsc() - t, n)
+    // SAFETY: BENCH_FPU は 64 バイト境界の 1 KiB の静的領域。保存したものをそのまま戻す
+    let a = unsafe { &BENCH_FPU as *const [128]u64 as u64 }
+    i = 0
+    let t = cpu.rdtsc()
+    while i < n { kura_kernel.arch.xsave.save(a); kura_kernel.arch.xsave.restore(a); i += 1 }
+    bench_item(", xsave+xrstor ", cpu.rdtsc() - t, n)
+    console.puts("\n")
+}
+
+fn bench_item(name: &str, total: u64, n: u64) {
+    console.puts(name)
+    console.dec(total / n)
 }
