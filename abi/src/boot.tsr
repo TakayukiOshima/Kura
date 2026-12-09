@@ -99,6 +99,8 @@ pub const TPM_OLD_SEAL_REMOVED: u64 = 0x800
 pub const TPM_FW_WINDOW_OPENED: u64 = 0x1000
 /// この起動は、ファームウェアの更新の窓の封印から鍵を取り出し、新しいファームウェアの PCR で封印し直した
 pub const TPM_FW_RESEALED: u64 = 0x2000
+/// この起動で、ベンダが署名した参照値から新しいファームウェアの PCR 0 を予測し、機械の秘密をもう一方の置き場に封印し直した（窓は開かない）
+pub const TPM_FW_PREDICTED: u64 = 0x4000
 
 // ---------------- ブートローダの更新（\kura\update\loader.sig、"KURALDR1"） ----------------
 // 署名する部分 80 バイト：magic（8）、新しいブートローダの版（8）、ファイルの SHA-256（32）、Authenticode の SHA-256（32、ファームウェアが PCR 4 に記録する値）。
@@ -114,6 +116,15 @@ pub const LOADER_UPDATE_LEN: usize = 144
 pub const FW_UPDATE_MAGIC: u64 = 0x3155_5746_4152_554B
 pub const FW_UPDATE_SIGNED_LEN: usize = 80
 pub const FW_UPDATE_LEN: usize = 144
+
+// ---------------- ファームウェアの参照値（\kura\fwref.sig、"KURAFWR1"） ----------------
+// ファームウェアのベンダが署名した、新しいファームウェアの PCR 0 の参照値（TCG の Reference Integrity Manifest に当たるもの）。
+// 署名する部分：magic（8）、ファームウェアの版（SVN、8）、PCR 0 のイベントの数 n（8、1〜FW_REF_MAX）、
+// PCR 0 の各イベントの SHA-256 の計測値（32 × n、計測される順）。続いてベンダの鍵の Ed25519 署名（64）。
+// ブートローダは計測値を順に extend して新しいファームウェアの PCR 0 を予測し、その値で機械の秘密をもう一方の置き場に封印する
+pub const FW_REF_MAGIC: u64 = 0x3152_5746_4152_554B
+pub const FW_REF_HDR: usize = 24
+pub const FW_REF_MAX: u64 = 32
 
 // ---------------- initrd（"KURAINRD"） ----------------
 // 先頭 16 バイト：magic（8）、件数（u32）、予約（u32）。続いて件数分のエントリ（各 64 バイト：名前 48、offset u64、len u64）。

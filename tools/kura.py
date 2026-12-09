@@ -11,6 +11,7 @@
   python3 tools/kura.py test-loader-update  # ブートローダの更新：古いブートローダが鍵を封印し直して入れ替え、新しいブートローダが読めること
   python3 tools/kura.py test-rollback    # ディスク全体を古い写しに戻すと検知すること、古い版のイメージを拒むこと（TPM）
   python3 tools/kura.py test-secureboot  # UEFI Secure Boot：未署名・改ざん・db にない鍵で署名したブートローダをファームウェアが拒むこと（FR-01）
+  python3 tools/kura.py test-fw-ref      # ファームウェアの更新：ベンダが署名した PCR 0 の参照値から予測して、窓なしで封印し直すこと
   python3 tools/kura.py test-fw-update   # ファームウェアの更新：署名した申込みで次の 1 回だけ PCR 0 を見ない封印を作り、新しいファームウェアで封印し直すこと
   python3 tools/kura.py test-dbx         # dbx の更新：KEK で署名した失効をブートローダが PCR 7 を予測して封印し直してから足し、失効したブートローダが拒まれること
 
@@ -43,6 +44,9 @@ def find_tsr():
 TSR = find_tsr()
 BUILD = os.path.join(KURA, "build")
 KEY = os.path.join(KURA, "keys", "dev_ed25519.pem")
+# ファームウェアのベンダの鍵（開発用の代わり）：新しいファームウェアの PCR 0 の参照値（\\kura\\fwref.sig）に署名する。
+# 公開鍵はブートローダに埋め込む（boot/src/pubkey.tsr の FW_VENDOR_PUBKEY）。本番ではベンダの公開鍵に替える
+FW_VENDOR_KEY = os.path.join(KURA, "keys", "fw_vendor_ed25519.pem")
 # 機械の秘密（/data の暗号化の鍵の元。TPM の代わりに ESP に置く。リポジトリには入れない）
 MACHINE_KEY = os.path.join(KURA, "keys", "machine.key")
 SB_KEYS = os.path.join(KURA, "keys", "secureboot")
@@ -86,19 +90,35 @@ def sh(cmd, cwd=None):
         sys.exit("command failed: " + " ".join(cmd))
 
 
-def key():
+def ed_key(path):
+    """Ed25519 の秘密鍵（なければ作る）"""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization
-    if not os.path.exists(KEY):
-        os.makedirs(os.path.dirname(KEY), exist_ok=True)
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         k = Ed25519PrivateKey.generate()
-        with open(KEY, "wb") as f:
+        with open(path, "wb") as f:
             f.write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-        os.chmod(KEY, 0o600)
-    with open(KEY, "rb") as f:
-        k = serialization.load_pem_private_key(f.read(), None)
-    pub = k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    src = "//! ブートローダに埋め込む署名検証用の公開鍵（tools/kura.py が生成する。手で編集しない）\npub const PUBKEY: [32]u8 = [" + ", ".join("0x%02x" % b for b in pub) + "]\n"
+        os.chmod(path, 0o600)
+    with open(path, "rb") as f:
+        return serialization.load_pem_private_key(f.read(), None)
+
+
+def raw_pub(k):
+    from cryptography.hazmat.primitives import serialization
+    return k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+def fw_vendor_key():
+    return ed_key(FW_VENDOR_KEY)
+
+
+def key():
+    k = ed_key(KEY)
+    pub = raw_pub(k)
+    vpub = raw_pub(fw_vendor_key())
+    src = ("//! ブートローダに埋め込む署名検証用の公開鍵（tools/kura.py が生成する。手で編集しない）\npub const PUBKEY: [32]u8 = [" + ", ".join("0x%02x" % b for b in pub) + "]\n"
+           + "/// ファームウェアのベンダの公開鍵（\\kura\\fwref.sig の署名を確かめる）\npub const FW_VENDOR_PUBKEY: [32]u8 = [" + ", ".join("0x%02x" % b for b in vpub) + "]\n")
     p = os.path.join(KURA, "boot", "src", "pubkey.tsr")
     if not os.path.exists(p) or open(p).read() != src:
         with open(p, "w") as f:
@@ -513,6 +533,7 @@ def clean_copy(dst):
         shutil.copy2(src, os.path.join(dst, rel))
     os.makedirs(os.path.join(dst, "keys"), exist_ok=True)
     shutil.copy(KEY, os.path.join(dst, "keys", "dev_ed25519.pem"))
+    shutil.copy(FW_VENDOR_KEY, os.path.join(dst, "keys", "fw_vendor_ed25519.pem"))
     # Secure Boot の db の鍵も写す：同じ鍵で署名したブートローダ（RSA PKCS#1 v1.5 は決定的）まで比べるため
     shutil.copytree(SB_KEYS, os.path.join(dst, "keys", "secureboot"), dirs_exist_ok=True)
 
@@ -1329,7 +1350,7 @@ def firmware_args(vars_fd, sb, enroll=True):
             "-drive", "if=pflash,format=raw,file=" + vars_fd]
 
 
-def qemu(timeout=120, extra=(), mem="512", smp=None):
+def qemu(timeout=120, extra=(), mem="512", smp=None, until=None):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
     sb = use_secureboot()
     machine = "q35,smm=on" if sb else "q35"
@@ -1385,6 +1406,9 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
             if not b:
                 break
             out += b
+            # until の行が出たら止める（参照機での計測など、起動の途中までで足りるとき）
+            if until is not None and until in out and out.rfind(b"\n") > out.find(until):
+                p.kill()
             # ネットワークの試験（I-1 で一度デバイスを壊し、N-7 で直す）が終わってから要求を送る
             if MEMDUMP is not None and not dumped and b"KTEST: KM-4" in out:
                 dumped = True
@@ -1690,6 +1714,52 @@ def stage_fw_request(files, pcr0, pcr2, free=1, corrupt=False):
     if corrupt:
         sig = bytes([sig[0] ^ 1]) + sig[1:]
     files["KURA/FWUPD.SIG"] = body + sig
+
+
+FW_REF_MAGIC = struct.unpack("<Q", b"KURAFWR1")[0]
+
+
+def stage_fw_ref(files, svn, digests, signer=None):
+    """ESP（files）に、ファームウェアのベンダの鍵で署名した新しいファームウェアの PCR 0 の参照値（\\kura\\fwref.sig）を置く。
+    digests は PCR 0 のイベントの SHA-256（計測される順）。signer を渡せばその鍵で署名する（偽の参照値の試験）"""
+    body = struct.pack("<QQQ", FW_REF_MAGIC, svn, len(digests)) + b"".join(digests)
+    files["KURA/FWREF.SIG"] = body + (signer or fw_vendor_key()).sign(body)
+
+
+def pcr0_events(out):
+    """ブートローダが表示した今のファームウェアの PCR 0 のイベントの SHA-256（計測された順）"""
+    m = re.findall(r"KURA-BOOT: TPM: firmware PCR 0 events:((?: [0-9a-f]{64})*) \((\d+)\)", out)
+    if not m:
+        return None
+    ds = [bytes.fromhex(h) for h in m[-1][0].split()]
+    return ds if len(ds) == int(m[-1][1]) else None
+
+
+def fold_pcr(digests):
+    """PCR（0 から始めて）に計測値を順に extend した値"""
+    v = bytes(32)
+    for d in digests:
+        v = hashlib.sha256(v + d).digest()
+    return v
+
+
+def reference_measurement(fw):
+    """ベンダの参照機の代わり：ファームウェア fw を、使い捨ての TPM と ESP で起動し、ブートローダが表示する PCR 0 のイベントの
+    計測値と PCR 0 を得る（カーネルに移る前に止める。手元の TPM・ESP・ディスクは触らない）"""
+    global OVMF_CODE_SB, TPM_DIR, ESP_IMAGE
+    saved = (OVMF_CODE_SB, TPM_DIR, ESP_IMAGE)
+    try:
+        OVMF_CODE_SB = fw
+        TPM_DIR = os.path.join(BUILD, "tpm-reference")
+        new_tpm()
+        ESP_IMAGE = os.path.join(BUILD, "esp-reference.img")
+        fat_build(esp_files(), ESP_IMAGE)
+        print("\nkura: reference measurement of %s (scratch TPM and ESP)" % fw)
+        _, out = qemu(timeout=300, until=b"KURA-BOOT: TPM: firmware PCR 0 events:")
+    finally:
+        OVMF_CODE_SB, TPM_DIR, ESP_IMAGE = saved
+    shutil.rmtree(os.path.join(BUILD, "tpm-reference"), ignore_errors=True)
+    return pcr0_events(out), firmware_pcrs(out)[0]
 
 
 def firmware_pcrs(out):
@@ -2259,6 +2329,73 @@ def main():
               " / window reopened %s / boot without the TPM %s / expired window refused %s" % tuple("ok" if x else "NG" for x in (ok1, ok2, ok3, ok4, ok5, ok6, ok7)))
         ok = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7
         print("kura: firmware update", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-fw-ref":
+        # SR-07（運用）：ベンダが署名した参照値（\\kura\\fwref.sig、新しいファームウェアの PCR 0 のイベントの計測値の並び）から
+        # ブートローダが新しい PCR 0 を予測し、窓を開かずにその値で封印し直す。ベンダの代わりに、更新後のファームウェアを
+        # 参照機（使い捨ての TPM）で起動して計測値を得る。偽の参照値・古い版（SVN）の参照値は拒み、ファームウェアを戻すと鍵は出ない
+        if not use_tpm() or not use_secureboot():
+            sys.exit("kura: test-fw-ref needs swtpm and the Secure Boot OVMF")
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        old_fw = OVMF_CODE_SB
+        new_fw = os.path.join(BUILD, "OVMF_CODE_updated.fd")
+        ver = updated_ovmf(old_fw, new_fw)
+        refs, ref_p0 = reference_measurement(new_fw)
+        ok0 = refs is not None and ref_p0 is not None and fold_pcr(refs) == ref_p0
+        print("kura: reference values of firmware %s: %s PCR 0 event(s), PCR 0 %s.. (%s)"
+              % (ver, len(refs) if refs else 0, ref_p0.hex()[:16] if ref_p0 else "?", "the events reproduce PCR 0" if ok0 else "MISMATCH"))
+        if not ok0:
+            sys.exit("kura: firmware reference values FAILED (no reference measurement)")
+        ESP_IMAGE = os.path.join(BUILD, "esp.img")
+        R = "KURA/FWREF.SIG"
+        try:
+            # 1. 初回の起動（鍵を置き場 A に封印）。開発用の鍵（ベンダの鍵ではない）で署名した偽の参照値は拒む
+            files = esp_files()
+            stage_fw_ref(files, 2, refs, signer=key())
+            fat_build(files, ESP_IMAGE)
+            rc1, out1 = qemu(timeout=t)
+            old_refs = pcr0_events(out1)
+            p0, p2 = firmware_pcrs(out1)
+            files = fat_read(ESP_IMAGE)
+            removed1 = R not in files
+            # 2. ベンダの参照値（SVN 2）を置いて、更新前のファームウェアで起動：予測した PCR 0 で置き場 B に封印する
+            files.pop("KURA/MACHINE.KEY", None)
+            stage_fw_ref(files, 2, refs)
+            fat_build(files, ESP_IMAGE)
+            print("\nkura: staged the vendor's reference values for firmware %s" % ver)
+            rc2, out2 = qemu(timeout=t)
+            files = fat_read(ESP_IMAGE)
+            removed2 = R not in files
+            # 3. ファームウェアを更新して起動：置き場 B から通常のポリシーで鍵が出る（窓はない）。古いファームウェアへの参照値（SVN 1）は拒む
+            OVMF_CODE_SB = new_fw
+            print("kura: firmware updated to version %s (%s)" % (ver, new_fw))
+            stage_fw_ref(files, 1, old_refs or [bytes(32)])
+            fat_build(files, ESP_IMAGE)
+            rc3, out3 = qemu(timeout=t)
+            q0, q2 = firmware_pcrs(out3)
+            # 4. ファームウェアを戻す：どちらの置き場の PCR 0 にも合わないので鍵は出ない
+            OVMF_CODE_SB = old_fw
+            print("\nkura: firmware rolled back to the old version")
+            rc4, out4 = qemu(timeout=t)
+        finally:
+            ESP_IMAGE = None
+            OVMF_CODE_SB = old_fw
+        ok1 = ("sealed to PCR 0, 2, 4, 7, 8 in slot A" in out1 and "firmware reference values refused: bad signature (not signed by the firmware vendor's key)" in out1
+               and removed1 and old_refs is not None and p0 is not None and fold_pcr(old_refs) == p0 and "KTEST: ALL PASSED" in out1)
+        ok2 = ("firmware reference values: vendor signature OK, SVN 2, %d PCR 0 event(s)" % len(refs) in out2
+               and "machine key resealed in slot B for the new firmware (predicted PCR 0 %s" % ref_p0.hex()[:8] in out2
+               and "firmware update window opened" not in out2 and removed2 and "KTEST: ALL PASSED" in out2)
+        ok3 = (q0 == ref_p0 and q2 == p2 and "machine key unsealed from slot B (PCR 0, 2, 4, 7, 8 match)" in out3
+               and "removed the previous seal of the machine key (slot A)" in out3
+               and "firmware reference values refused: its SVN is older than the firmware SVN recorded in the TPM" in out3
+               and "KTEST: F-0 PASS" in out3 and "KTEST: ALL PASSED" in out3 and attest_ok(out3))
+        ok4 = "TPM refused to unseal the machine key" in out4 and "KTEST: F-0 PASS" not in out4
+        print("\nkura: forged reference refused %s / resealed for the predicted PCR 0 %s / new firmware unseals without a window, old SVN refused %s"
+              " / rolled-back firmware refused %s" % tuple("ok" if x else "NG" for x in (ok1, ok2, ok3, ok4)))
+        ok = ok1 and ok2 and ok3 and ok4
+        print("kura: firmware reference values", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-rollback":
         # SR-08：(1) ディスク全体を前の起動の後の写しに戻すと、ブロックサーバが TPM のカウンタとの違いで検知する。

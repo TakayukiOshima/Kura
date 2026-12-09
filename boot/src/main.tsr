@@ -8,6 +8,8 @@
 //!   6. ブートローダの更新（\kura\update\）：署名を確かめ、新しいブートローダのために機械の秘密を TPM に封印し直してから入れ替える
 //!   8. ファームウェアの更新（\kura\fwupd.sig）：署名した申込みで、次の 1 回の起動だけ PCR 0・2 を見ない封印を作り、
 //!      新しいファームウェアで初めて起動したら、その PCR で封印し直す
+//!   9. ファームウェアの参照値（\kura\fwref.sig）：ベンダが署名した新しいファームウェアの PCR 0 の計測値の並びから PCR 0 を予測し、
+//!      窓を開かずにその値で封印し直す（版（SVN）の巻き戻しは TPM の記録で拒む）
 //!   7. Secure Boot の鍵の変数（KEK・db・dbx）の更新（\kura\KEK.upd・db.upd・dbx.upd、boot/src/sbvar.tsr）：PCR 7 を予測して封印し直してから足す
 
 use kura_boot.efi
@@ -306,6 +308,74 @@ fn fw_request(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot: u
     r
 }
 
+const FW_REF: &str = "\\kura\\fwref.sig"
+
+fn fwref_refused(root: u64, why: &str) -> u64 {
+    serial.puts("KURA-BOOT: firmware reference values refused: ")
+    serial.puts(why)
+    serial.puts("\n")
+    delete_file(root, FW_REF);
+    0
+}
+
+/// ファームウェアの更新（9）：\kura\fwref.sig（ベンダの鍵で署名した、新しいファームウェアの PCR 0 の参照値）があれば、
+/// 計測値を順に extend して新しい PCR 0 を予測し、その値で機械の秘密をもう一方の置き場に封印する（窓を開かない）。
+/// 参照値の版（SVN）が TPM の記録より古ければ拒む（脆弱なファームウェアへの巻き戻し）。Handoff.tpm に加える旗を返す
+fn fw_reference(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot: usize) -> u64 {
+    let (a, n) = match read_file(e, root, FW_REF) { Some(x) => x, None => return 0 }
+    let m = bytes(a, n)
+    let hdr = boot.FW_REF_HDR as u64
+    if n < hdr + 64 || le64(m, 0) != boot.FW_REF_MAGIC { return fwref_refused(root, "fwref.sig is malformed") }
+    let cnt = le64(m, 16)
+    if cnt == 0 || cnt > boot.FW_REF_MAX || n != hdr + cnt * 32 + 64 { return fwref_refused(root, "fwref.sig is malformed (number of PCR 0 events)") }
+    let signed = (hdr + cnt * 32) as usize
+    let mut sig: [64]u8 = [0; 64]
+    let mut i = 0
+    while i < 64 { sig[i] = m[signed + i]; i += 1 }
+    if !ed25519.verify(&pubkey.FW_VENDOR_PUBKEY, &m[0..signed], &sig) { return fwref_refused(root, "bad signature (not signed by the firmware vendor's key)") }
+    let svn = le64(m, 8)
+    let tp = match t { Some(x) => x, None => return fwref_refused(root, "no TPM (nothing is sealed to the firmware)") }
+    if slot > 1 { return fwref_refused(root, "the machine key is not available from the TPM (cannot reseal)") }
+    let (newer, stored, exists) = tpm.check_record(tp, kura_abi.tpm.NV_FW_SVN, svn)
+    if !newer {
+        serial.puts("KURA-BOOT: TPM has accepted firmware SVN ")
+        serial.dec(stored)
+        serial.puts("\n")
+        return fwref_refused(root, "its SVN is older than the firmware SVN recorded in the TPM (firmware rollback)")
+    }
+    // 予測：PCR 0 は 0 から始まり、計測値を順に extend したもの
+    let mut pred: [32]u8 = [0; 32]
+    let mut k: u64 = 0
+    while k < cnt {
+        let mut buf: [64]u8 = [0; 64]
+        i = 0
+        while i < 32 { buf[i] = pred[i]; buf[32 + i] = m[(hdr + k * 32) as usize + i]; i += 1 }
+        pred = sha256.hash(&buf)
+        k += 1
+    }
+    let mut cur: [32]u8 = [0; 32]
+    if !tp.pcr(0, &mut cur) { return fwref_refused(root, "cannot read PCR 0") }
+    let mut same = true
+    i = 0
+    while i < 32 { if cur[i] != pred[i] { same = false }; i += 1 }
+    if same { return fwref_refused(root, "they describe the firmware that is running (PCR 0 already matches)") }
+    serial.puts("KURA-BOOT: firmware reference values: vendor signature OK, SVN ")
+    serial.dec(svn)
+    serial.puts(", ")
+    serial.dec(cnt)
+    serial.puts(" PCR 0 event(s)\n")
+    let auth = tpm.owner_auth(key)
+    let r = match tpm.reseal_for_firmware(tp, &auth, key, slot, &pred, svn) {
+        Some(_) => {
+            if !tpm.record(tp, &auth, kura_abi.tpm.NV_FW_SVN, svn, stored, exists) { serial.puts("KURA-BOOT: TPM: WARNING: the firmware SVN was not recorded\n") }
+            boot.TPM_FW_PREDICTED
+        }
+        None => 0
+    }
+    delete_file(root, FW_REF);
+    r
+}
+
 /// Secure Boot の鍵の変数の更新が置いてあるか
 fn sbvar_pending(e: &Efi, root: u64) -> bool {
     let mut v: usize = 0
@@ -466,6 +536,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
             }
             tpm.show_loader_digest(&mut t);
             tpm.show_firmware_pcrs(&mut t);
+            tpm.show_pcr0_events(&mut t);
             let (ok, stored, exists) = tpm.check_version(&mut t, iversion)
             if !ok {
                 serial.puts("KURA-BOOT: TPM has seen image version ")
@@ -489,13 +560,18 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
                         None => serial.puts("KURA-BOOT: TPM: WARNING: the machine key is only in the firmware update window; it will not unseal on the next boot\n")
                     }
                 }
-                let ff = fw_request(&e, root, Some(&mut t), &tkey, slot)
+                // ベンダの参照値があれば、窓を開かずに新しい PCR 0 で封印し直す（申込み（窓）より先に。両方あれば申込みは次の起動に回す）
+                let rf = fw_reference(&e, root, Some(&mut t), &tkey, slot)
+                let ff = if rf != 0 {
+                    if read_file(&e, root, FW_REQUEST).is_some() { serial.puts("KURA-BOOT: firmware update request postponed to the next boot (the machine key was resealed from the vendor's reference values in this boot)\n") }
+                    rf
+                } else { fw_request(&e, root, Some(&mut t), &tkey, slot) }
                 tpm_flags |= ff
                 let mut uf: u64 = 0
-                if ff & boot.TPM_FW_WINDOW_OPENED != 0 {
-                    // 窓を開いた起動では、ほかの封印し直し（ブートローダ・dbx の更新）は次の起動に回す（置き場は 2 つだけ）
+                if ff & (boot.TPM_FW_WINDOW_OPENED | boot.TPM_FW_PREDICTED) != 0 {
+                    // ファームウェアのために封印し直した起動では、ほかの封印し直し（ブートローダ・dbx の更新）は次の起動に回す（置き場は 2 つだけ）
                     if read_file(&e, root, UPDATE_SIG).is_some() || sbvar_pending(&e, root) {
-                        serial.puts("KURA-BOOT: boot loader / Secure Boot key variable update postponed to the next boot (the firmware update window was opened in this boot)\n")
+                        serial.puts("KURA-BOOT: boot loader / Secure Boot key variable update postponed to the next boot (the machine key was resealed for the firmware update in this boot)\n")
                     }
                 } else {
                 uf = loader_update(&e, root, Some(&mut t), &tkey, slot)
@@ -513,6 +589,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
                 let z: [32]u8 = [0; 32]
                 loader_update(&e, root, Some(&mut t), &z, 2);
                 sbvar_update(&e, root, sb, Some(&mut t), &z, 2);
+                fw_reference(&e, root, Some(&mut t), &z, 2);
                 fw_request(&e, root, Some(&mut t), &z, 2);
             }
             if tpm.cap(&mut t) { tpm_flags |= boot.TPM_CAPPED } else { refuse("cannot extend PCR 8 to close the TPM secrets") }
@@ -524,6 +601,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
             let z: [32]u8 = [0; 32]
             loader_update(&e, root, None, &z, 2);
             sbvar_update(&e, root, sb, None, &z, 2);
+            fw_reference(&e, root, None, &z, 2);
             fw_request(&e, root, None, &z, 2);
         }
     }
