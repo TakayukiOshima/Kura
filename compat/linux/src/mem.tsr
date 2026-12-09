@@ -83,7 +83,7 @@ static mut FREE: [2048]u64 = [0; 2048]
 static mut NFREE_USED: usize = 0
 
 /// プロセスごとに作ったページテーブル（VSpace と一緒に使い回すので数えるだけ）
-pub const NPROC: usize = 8
+pub const NPROC: usize = 16
 
 pub fn proc() -> u64 {
     // SAFETY: 互換レイヤは単一スレッド

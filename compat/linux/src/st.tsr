@@ -1,6 +1,9 @@
 //! 互換レイヤの状態：ファイル記述子、スレッド、待ちの要求（futex・sleep・epoll・accept・read）、epoll と io_uring の表
 
-pub const NFD: usize = 64
+/// プロセスごとの記述子の数（getrlimit の RLIMIT_NOFILE）
+pub const NFD: usize = 256
+/// 記述子の表の数（プロセスの数、mem.NPROC と同じ）
+pub const NPROC: usize = 16
 pub const F_NONE: u8 = 0
 pub const F_CONSOLE: u8 = 1
 pub const F_FILE: u8 = 2
@@ -48,11 +51,32 @@ pub struct Fd {
 
 pub fn none_fd() -> Fd { Fd { kind: F_NONE, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false, ro: 0 } }
 
-pub static mut FDS: [64]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false, ro: 0 }; 64]
+/// プロセスごとの記述子の表。今のプロセス（CURP）の表を fd() で引く（プロセスを切り替えても写さない）
+pub static mut FDTAB: [16][256]Fd = [[Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false, ro: 0 }; 256]; 16]
+static mut CURP: usize = 0
 
+/// 今のプロセスの記述子 i（i < NFD を呼出し元が確認する）
 pub fn fd(i: u64) -> &'static mut Fd {
-    // SAFETY: 互換レイヤは単一スレッド。i < 64 を呼出し元が確認する
-    unsafe { &mut FDS[(i as usize) & 63] }
+    // SAFETY: 互換レイヤは単一スレッド。CURP < NPROC（set_cur が確かめる）
+    unsafe { &mut FDTAB[CURP][(i as usize) % NFD] }
+}
+
+/// プロセス p の記述子 i
+pub fn fd_in(p: u64, i: u64) -> &'static mut Fd {
+    // SAFETY: 同上
+    unsafe { &mut FDTAB[(p as usize) % NPROC][(i as usize) % NFD] }
+}
+
+/// 今のプロセスを p にする（proc.switch_to が使う）
+pub fn set_cur(p: u64) {
+    // SAFETY: 同上
+    unsafe { CURP = (p as usize) % NPROC }
+}
+
+/// プロセス from の記述子の表を to に写す（fork）
+pub fn copy_fds(from: u64, to: u64) {
+    // SAFETY: 同上
+    unsafe { FDTAB[(to as usize) % NPROC] = FDTAB[(from as usize) % NPROC] }
 }
 
 pub fn valid(i: i64) -> bool { i >= 0 && i < NFD as i64 && fd(i as u64).kind != F_NONE }
@@ -70,7 +94,7 @@ pub fn alloc_fd(f: Fd) -> i64 {
 }
 
 // ---------------- スレッド ----------------
-pub const NTHR: usize = 16
+pub const NTHR: usize = 64
 @derive(Clone, Copy)
 pub struct Thread {
     pub alive: bool
@@ -92,10 +116,10 @@ pub struct Thread {
     pub sc: u64
     pub fe: u64
 }
-pub static mut THR: [16]Thread = [Thread { alive: false, tcb: 0, tid: 0, clear_tid: 0, fs: 0, sigmask: 0, pending: 0, si_code: 0, si_addr: 0, kicked: false, proc: 0, ib: 0, sc: 0, fe: 0 }; 16]
+pub static mut THR: [64]Thread = [Thread { alive: false, tcb: 0, tid: 0, clear_tid: 0, fs: 0, sigmask: 0, pending: 0, si_code: 0, si_addr: 0, kicked: false, proc: 0, ib: 0, sc: 0, fe: 0 }; 64]
 pub fn thr(i: u64) -> &'static mut Thread {
     // SAFETY: 同上
-    unsafe { &mut THR[(i as usize) & 15] }
+    unsafe { &mut THR[(i as usize) % NTHR] }
 }
 
 // ---------------- 待ちの要求 ----------------
@@ -120,7 +144,7 @@ pub const P_SELECT: u8 = 11
 pub const P_WAIT: u8 = 12
 /// vfork の親（子が execve か終了するまで。a[0] = 子のプロセス、a[1] = 返す pid）
 pub const P_VFORK: u8 = 13
-pub const NPEND: usize = 16
+pub const NPEND: usize = 64
 
 @derive(Clone, Copy)
 pub struct Pend {
@@ -131,26 +155,26 @@ pub struct Pend {
     pub deadline: u64
     pub a: [6]u64
 }
-pub static mut PEND: [16]Pend = [Pend { kind: 0, thread: 0, reply: 0, deadline: 0, a: [0; 6] }; 16]
+pub static mut PEND: [64]Pend = [Pend { kind: 0, thread: 0, reply: 0, deadline: 0, a: [0; 6] }; 64]
 pub fn pend(i: usize) -> &'static mut Pend {
     // SAFETY: 同上
-    unsafe { &mut PEND[i & 15] }
+    unsafe { &mut PEND[i % NPEND] }
 }
 
 // ---------------- epoll ----------------
-pub const NEP: usize = 8
-pub const NINT: usize = 32
+pub const NEP: usize = 32
+pub const NINT: usize = 64
 @derive(Clone, Copy)
 pub struct Epoll {
     pub used: bool
-    pub fds: [32]i64
-    pub events: [32]u32
-    pub data: [32]u64
+    pub fds: [64]i64
+    pub events: [64]u32
+    pub data: [64]u64
 }
-pub static mut EP: [8]Epoll = [Epoll { used: false, fds: [-1; 32], events: [0; 32], data: [0; 32] }; 8]
+pub static mut EP: [32]Epoll = [Epoll { used: false, fds: [-1; 64], events: [0; 64], data: [0; 64] }; 32]
 pub fn ep(i: u64) -> &'static mut Epoll {
     // SAFETY: 同上
-    unsafe { &mut EP[(i as usize) & 7] }
+    unsafe { &mut EP[(i as usize) % NEP] }
 }
 
 // ---------------- io_uring ----------------
@@ -211,7 +235,7 @@ pub static mut CWD: [256]u8 = [0; 256]
 pub static mut CWD_LEN: usize = 0
 
 // ---------------- パイプと eventfd ----------------
-pub const NPIPE: usize = 8
+pub const NPIPE: usize = 32
 pub const PIPE_CAP: u64 = 4096
 @derive(Clone, Copy)
 pub struct Pipe {
@@ -222,21 +246,21 @@ pub struct Pipe {
     pub readers: u64
     pub writers: u64
 }
-pub static mut PIPES: [8]Pipe = [Pipe { used: false, head: 0, len: 0, readers: 0, writers: 0 }; 8]
-pub static mut PIPE_BUF: [32768]u8 = [0; 32768]
+pub static mut PIPES: [32]Pipe = [Pipe { used: false, head: 0, len: 0, readers: 0, writers: 0 }; 32]
+pub static mut PIPE_BUF: [131072]u8 = [0; 131072]
 pub fn pipe(i: u64) -> &'static mut Pipe {
     // SAFETY: 互換レイヤは単一スレッド
     unsafe { &mut PIPES[(i as usize) % NPIPE] }
 }
 pub fn pipe_byte(i: u64, at: u64) -> &'static mut u8 {
     // SAFETY: 同上。at < PIPE_CAP
-    unsafe { &mut PIPE_BUF[((i % 8) * PIPE_CAP + at % PIPE_CAP) as usize] }
+    unsafe { &mut PIPE_BUF[((i % NPIPE as u64) * PIPE_CAP + at % PIPE_CAP) as usize] }
 }
 /// socketpair で SCM_RIGHTS により送られ、まだ受け取られていない記述子。FLY_P はそれを運ぶパイプ（空きは NOPIPE）。
 /// 送る時にパイプの参照を 1 つ持ち、受け取った記述子がそれを引き継ぐ
-pub const NFLY: usize = 8
-pub static mut FLY: [8]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false, ro: 0 }; 8]
-pub static mut FLY_P: [8]u64 = [0xFF; 8]
+pub const NFLY: usize = 32
+pub static mut FLY: [32]Fd = [Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false, ro: 0 }; 32]
+pub static mut FLY_P: [32]u64 = [0xFF; 32]
 pub fn fly(i: u64) -> &'static mut Fd {
     // SAFETY: 互換レイヤは単一スレッド
     unsafe { &mut FLY[(i as usize) % NFLY] }
@@ -245,7 +269,7 @@ pub fn fly_p(i: u64) -> &'static mut u64 {
     // SAFETY: 同上
     unsafe { &mut FLY_P[(i as usize) % NFLY] }
 }
-pub const NEVF: usize = 8
-pub static mut EVF: [8]u64 = [0; 8]
-pub static mut EVF_USED: [8]bool = [false; 8]
-pub static mut EVF_SEM: [8]bool = [false; 8]
+pub const NEVF: usize = 32
+pub static mut EVF: [32]u64 = [0; 32]
+pub static mut EVF_USED: [32]bool = [false; 32]
+pub static mut EVF_SEM: [32]bool = [false; 32]

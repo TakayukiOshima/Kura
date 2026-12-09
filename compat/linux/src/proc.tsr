@@ -27,7 +27,6 @@ pub struct Proc {
     /// vfork の親のスレッド + 1（子が execve か終了するまで親を待たせる）
     pub vfork_parent: u64
     // ---- 今のプロセスでないときに保存しておく状態 ----
-    pub fds: [64]st.Fd
     sa: [65]st.SigAct
     pub pending: u64
     pub alarm_at: u64
@@ -40,18 +39,17 @@ pub struct Proc {
     mmap_next: u64
 }
 
-static mut PROCS: [8]Proc = [Proc {
+static mut PROCS: [16]Proc = [Proc {
     used: false, zombie: false, pid: 0, parent: 0, vs: 0, status: 0, vfork_parent: 0,
-    fds: [st.Fd { kind: 0, nonblock: false, closed_wr: false, id: 0, pos: 0, size: 0, port: 0, peer_ip: 0, peer_port: 0, fam6: false, peer6: false, ph: 0, pl: 0, oflags: 0, cloexec: false, ro: 0 }; 64],
     sa: [st.SigAct { handler: 0, flags: 0, mask: 0, restorer: 0 }; 65],
     pending: 0, alarm_at: 0, alarm_interval: 0, umask: 0, cwd: [0; 256], cwd_len: 0, brk_start: 0, brk: 0, mmap_next: 0
-}; 8]
+}; 16]
 static mut CUR: u64 = 0
 static mut NEXT_ID: u64 = PID0 + 1
 
 pub fn p(i: u64) -> &'static mut Proc {
     // SAFETY: 互換レイヤは単一スレッド
-    unsafe { &mut PROCS[(i as usize) & 7] }
+    unsafe { &mut PROCS[(i as usize) % NPROC] }
 }
 
 pub fn cur() -> u64 {
@@ -78,12 +76,11 @@ pub fn new_id() -> u64 {
     }
 }
 
-/// 今のプロセスの状態を表の i 番に写す（switch_to と fork が使う）
+/// 今のプロセスの状態を表の i 番に写す（switch_to と fork が使う）。記述子の表は st.FDTAB にプロセスごとにあるので写さない
 pub fn save_into(i: u64) {
     let q = p(i)
     // SAFETY: 同上
     unsafe {
-        q.fds = st.FDS
         q.sa = st.SA
         q.pending = st.PROC_PENDING
         q.alarm_at = st.ALARM_AT
@@ -98,10 +95,10 @@ pub fn save_into(i: u64) {
 }
 
 fn load(i: u64) {
-    let q = *p(i)
+    let q = p(i)
+    st.set_cur(i)
     // SAFETY: 同上
     unsafe {
-        st.FDS = q.fds
         st.SA = q.sa
         st.PROC_PENDING = q.pending
         st.ALARM_AT = q.alarm_at
@@ -154,10 +151,6 @@ pub fn pending(i: u64) -> &'static mut u64 {
     if i == cur() { unsafe { &mut st.PROC_PENDING } } else { &mut p(i).pending }
 }
 
-/// プロセス i の記述子 j（今のプロセスなら st の表）
-pub fn fd_of(i: u64, j: u64) -> st.Fd {
-    if i == cur() { *st.fd(j) } else { p(i).fds[(j as usize) & 63] }
-}
 
 /// プロセス i のシグナル s のハンドラ（今のプロセスなら st の表）
 pub fn handler_of(i: u64, s: u64) -> u64 {

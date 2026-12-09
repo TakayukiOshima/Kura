@@ -34,6 +34,7 @@ enum {
     SYS_getcwd = 79, SYS_chdir = 80, SYS_getsockname = 51, SYS_umask = 95, SYS_getresuid = 118, SYS_sysinfo = 99,
     SYS_pwrite64 = 18, SYS_fsync = 74, SYS_ftruncate = 77, SYS_rename = 82, SYS_mkdir = 83, SYS_rmdir = 84, SYS_unlink = 87,
     SYS_vfork = 58, SYS_execve = 59, SYS_wait4 = 61, SYS_getppid = 110,
+    SYS_dup = 32, SYS_sendmsg = 46, SYS_recvmsg = 47, SYS_getrlimit = 97,
 };
 #define AT_FDCWD (-100)
 #define EAGAIN 11
@@ -720,6 +721,80 @@ void _start_c(void) {
         status = -1;
         i64 w2 = SC(SYS_wait4, -1, &status, 0, 0);
         result("kill another process+wait4 (signaled)", k1 > 0 && kr == 0 && w2 == k1 && status == 15, 0);
+    }
+
+    /* ---- 資源の上限と、プロセスをまたぐ共有（FR-25） ---- */
+    {
+        /* 記述子：RLIMIT_NOFILE は 256 以上。パイプの書く側を 150 個複製し（番号は 64 を超える）、最後の複製から書いて読む側で読む */
+        u64 rl[2] = {0, 0};
+        i64 gl = SC(SYS_getrlimit, 7 /* RLIMIT_NOFILE */, rl);
+        i32 pf[2];
+        SC(SYS_pipe2, pf, 0);
+        i64 dups[150];
+        int nd = 0;
+        for (; nd < 150; nd++) { dups[nd] = SC(SYS_dup, pf[1]); if (dups[nd] < 0) break; }
+        i64 top = nd > 0 ? dups[nd - 1] : -1;
+        i64 wr = top >= 0 ? SC(SYS_write, top, "hi", 2) : -1;
+        struct pollfd q = {(i32)top, 4 /* POLLOUT */, 0};
+        i64 pl = SC(SYS_poll, &q, 1, 0);
+        char b[4];
+        i64 rd = SC(SYS_read, pf[0], b, 4);
+        for (int i = 0; i < nd; i++) SC(SYS_close, dups[i]);
+        SC(SYS_close, pf[1]);
+        i64 eof = SC(SYS_read, pf[0], b, 4);
+        SC(SYS_close, pf[0]);
+        result("more than 64 descriptors (dup, write, poll, EOF after closing all)", gl == 0 && rl[0] >= 256 && nd == 150 && top > 64 && wr == 2 && pl == 1
+               && rd == 2 && contains(b, 2, "hi") && eof == 0, 0);
+
+        /* プロセス：12 個の子を同時に生かし（親と合わせて 8 を超える）、パイプが閉じるまで待たせてから終わらせる */
+        i32 gate[2];
+        SC(SYS_pipe2, gate, 0);
+        i64 kids[12];
+        int nk = 0;
+        for (; nk < 12; nk++) {
+            i64 c = SC(SYS_fork, 0);
+            if (c == 0) {
+                SC(SYS_close, gate[1]);
+                char x;
+                SC(SYS_read, gate[0], &x, 1);
+                SC(SYS_exit_group, 20 + nk);
+            }
+            if (c < 0) break;
+            kids[nk] = c;
+        }
+        SC(SYS_close, gate[1]);
+        int okk = 1;
+        for (int i = 0; i < nk; i++) {
+            i32 st5 = -1;
+            i64 w5 = SC(SYS_wait4, kids[i], &st5, 0, 0);
+            if (w5 != kids[i] || st5 != ((20 + i) << 8)) okk = 0;
+        }
+        SC(SYS_close, gate[0]);
+        result("12 child processes alive at once", nk == 12 && okk, 0);
+
+        /* SCM_RIGHTS：送った後に送り手が閉じた eventfd も、受け手が受け取るまで生きている（次の eventfd に使い回されない） */
+        i32 sp[2];
+        SC(SYS_socketpair, 1 /* AF_UNIX */, 1, 0, sp);
+        i64 ev = SC(SYS_eventfd2, 7, 0);
+        u64 ctl[3] = {20, 1 | (1UL << 32) /* SOL_SOCKET, SCM_RIGHTS */, (u64)(u32)ev};
+        char one = 'x';
+        u64 iov[2] = {(u64)&one, 1};
+        u64 msg[7] = {0, 0, (u64)iov, 1, (u64)ctl, 24, 0};
+        i64 sm = SC(SYS_sendmsg, sp[0], msg, 0);
+        SC(SYS_close, ev);
+        i64 ev2 = SC(SYS_eventfd2, 9, 0);
+        u64 rctl[4] = {0, 0, 0, 0};
+        char got1 = 0;
+        u64 riov[2] = {(u64)&got1, 1};
+        u64 rmsg[7] = {0, 0, (u64)riov, 1, (u64)rctl, sizeof rctl, 0};
+        i64 rm = SC(SYS_recvmsg, sp[1], rmsg, 0);
+        i64 nfd = rm == 1 && rctl[0] == 20 ? (i64)(u32)rctl[2] : -1;
+        u64 v = 0, v2 = 0;
+        i64 r1 = nfd >= 0 ? SC(SYS_read, nfd, &v, 8) : -1;
+        i64 r2 = SC(SYS_read, ev2, &v2, 8);
+        if (nfd >= 0) SC(SYS_close, nfd);
+        SC(SYS_close, ev2); SC(SYS_close, sp[0]); SC(SYS_close, sp[1]);
+        result("SCM_RIGHTS keeps a descriptor the sender closed in flight", sm == 1 && rm == 1 && got1 == 'x' && nfd >= 0 && r1 == 8 && v == 7 && r2 == 8 && v2 == 9, 0);
     }
     if (on_kura) {
         /* execve：fork した子で、動的リンクのプログラム（musl・glibc。動的リンカと libc.so は /lib・/lib64）を起動する。
