@@ -183,12 +183,16 @@ impl Tpm {
     }
 
     /// pcr4・pcr7 を与えれば、PCR 4（新しいブートローダ）・PCR 7（新しい dbx）だけその予測値にした policyDigest
-    pub fn seal_policy_with(&mut self, pcr4: Option[[32]u8], pcr7: Option[[32]u8]) -> Option[[32]u8] {
+    pub fn seal_policy_with(&mut self, pcr4: Option[[32]u8], pcr7: Option[[32]u8]) -> Option[[32]u8] { self.seal_policy_pred(None, pcr4, pcr7) }
+
+    /// 通常の封印の policyDigest。PCR 0・4・7 は予測値があればそれを使う（ファームウェア・ブートローダ・Secure Boot の変数の更新）
+    pub fn seal_policy_pred(&mut self, pcr0: Option[[32]u8], pcr4: Option[[32]u8], pcr7: Option[[32]u8]) -> Option[[32]u8] {
         let mut vals: [160]u8 = [0; 160]
         let mut k = 0
         while k < 5 {
             let mut v: [32]u8 = [0; 32]
             if !self.pcr(tpm.SEAL_PCRS[k], &mut v) { return None }
+            if tpm.SEAL_PCRS[k] == 0 { match pcr0 { Some(p) => v = p, None => {} } }
             if tpm.SEAL_PCRS[k] == 4 { match pcr4 { Some(p) => v = p, None => {} } }
             if tpm.SEAL_PCRS[k] == 7 { match pcr7 { Some(p) => v = p, None => {} } }
             let mut j = 0
@@ -557,8 +561,10 @@ pub fn measure_images(t: &mut Tpm, k: (u64, u64), i: (u64, u64), s: (u64, u64)) 
 }
 
 /// 版の巻き戻しの検知（読むだけ）。TPM が覚えている最大の版より古ければ false（起動を拒否する）。戻り値は (よいか, 記録された版, 記録があるか)
-pub fn check_version(t: &mut Tpm, version: u64) -> (bool, u64, bool) {
-    let idx = tpm.NV_IMAGE_VERSION
+pub fn check_version(t: &mut Tpm, version: u64) -> (bool, u64, bool) { check_record(t, tpm.NV_IMAGE_VERSION, version) }
+
+/// NV の版の記録 idx と比べる（読むだけ）。戻り値は (version が記録以上か, 記録された版, 記録があるか)
+pub fn check_record(t: &mut Tpm, idx: u64, version: u64) -> (bool, u64, bool) {
     if t.nv_attrs(idx).is_none() { return (true, 0, false) }
     let mut cur: [8]u8 = [0; 8]
     let rc = t.nv_read(idx, false, &mut cur)
@@ -574,7 +580,11 @@ pub fn check_version(t: &mut Tpm, version: u64) -> (bool, u64, bool) {
 
 /// 版の記録を進める（なければ作る）。所有者の認可が要る
 pub fn record_version(t: &mut Tpm, owner: &[32]u8, version: u64, stored: u64, exists: bool) -> bool {
-    let idx = tpm.NV_IMAGE_VERSION
+    record(t, owner, tpm.NV_IMAGE_VERSION, version, stored, exists)
+}
+
+/// NV の版の記録 idx を version に進める（なければ作る）。所有者の認可が要る
+pub fn record(t: &mut Tpm, owner: &[32]u8, idx: u64, version: u64, stored: u64, exists: bool) -> bool {
     if !exists {
         let e: [0]u8 = []
         let rc = t.nv_define(owner, idx, tpm.NV_OWNERWRITE | tpm.NV_AUTHREAD | tpm.NV_NO_DA, &e, 8)
@@ -805,6 +815,48 @@ pub fn reseal_after_window(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, wslot: usi
     hex4(&p0)
     serial.puts("..); the firmware update window is closed\n")
     Some(ns)
+}
+
+/// ベンダの参照値から予測した新しいファームウェアの PCR 0（pcr0）のために、もう一方の置き場へ機械の秘密を封印し直す
+/// （PCR 2・4・7・8 は今の値）。窓と違い、TPM は予測した PCR 0 のファームウェアでしか鍵を出さない。封印した置き場を返す
+pub fn reseal_for_firmware(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, pcr0: &[32]u8, svn: u64) -> Option[usize] {
+    let policy = match t.seal_policy_pred(Some(*pcr0), None, None) { Some(p) => p, None => return None }
+    let ns = 1 - slot
+    let rc = seal_into(t, owner, ns, &policy, key)
+    if rc != 0 { serial.puts("KURA-BOOT: TPM: resealing for the new firmware failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
+    serial.puts("KURA-BOOT: TPM: machine key resealed in slot ")
+    serial.puts(slot_name(ns))
+    serial.puts(" for the new firmware (predicted PCR 0 ")
+    hex4(pcr0)
+    serial.puts(".. from the vendor's reference values, SVN ")
+    serial.dec(svn)
+    serial.puts("); no update window is opened\n")
+    Some(ns)
+}
+
+/// 今のファームウェアの PCR 0 のイベントの SHA-256 を、計測された順に表示する（ベンダの参照値と比べるため。
+/// 参照機で新しいファームウェアを起動すれば、その参照値になる）
+pub fn show_pcr0_events(t: &mut Tpm) {
+    let (f, _, first, last) = match t.log_info() { Some(x) => x, None => return }
+    let d = "0123456789abcdef".as_bytes()
+    let mut n: u64 = 0
+    let mut p = first
+    let mut guard = 0
+    serial.puts("KURA-BOOT: TPM: firmware PCR 0 events:")
+    while p <= last && guard < 100000 {
+        guard += 1
+        let ev = match parse_event(&f, p) { Some(x) => x, None => break }
+        if ev.pcr == 0 && ev.typ != EV_NO_ACTION && ev.has {
+            serial.puts(" ")
+            let mut i = 0
+            while i < 32 { serial.putc(d[(ev.d[i] >> 4) as usize]); serial.putc(d[(ev.d[i] & 15) as usize]); i += 1 }
+            n += 1
+        }
+        p += ev.len
+    }
+    serial.puts(" (")
+    serial.dec(n)
+    serial.puts(")\n")
 }
 
 /// 今のファームウェアの PCR 0・2 を表示する（ファームウェアの更新の申込みに書く値）

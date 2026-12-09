@@ -60,6 +60,7 @@ integration() {
     python3 tools/kura.py test-dbx
     python3 tools/kura.py test-sb-rotate
     python3 tools/kura.py test-fw-update
+    python3 tools/kura.py test-fw-ref
     python3 tools/kura.py test-nginx
     KURA_SMP=1 python3 tools/kura.py test
     KURA_SMP=2 python3 tools/kura.py test
