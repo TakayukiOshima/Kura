@@ -383,7 +383,7 @@ def check_indirect(elf):
     return "INDIRECT-CHECK: PASS no indirect call or jmp in the kernel (retpoline build, Spectre v2)"
 
 
-def build(tamper=False, fuzz=False, nginx=False):
+def build(tamper=False, fuzz=False, nginx=False, stress=0):
     k = key()
     kernel = os.path.join(build_pkg("kernel"), "kura_kernel")
     loader = os.path.join(build_pkg("boot"), "kura_boot.efi")
@@ -406,6 +406,9 @@ def build(tamper=False, fuzz=False, nginx=False):
     files.append(("httpd-linux", open(build_linux_test("httpd"), "rb").read()))
     files += build_dyn_tests()
     files.append(("www/big.bin", big_file()))
+    if stress:
+        # test-ipc-stress：ktest が P-1 の往復を stress 回ずつ繰り返す
+        files.append(("www/ktest-stress", b"%d\n" % stress))
     if nginx:
         files.append(("nginx-linux", open(build_nginx(), "rb").read()))
         files.append(("etc/nginx.conf", open(os.path.join(KURA, "rootfs", "etc", "nginx.conf"), "rb").read()))
@@ -2464,6 +2467,15 @@ def main():
         print("\nkura: disk rollback", "detected" if disk_ok else "NOT detected", "/ image version rollback", "refused" if ver_ok else "NOT refused")
         ok = disk_ok and ver_ok
         print("kura: rollback detection", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-ipc-stress":
+        # P-1 の IPC の往復（同じ空間・別の空間）を、高い優先度のスレッドが割り込む状態とそうでない状態で繰り返し、返信の取違えがないことを確かめる
+        n = int(os.environ.get("KURA_IPC_STRESS", "20"))
+        build(stress=n)
+        new_disk()
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "3000")))
+        ok = "KTEST: IPC-STRESS PASS" in out and "KTEST: ALL PASSED" in out
+        print("\nkura: IPC stress (%d rounds)" % n, "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-nginx":
         # T-12：本物の nginx が /srv/www のファイルをホストに返し、/data にアクセスログを書き、SIGTERM で正しく終わる

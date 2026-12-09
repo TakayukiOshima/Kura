@@ -62,6 +62,7 @@ integration() {
     python3 tools/kura.py test-fw-update
     python3 tools/kura.py test-fw-ref
     python3 tools/kura.py test-nginx
+    KURA_SMP=1 KURA_IPC_STRESS=6 python3 tools/kura.py test-ipc-stress
     KURA_SMP=1 python3 tools/kura.py test
     KURA_SMP=2 python3 tools/kura.py test
 }

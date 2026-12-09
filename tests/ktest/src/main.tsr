@@ -2576,7 +2576,6 @@ fn perf_tests(ep3: u64, t10: u64) {
     }
     let xcyc = (sys.rdtsc() - c2) / PERF_ROUNDS
     let xns10 = (sys.time_ns() - n0) * 10 / PERF_ROUNDS
-    inv.tcb_suspend(t)
     io.puts("KTEST: PERF PR-01 IPC round trip, same core: 32-byte message ")
     io.dec(t10)
     io.puts(" cycles (fastpath), 64-byte message ")
@@ -2603,5 +2602,93 @@ fn perf_tests(ep3: u64, t10: u64) {
         io.puts(if ok3 { "ok" } else { "wrong" })
         io.puts("\n")
     }
+    ipc_stress(ep3, ep)
+    inv.tcb_suspend(t)
     result("P-1", ok && ok3 && first.err() == kura_abi.OK, "performance measured (PR-01 IPC, PR-02 system call, PR-03 address-space switch); 20000 round trips each correct")
+}
+
+// ---------------- IPC の負荷試験（tools/kura.py test-ipc-stress） ----------------
+
+/// 負荷試験で割込みとプリエンプションを起こすスレッド：0.2 ms ごとに目覚めて、すぐまた眠る（ktest より高い優先度）
+extern "C" fn ticker(ep: u64, _a: u64) {
+    loop { let _ = sys.recv_timeout(ep, 0, 200_000) }
+}
+
+/// 公開ディレクトリの ktest-stress（test-ipc-stress のときだけ initrd に入る）の数字。なければ 0
+fn stress_rounds() -> u64 {
+    let (e, fd) = fs_open("/srv/www/ktest-stress")
+    if e != kura_abi.OK { return 0 }
+    let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [fd, 0, 0, 16])
+    let n = r.mr(1)
+    let mut v: u64 = 0
+    let mut i: u64 = 0
+    while i < n {
+        let c = sys.get_byte(i)
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48) as u64 }
+        i += 1
+    }
+    v
+}
+
+/// P-1 の 2 つの往復（同じ空間への 64 バイト、別の空間への 8 バイト）を rounds 回ずつ繰り返す。
+/// 半分は、0.2 ms ごとに目覚める高い優先度のスレッドがいる状態で行う（タイマの割込み・プリエンプション・予算の消費が往復の途中に入る）
+fn ipc_stress(ep3: u64, ep: u64) {
+    let rounds = stress_rounds()
+    if rounds == 0 { return }
+    io.puts("KTEST: IPC-STRESS ")
+    io.dec(rounds)
+    io.puts(" round(s) of 2 x 20000 round trips\n")
+    let tep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let tt = thread(fnaddr2(ticker), T2_STACK + 0x100000 * 30, tep, 0, 110, 30)
+    let tsc = new_obj(kura_abi.OBJ_SCHED_CONTEXT, 0)
+    inv.sc_configure(tsc, sctl(), 2_000_000, 10_000_000)
+    inv.sc_bind(tsc, tt)
+    let mut bad: u64 = 0
+    let mut done: u64 = 0
+    let mut r: u64 = 0
+    while r < rounds && bad < 5 {
+        let noisy = r % 2 == 1
+        if noisy { inv.tcb_resume(tt) }
+        let mut k: u64 = 0
+        while k < 4 { sys.crate_ipcbuf_set(4 + k, k); k += 1 }
+        k = 0
+        while k < PERF_ROUNDS {
+            let v = r * 1_000_000 + k
+            let q = sys.call(ep3, 1, 8, [v, 0, 0, 0])
+            if q.mr(0) != v + 1 && bad < 5 { stress_mismatch("64-byte", r, k, v + 1, q.mr(0), q.err(), q.label(), q.len(), noisy); bad += 1 }
+            let q2 = sys.call(ep, 1, 1, [v, 0, 0, 0])
+            if q2.mr(0) != v + 1 && bad < 5 { stress_mismatch("remote", r, k, v + 1, q2.mr(0), q2.err(), q2.label(), q2.len(), noisy); bad += 1 }
+            done += 2
+            k += 1
+        }
+        if noisy { inv.tcb_suspend(tt) }
+        r += 1
+    }
+    io.puts("KTEST: IPC-STRESS ")
+    io.dec(done)
+    io.puts(" round trips, ")
+    io.dec(bad)
+    io.puts(" wrong\n")
+    result("IPC-STRESS", bad == 0, "every IPC round trip returned its own reply (with and without a waking higher-priority thread)")
+}
+
+fn stress_mismatch(what: &str, r: u64, k: u64, want: u64, got: u64, err: u64, label: u64, len: u64, noisy: bool) {
+    io.puts("KTEST: IPC-STRESS ")
+    io.puts(what)
+    io.puts(" round ")
+    io.dec(r)
+    io.puts(" trip ")
+    io.dec(k)
+    io.puts(if noisy { " (noisy)" } else { " (quiet)" })
+    io.puts(": want ")
+    io.dec(want)
+    io.puts(" got ")
+    io.dec(got)
+    io.puts(" err ")
+    io.puts(kura_abi.error_name(err))
+    io.puts(" label ")
+    io.dec(label)
+    io.puts(" len ")
+    io.dec(len)
+    io.puts("\n")
 }
