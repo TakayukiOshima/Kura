@@ -23,7 +23,7 @@ QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
 UEFI Secure Boot の鍵（PK・KEK・db、開発用）は keys/secureboot/ に作り、ブートローダを db の鍵で署名して、OVMF の変数ストアに
 登録する。KURA_SECUREBOOT=0 で Secure Boot なし（署名のないブートローダ・通常の OVMF）で起動する。
 """
-import hashlib, os, re, struct, subprocess, sys, shutil, time
+import datetime, hashlib, os, re, struct, subprocess, sys, shutil, time
 
 KURA = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(KURA)
@@ -56,7 +56,12 @@ def use_secureboot():
 
 
 def sign_loader(pe):
-    """ブートローダを Secure Boot の db の鍵で署名する（Authenticode）"""
+    """ブートローダを Secure Boot の db の鍵で署名する（Authenticode）。KURA_SB_SIGN_CMD と KURA_SB_SIGN_CERT があれば、
+    秘密鍵を手元に置かない外部の署名器（HSM など、secureboot.ExternalKey）で署名する"""
+    cmd = os.environ.get("KURA_SB_SIGN_CMD")
+    if cmd:
+        c = secureboot.load_cert(os.environ["KURA_SB_SIGN_CERT"])
+        return secureboot.sign(pe, secureboot.ExternalKey(cmd, c), c, authenticode)
     k = secureboot.keys(SB_KEYS)
     return secureboot.sign(pe, k["db"][0], k["db"][1], authenticode)
 
@@ -1566,7 +1571,9 @@ def fat_build(files, path):
             c = fat[c]
 
     def entry(name, attr, clus, size):
-        return name + bytes([attr]) + bytes(14) + struct.pack("<HI", clus, size)
+        # 作成・アクセス・更新の日時は 2026-01-01 00:00（0 は FAT の日付として正しくなく、UEFI の SetInfo が拒む）
+        d = ((2026 - 1980) << 9) | (1 << 5) | 1
+        return name + bytes([attr]) + struct.pack("<BBHHHHHH", 0, 0, 0, d, d, 0, 0, d) + struct.pack("<HI", clus, size)
 
     def write_dir(node, me, parent):
         ents = []
@@ -2042,17 +2049,125 @@ def main():
             KEEP_VARS = False
         ok0 = "KURA-BOOT" in o0 and "Access Denied" not in o0
         ok1 = "sealed to PCR 0, 2, 4, 7, 8 in slot A" in out1 and "KTEST: ALL PASSED" in out1 and attest_ok(out1)
-        ok2 = ("machine key resealed in slot B for the new dbx" in out2 and "dbx updated: 1 boot loader hash(es) revoked" in out2
+        ok2 = ("machine key resealed in slot B for the new dbx" in out2 and "dbx updated: 1 boot loader hash(es) and 0 certificate(s) revoked" in out2
                and "KTEST: ALL PASSED" in out2 and attest_ok(out2) and removed)
         ok3 = ("machine key unsealed from slot B" in out3 and "removed the previous seal of the machine key (slot A)" in out3
                and "dbx update" not in out3 and "KTEST: F-0 PASS" in out3 and "KTEST: ALL PASSED" in out3 and attest_ok(out3))
         ok4 = "Access Denied" in o1 and "KURA-BOOT" not in o1 and "signature OK (Ed25519)" in o2
         ok5 = ("dbx update refused: the firmware rejected it: security violation" in o3 and "dbx update refused: it revokes" in o4
-               and "1 hash(es) are already in dbx; nothing to do" in o5)
+               and "1 entr(ies) are already in dbx; nothing to do" in o5)
         print("\nkura: other loader boots before %s / provision %s / reseal for PCR 7 + dbx updated %s / unseal from the new slot %s"
               " / revoked loader denied %s / forged, self-revoking, repeated updates refused %s" % tuple("ok" if x else "NG" for x in (ok0, ok1, ok2, ok3, ok4, ok5)))
         ok = ok0 and ok1 and ok2 and ok3 and ok4 and ok5
         print("kura: dbx update", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-sb-rotate":
+        # FR-01（運用）：Secure Boot の鍵の入れ替え。新しい KEK（PK の署名で \\kura\\KEK.upd）、新しい db の鍵（新しい KEK の署名で
+        # \\kura\\db.upd）、新しい db の鍵で署名したブートローダへの更新（秘密鍵を持たない外部の署名器で署名）、古い db の証明書の失効
+        # （\\kura\\dbx.upd）を、起動ごとに 1 つずつ行う。どれも PCR 7 を変えるので、ブートローダが予測して機械の秘密を封印し直す
+        # （ブートローダの更新は PCR 4 と、検証する db の証明書の記録（EV_EFI_VARIABLE_AUTHORITY）で変わる PCR 7 の両方）
+        if not use_tpm() or not use_secureboot():
+            sys.exit("kura: test-sb-rotate needs swtpm and the Secure Boot OVMF")
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        KEEP_VARS = True
+        vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
+        if os.path.exists(vars_fd):
+            os.remove(vars_fd)
+        ESP_IMAGE = os.path.join(BUILD, "esp.img")
+        L = "EFI/BOOT/BOOTX64.EFI"
+        k = secureboot.keys(SB_KEYS)
+        kd = os.path.join(BUILD, "sb-rotate-keys")
+        shutil.rmtree(kd, ignore_errors=True)
+        kek2 = secureboot.new_key(kd, "KEK2", "Kura Secure Boot KEK (rotated)")
+        db2 = secureboot.new_key(kd, "db2", "Kura Secure Boot db (rotated)")
+        # 新しい db の鍵の署名は外部の署名器（ここでは openssl。本番では HSM）で行い、Python には秘密鍵を読ませない
+        signer = "openssl dgst -sha256 -sign " + os.path.join(kd, "db2.key")
+        outs = []
+        try:
+            files = esp_files()
+            v1 = files[L]
+            fat_build(files, ESP_IMAGE)
+            outs.append(qemu(timeout=t)[1])
+            # KEK は置き換える（古い KEK を外す。追記でない書込みなので、登録時（2026-01-01）より新しい時刻）
+            steps = [("KURA/KEK.SET", secureboot.kek_set_auth([kek2[1]], *k["PK"], when=datetime.datetime(2026, 7, 1)),
+                      "a KEK replacement with a new KEK (signed by the PK)"),
+                     ("KURA/DB.UPD", secureboot.db_auth([db2[1]], *kek2), "a new db certificate (signed by the new KEK)")]
+            for name, data, what in steps:
+                files = fat_read(ESP_IMAGE)
+                files[name] = data
+                fat_build(files, ESP_IMAGE)
+                print("\nkura: staged %s" % what)
+                outs.append(qemu(timeout=t)[1])
+            # 新しい db の鍵で署名したブートローダ（版 2）
+            os.environ["KURA_SB_SIGN_CMD"] = signer
+            os.environ["KURA_SB_SIGN_CERT"] = os.path.join(kd, "db2.crt")
+            try:
+                v2 = build_loader(2)
+            finally:
+                os.environ.pop("KURA_SB_SIGN_CMD")
+                os.environ.pop("KURA_SB_SIGN_CERT")
+            files = fat_read(ESP_IMAGE)
+            files.pop("KURA/DB.UPD", None)
+            a2 = stage_loader_update(files, v2, 2)
+            fat_build(files, ESP_IMAGE)
+            print("\nkura: staged boot loader version 2 signed by the new db key through an external signer (%s..)" % a2.hex()[:16])
+            outs.append(qemu(timeout=t)[1])
+            files = fat_read(ESP_IMAGE)
+            installed = files.get(L) == v2
+            # 古い db の証明書を失効させる（それで署名したブートローダはすべて拒まれる）
+            files["KURA/DBX.UPD"] = secureboot.dbx_auth([], *kek2, certs=[k["db"][1]])
+            fat_build(files, ESP_IMAGE)
+            print("\nkura: staged a dbx update revoking the old db certificate (signed by the new KEK)")
+            outs.append(qemu(timeout=t)[1])
+            files = fat_read(ESP_IMAGE)
+            files.pop("KURA/MACHINE.KEY", None)
+            fat_build(files, ESP_IMAGE)
+            outs.append(qemu(timeout=t)[1])
+            # 確かめ：古い鍵のブートローダは拒まれ、新しいものは動く。拒む更新
+            until = rb"(KEK|db|dbx) update (refused|: all)[^\n]*\n|(KEK|db|dbx) updated[^\n]*\n"
+            o1 = sb_probe("rot-old", v1, vars_from=vars_fd)
+            o2 = sb_probe("rot-new", v2, vars_from=vars_fd)
+            other = hashlib.sha256(b"kura: rotate").digest()
+            o3 = sb_probe("rot-db-forged", v2, stage={"kura/db.upd": secureboot.db_auth([], *db2, digests=[other])}, vars_from=vars_fd, until=until)
+            o4 = sb_probe("rot-kek-forged", v2, stage={"kura/KEK.upd": secureboot.kek_auth([db2[1]], *kek2)}, vars_from=vars_fd, until=until)
+            o5 = sb_probe("rot-dbx-self", v2, stage={"kura/dbx.upd": secureboot.dbx_auth([], *kek2, certs=[db2[1]])}, vars_from=vars_fd, until=until)
+            o6 = sb_probe("rot-old-kek", v2, stage={"kura/db.upd": secureboot.db_auth([], *k["KEK"], digests=[other])}, vars_from=vars_fd, until=until)
+            o8 = sb_probe("rot-kek-append", v2, stage={"kura/KEK.upd": secureboot.kek_auth([k["KEK"][1]], *k["PK"])}, vars_from=vars_fd, until=until)
+            # 古い db の鍵で署名した版 3 への更新は、ブートローダが断る（ファームウェアに拒まれて起動できなくなるため）
+            v3 = secureboot.sign(secureboot.strip(v2), k["db"][0], k["db"][1], authenticode)
+            st = {}
+            stage_loader_update(st, v3, 3)
+            o7 = sb_probe("rot-update-old-key", v2, stage={"kura/update/loader.sig": st["KURA/UPDATE/LOADER.SIG"], "kura/update/BOOTX64.EFI": v3},
+                          vars_from=vars_fd)
+        finally:
+            ESP_IMAGE = None
+            KEEP_VARS = False
+        out1, out2, out3, out4, out5, out6 = outs
+        ok1 = "sealed to PCR 0, 2, 4, 7, 8 in slot A" in out1 and "KTEST: ALL PASSED" in out1
+        ok2 = ("KEK updated: replaced by 1 certificate(s) (signed by the PK" in out2 and "for the new KEK (predicted PCR 7" in out2
+               and "KTEST: ALL PASSED" in out2)
+        ok3 = ("machine key unsealed from slot B" in out3 and "db updated: 1 certificate(s) and 0 hash(es) added (signed by a KEK" in out3
+               and "for the new db (predicted PCR 7" in out3 and "KTEST: ALL PASSED" in out3)
+        ok4 = ("signed by another db certificate; PCR 7 will change" in out4 and "for the new boot loader (predicted PCR 4" in out4
+               and ", PCR 7 " in out4 and "boot loader version 2 installed" in out4 and installed and "KTEST: ALL PASSED" in out4)
+        ok5 = ("version 2" in out5 and "machine key unsealed from slot" in out5 and "TPM refused" not in out5
+               and "dbx updated: 0 boot loader hash(es) and 1 certificate(s) revoked" in out5 and "KTEST: ALL PASSED" in out5 and attest_ok(out5))
+        ok6 = ("machine key unsealed from slot" in out6 and "TPM refused" not in out6 and "KTEST: F-0 PASS" in out6
+               and "KTEST: ALL PASSED" in out6 and attest_ok(out6))
+        ok7 = "Access Denied" in o1 and "KURA-BOOT" not in o1 and "signature OK (Ed25519)" in o2
+        ok8 = ("db update refused: the firmware rejected it: security violation" in o3
+               and "KEK update refused: the firmware rejected it: security violation" in o4
+               and "dbx update refused: it revokes the certificate that signs" in o5
+               and "db update refused: the firmware rejected it: security violation" in o6
+               and "KEK updated: 1 certificate(s) and 0 hash(es) added (signed by the PK" in o8
+               and "boot loader update refused: the certificate that signs the new boot loader is revoked in dbx" in o7)
+        print("\nkura: provision %s / new KEK %s / new db certificate %s / loader signed by the new key (PCR 4+7 predicted) %s"
+              " / old db certificate revoked %s / unseal after rotation %s / old-key loader denied %s / bad updates refused %s"
+              % tuple("ok" if x else "NG" for x in (ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8)))
+        ok = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7 and ok8
+        print("kura: Secure Boot key rotation", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-fw-update":
         # SR-07（運用）：ファームウェアを更新しても /data を読めること。封印した鍵は PCR 0（ファームウェア）に結び付いているため、

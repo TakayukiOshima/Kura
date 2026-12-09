@@ -137,6 +137,20 @@ EFI_SECURITY_VIOLATION で拒む（ブートローダは新しい封印を消す
 dbx に足し ktest・遠隔証明が通ること、次の起動で新しい置き場から鍵が出ること、失効させたブートローダをファームウェアが拒む（Access Denied）
 こと、KEK でない鍵（db）で署名した更新・自分を失効させる更新・すでに入っている更新を拒む（何もしない）ことを確かめる。
 
+Secure Boot の鍵の運用（FR-01）：dbx と同じ仕組み（`boot/src/sbvar.tsr`）で、ESP の次のファイルを 1 回の起動に 1 つ（`KEK.upd`・`KEK.set`・
+`db.upd`・`dbx.upd` の順。封印し直せる置き場は 1 つなので残りは次の起動）、PCR 7 を予測して封印し直してから SetVariable で書く：
+`\kura\KEK.upd`（KEK に X.509 の証明書を追記、PK の署名。`secureboot.py kek`）、`\kura\KEK.set`（KEK を置き換えて古い KEK を外す、
+PK の署名、時刻は今の KEK より新しいこと。`secureboot.py kek-set`）、`\kura\db.upd`（db に X.509 の証明書かハッシュを追記、KEK の署名。
+`secureboot.py db`）、`\kura\dbx.upd`（ハッシュに加えて X.509 の証明書も失効できる。`secureboot.py dbx --cert`。BOOTX64.EFI の署名に
+含まれる証明書は失効させない）。署名の鍵を入れ替えたブートローダへの更新では、ブートローダが db の X.509 の項目のうち新しいブートローダの
+署名にそのまま含まれる最初のもの（ファームウェアが試す順）を探し、db にない・ハッシュか証明書が dbx にあるもの（ファームウェアに拒まれて
+起動できなくなるもの）は断る。その項目の EV_EFI_VARIABLE_AUTHORITY の計測値でイベントログの PCR 7 を再生し、PCR 4 とあわせて予測して封印し直す。
+秘密鍵を手元に置かない署名：`secureboot.py` の `--sign-cmd`（署名する内容を標準入力で渡し、RSA PKCS#1 v1.5・SHA-256 の署名を標準出力で
+受け取る。HSM・PKCS#11 の道具など。署名は証明書の公開鍵で確かめてから使う）と `--sign-cert`、ブートローダのビルドでは
+`KURA_SB_SIGN_CMD`・`KURA_SB_SIGN_CERT`。新しい鍵は `secureboot.py newkey`。入れ替えの手順は `test-sb-rotate` のとおり：
+(1) `kek-set` で KEK を新しい鍵に置き換え、(2) 新しい KEK の署名で新しい db の証明書を足し、(3) 新しい db の鍵で署名したブートローダに更新し、
+(4) 古い db の証明書を dbx で失効させる。
+
 TPM の遠隔証明（SR-07）：ブートローダはファームウェアのイベントログ（TCG2 の crypto agile の形式）を ExitBootServices の前に写し、
 その後で最終イベントの表（EFI_TCG2_FINAL_EVENTS_TABLE）に足された記録（ExitBootServices の PCR 5 の記録など）を後ろに足して、
 Handoff → カーネル（読取専用の Frame）→ root task → TPM サーバ（`TCGLOG_VA` に読取専用でマップ）へ渡す。TPM サーバは
@@ -335,7 +349,7 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
 | `tools/kura.py` | ビルド・イメージ作成・署名・QEMU 実行・テスト判定 | — |
 | `tools/attest.py` | 遠隔証明の検証者（EK の証明書のチェーンと EK との一致、MakeCredential、Quote の署名と nonce、イベントログの再生、参照値の照合） | — |
-| `tools/secureboot.py` | Secure Boot の鍵・Authenticode 署名・OVMF の変数ストアへの登録・dbx の更新（KEK の署名） | — |
+| `tools/secureboot.py` | Secure Boot の鍵・Authenticode 署名・OVMF の変数ストアへの登録・KEK・db・dbx の更新・外部の署名器（HSM） | — |
 | `tools/covfuzz.py`・`tools/fuzz` | カバレッジに導かれたファジング（サーバ・カーネル・Linux 互換レイヤの IR をホストで計測して動かすファザと、ネットワーク・ファイル・ブロックサーバ・カーネル・Linux 互換レイヤの入力の形）。種は `tests/corpus` | — |
 
 カーネルの特権コードは約 4,800 行（目標 15,000 行以下）。unsafe は 176 箇所すべてに `// SAFETY:` の根拠があり（`tsr audit`）、
@@ -397,6 +411,7 @@ SMP の試験（FR-10）：
 | test-tpm-seal | 鍵の封印 | 合格（ESP に鍵がなくても 2 回目に /data を読める。ブートローダを 1 バイト変えると TPM が鍵を出さず、ストレージは使えない） |
 | test-rollback | ディスク全体の差戻し・古い版のイメージ | 合格（ブロックサーバが「ROLLBACK DETECTED」として拒む。版 2 の後の版 1 はブートローダが拒む） |
 | AT-1〜AT-5 | TPM の遠隔証明（SR-07） | 合格（AT-1：ブートローダが渡したイベントログ（約 8.5 KiB、40 件、ExitBootServices の記録を含む）を再生した PCR 0〜9 が TPM の値とすべて一致。AT-2：nonce を入れた Quote の extraData と pcrDigest が正しい。AT-3：遠隔証明の権限のない送信権では Quote もログも拒まれる。AT-4：ホストの検証者が TCP で AK と EK の結び付き（ActivateCredential）・Quote の署名と nonce・ログの再生・参照値・EK の証明書（swtpm_localca の根の CA ← 中間の CA ← EK の証明書、公開鍵が EK と一致、偽の証明書は拒む）を確かめ、合格と通知する（`ATTEST-CHECK: PASS`）。AT-5：製造者が NV に入れた EK の証明書（1016 バイトの DER）を少しずつ読め、権限のない送信権では拒まれる） |
+| test-sb-rotate | Secure Boot の鍵の入れ替え（KEK・db）と古い鍵の失効 | 合格（6 回の起動：KEK を PK の署名で置き換え → 新しい KEK の署名で db に新しい証明書 → 新しい db の鍵で外部の署名器（openssl、秘密鍵を Python に読ませない）が署名したブートローダに更新し、PCR 4 と PCR 7（検証する db の証明書の記録）を予測して封印し直す → 新しいブートローダが鍵を取り出し、古い db の証明書を dbx で失効 → 入れ替え後も鍵が出て ktest・遠隔証明が合格。古い鍵のブートローダは Access Denied。古い KEK・db の鍵、KEK の鍵で署名した KEK の更新はファームウェアが拒み、動いているブートローダの証明書の失効と、失効した鍵で署名したブートローダへの更新はブートローダが断る） |
 | test-dbx | Secure Boot の dbx の更新 | 合格（KEK の署名の更新で、ブートローダが PCR 7 を予測して置き場 B に封印し直してから dbx に足し、次の起動は置き場 B から鍵が出て A を消す。失効させたブートローダはファームウェアが Access Denied。db の鍵の署名の更新はファームウェアが拒み、自分を失効させる更新はブートローダが拒み、同じ更新の再適用は何もしない） |
 | test-fw-update | ファームウェアの更新（PCR 0） | 合格（署名した申込みで、置き場 B に「次の 1 回の起動だけ PCR 0 を見ない」封印を作る。版の文字列を変えた OVMF で起動すると窓から鍵が出て、置き場 A に新しい PCR 0 で封印し直し、B を消す。古いファームウェアの申込みと署名の壊れた申込みは拒む。窓を開いた後に鍵を使わない起動を挟むと、TPM のリセットの回数が合わず鍵は出ない） |
 | test-loader-update | ブートローダの更新 | 合格（版 1 が鍵を置き場 B に封印し直して版 2 を入れる。版 2 は ESP の鍵なしで /data を読み（F-0）、置き場 A を消す。署名済みの版 1 への差戻しと署名の壊れた申込みは拒む。版 1 に戻すと TPM が鍵を出さない） |
@@ -448,7 +463,7 @@ SMP の試験（FR-10）：
 
 | 要件 | 状態 | 内容 |
 |---|---|---|
-| FR-01 | ○ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 による計測ブートと鍵の封印に対応（SR-07）。UEFI Secure Boot：ブートローダは db の鍵で Authenticode 署名され（`tools/secureboot.py`）、ファームウェアが確かめてから動く。信頼の連鎖はファームウェア → ブートローダ（Authenticode、RSA 2048・SHA-256）→ カーネル・initrd（Ed25519）→ root task。ブートローダは変数 SecureBoot・SetupMode を読んで状態を Handoff・BootInfo・ServerInfo で渡し（SB-1）、Secure Boot の下では署名のない新しいブートローダへの更新を拒む。ファームウェアが未署名・改ざん・db にない鍵のブートローダを拒むことは `test-secureboot` で確かめる。鍵は開発用（`keys/secureboot/`）。dbx（失効）の更新：KEK の鍵で署名した更新（`tools/secureboot.py dbx`）をブートローダが確かめて（自分を失効させない、すでにあれば何もしない）SetVariable で追記し、TPM の封印は PCR 7 を予測して封印し直す（`test-dbx`）。Microsoft の鍵との共存（shim）・dbx 以外（db・KEK）の更新はない |
+| FR-01 | ○ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 による計測ブートと鍵の封印に対応（SR-07）。UEFI Secure Boot：ブートローダは db の鍵で Authenticode 署名され（`tools/secureboot.py`）、ファームウェアが確かめてから動く。信頼の連鎖はファームウェア → ブートローダ（Authenticode、RSA 2048・SHA-256）→ カーネル・initrd（Ed25519）→ root task。ブートローダは変数 SecureBoot・SetupMode を読んで状態を Handoff・BootInfo・ServerInfo で渡し（SB-1）、Secure Boot の下では署名のない新しいブートローダへの更新を拒む。ファームウェアが未署名・改ざん・db にない鍵のブートローダを拒むことは `test-secureboot` で確かめる。鍵は開発用（`keys/secureboot/`）。dbx（失効）の更新：KEK の鍵で署名した更新（`tools/secureboot.py dbx`）をブートローダが確かめて（自分を失効させない、すでにあれば何もしない）SetVariable で追記し、TPM の封印は PCR 7 を予測して封印し直す（`test-dbx`）。鍵の入れ替え：KEK の追記・置き換え（PK の署名）、db の追記（KEK の署名）、dbx での証明書の失効、署名の鍵を変えたブートローダへの更新（PCR 4・7 を予測）、外部の署名器（HSM）での署名（`test-sb-rotate`）。PK の入れ替えと、Microsoft の鍵との共存（shim）はない |
 | FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
 | FR-03 | ○ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）、CPU アフィニティの指定（policy.toml の core、TCB の SetAffinity） |
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
@@ -525,7 +540,7 @@ SMP の試験（FR-10）：
 ## 今後の作業
 
 性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、IOMMU の AMD-Vi・x2APIC の割込みの再マップ、
-ベンダが署名した参照値によるファームウェアの更新の PCR 0 の予測、Secure Boot の本番の鍵の管理（db・KEK の更新、shim）、NIC のマルチキュー（RSS）、UDP の共有リング、
+ベンダが署名した参照値によるファームウェアの更新の PCR 0 の予測、Secure Boot の PK の入れ替えと shim（Microsoft の UEFI CA との共存）、NIC のマルチキュー（RSS）、UDP の共有リング、
 Linux 互換（/data のファイルの mmap のページの共有（今は署名済み initrd のファイルだけを共有する）、AVX-512 の状態（XSAVE の領域が TCB に収まらないため有効にしていない））、Isabelle/HOL・Coq による証明、実機での性能測定。
 
 ## 履歴

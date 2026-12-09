@@ -249,12 +249,11 @@ def signed_data(content, key, cert):
     return sd
 
 
-def dbx_auth(digests, key, cert, when=None, name="dbx", guid=EFI_IMAGE_SECURITY_DB, attrs=DBX_ATTRS):
-    """dbx に digests（PE の Authenticode のハッシュ）を足す、SetVariable にそのまま渡す EFI_VARIABLE_AUTHENTICATION_2 + データ。
-    署名する鍵は KEK（ファームウェアは KEK か PK の署名でなければ拒む）。署名の対象は
-    VariableName（UTF-16、NUL なし）|| VendorGuid || Attributes || TimeStamp || Data"""
+def auth_var(data, key, cert, name, guid, when=None, attrs=DBX_ATTRS):
+    """変数 name に data（EFI_SIGNATURE_LIST の並び）を足す、SetVariable にそのまま渡す EFI_VARIABLE_AUTHENTICATION_2 + データ。
+    署名の対象は VariableName（UTF-16、NUL なし）|| VendorGuid || Attributes || TimeStamp || Data。
+    KEK を変えるのは PK の鍵、db・dbx を変えるのは KEK の鍵（ファームウェアはそうでなければ拒む）。key は秘密鍵か ExternalKey"""
     when = when or datetime.datetime(2026, 6, 1)
-    data = esl_sha256(digests)
     ts = efi_time(when)
     msg = name.encode("utf-16le") + guid.bytes_le + struct.pack("<I", attrs) + ts + data
     p7 = signed_data(msg, key, cert)
@@ -262,26 +261,139 @@ def dbx_auth(digests, key, cert, when=None, name="dbx", guid=EFI_IMAGE_SECURITY_
     return ts + wc + data
 
 
+def dbx_auth(digests, key, cert, when=None, name="dbx", guid=EFI_IMAGE_SECURITY_DB, attrs=DBX_ATTRS, certs=()):
+    """dbx に digests（PE の Authenticode のハッシュ）と certs（X.509 の証明書：その鍵で署名したものをすべて失効させる）を足す更新
+    （ESP の \\kura\\dbx.upd）。署名する鍵は KEK"""
+    data = (esl_sha256(digests) if digests else b"") + b"".join(esl(c) for c in certs)
+    return auth_var(data, key, cert, name, guid, when, attrs)
+
+
+def db_auth(certs, key, cert, when=None, digests=()):
+    """db に certs（X.509）と digests（Authenticode のハッシュ）を足す更新（\\kura\\db.upd）。署名する鍵は KEK"""
+    data = b"".join(esl(c) for c in certs) + (esl_sha256(digests) if digests else b"")
+    return auth_var(data, key, cert, "db", EFI_IMAGE_SECURITY_DB, when)
+
+
+def kek_auth(certs, key, cert, when=None):
+    """KEK に certs（X.509）を足す更新（\\kura\\KEK.upd）。署名する鍵は PK"""
+    return auth_var(b"".join(esl(c) for c in certs), key, cert, "KEK", EFI_GLOBAL, when)
+
+
+def kek_set_auth(certs, key, cert, when=None):
+    """KEK を certs（X.509）で置き換える更新（\\kura\\KEK.set、追記でない書込み）。署名する鍵は PK。時刻は今の KEK より新しいこと"""
+    return auth_var(b"".join(esl(c) for c in certs), key, cert, "KEK", EFI_GLOBAL, when, NV | BS | RT | TIME_AUTH)
+
+
+# ---------------- 鍵の運用：外部の署名器と鍵の追加 ----------------
+
+
+class ExternalKey:
+    """秘密鍵を手元に置かない署名（HSM・オフラインの署名の機械）：cmd に署名する内容を標準入力で渡し、標準出力の
+    RSA PKCS#1 v1.5（SHA-256）の署名を受け取る。例：openssl dgst -sha256 -sign 鍵、PKCS#11 の道具（pkcs11-tool --sign -m SHA256-RSA-PKCS）。
+    cryptography の秘密鍵と同じ sign(data, padding, hash) の形なので、sign()・signed_data() にそのまま渡せる"""
+
+    def __init__(self, cmd, cert):
+        self.cmd = cmd
+        self.cert = cert
+
+    def sign(self, data, pad=None, alg=None):
+        import shlex
+        import subprocess
+        r = subprocess.run(shlex.split(self.cmd), input=data, capture_output=True, check=True)
+        sig = r.stdout
+        # 署名が証明書の公開鍵で確かめられること（署名器の取り違え・壊れた出力を先に見つける）
+        self.cert.public_key().verify(sig, data, padding.PKCS1v15(), hashes.SHA256())
+        return sig
+
+
+def load_cert(path):
+    b = open(path, "rb").read()
+    return x509.load_pem_x509_certificate(b) if b.lstrip().startswith(b"-----") else x509.load_der_x509_certificate(b)
+
+
+def new_key(d, name, cn, days=365 * 10):
+    """d に新しい鍵 name.key と自己署名の証明書 name.crt を作る（鍵の入れ替え用。すでにあれば何もしない）"""
+    kp, cp = os.path.join(d, name + ".key"), os.path.join(d, name + ".crt")
+    if os.path.exists(kp) and os.path.exists(cp):
+        return serialization.load_pem_private_key(open(kp, "rb").read(), None), load_cert(cp)
+    os.makedirs(d, exist_ok=True)
+    k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    nm = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    now = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    c = (x509.CertificateBuilder().subject_name(nm).issuer_name(nm).public_key(k.public_key())
+         .serial_number(x509.random_serial_number()).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=days))
+         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+         .add_extension(x509.SubjectKeyIdentifier.from_public_key(k.public_key()), critical=False)
+         .sign(k, hashes.SHA256()))
+    with open(kp, "wb") as f:
+        f.write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    os.chmod(kp, 0o600)
+    with open(cp, "wb") as f:
+        f.write(c.public_bytes(serialization.Encoding.PEM))
+    return k, c
+
+
+def signer_from(a, role):
+    """コマンドラインの署名者：--sign-cmd と --sign-cert（外部の署名器）、--sign-key と --sign-cert（鍵のファイル）、--keys（その role の鍵）"""
+    if a.sign_cmd:
+        assert a.sign_cert, "--sign-cmd needs --sign-cert"
+        c = load_cert(a.sign_cert)
+        return ExternalKey(a.sign_cmd, c), c
+    if a.sign_key:
+        assert a.sign_cert, "--sign-key needs --sign-cert"
+        return serialization.load_pem_private_key(open(a.sign_key, "rb").read(), None), load_cert(a.sign_cert)
+    assert a.keys, "give --keys, --sign-key or --sign-cmd"
+    return keys(a.keys)[role]
+
+
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="Secure Boot の道具：dbx の更新（\\kura\\dbx.upd）を作る")
-    ap.add_argument("cmd", choices=["dbx"])
-    ap.add_argument("--keys", required=True, help="PK・KEK・db の鍵のディレクトリ（KEK で署名する）")
-    ap.add_argument("--out", required=True, help="出力（ESP の \\kura\\dbx.upd に置く）")
-    ap.add_argument("--hash", action="append", default=[], help="失効させる Authenticode の SHA-256（16 進）")
-    ap.add_argument("--efi", action="append", default=[], help="失効させる PE（Authenticode のハッシュを計算する）")
-    a = ap.parse_args()
     import importlib
     import sys
+    ap = argparse.ArgumentParser(description="Secure Boot の鍵の運用：KEK・db・dbx の更新（ESP の \\kura\\KEK.upd・KEK.set・db.upd・dbx.upd）、"
+                                 "ブートローダの署名、鍵の追加")
+    ap.add_argument("cmd", choices=["dbx", "db", "kek", "kek-set", "sign", "newkey"])
+    ap.add_argument("--keys", help="PK・KEK・db の鍵のディレクトリ（dbx・db は KEK、kek は PK、sign は db で署名する）")
+    ap.add_argument("--sign-key", help="署名する鍵（PEM）。--keys の代わり")
+    ap.add_argument("--sign-cmd", help="外部の署名器のコマンド（標準入力の内容に RSA PKCS#1 v1.5・SHA-256 で署名して標準出力に書く）")
+    ap.add_argument("--sign-cert", help="--sign-key・--sign-cmd の鍵の証明書（PEM か DER）")
+    ap.add_argument("--out", help="出力")
+    ap.add_argument("--hash", action="append", default=[], help="dbx・db：Authenticode の SHA-256（16 進）")
+    ap.add_argument("--efi", action="append", default=[], help="dbx・db：PE（Authenticode のハッシュを計算する）。sign：署名する PE")
+    ap.add_argument("--cert", action="append", default=[], help="dbx・db・kek：X.509 の証明書（dbx ではその鍵の署名をすべて失効させる）")
+    ap.add_argument("--time", help="認証つき変数の時刻（YYYY-MM-DDTHH:MM:SS、既定は今）")
+    ap.add_argument("--name", help="newkey：鍵の名前（ファイル名）")
+    ap.add_argument("--cn", help="newkey：証明書の CN")
+    a = ap.parse_args()
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    ds = [bytes.fromhex(h) for h in a.hash]
-    if a.efi:
-        auth = importlib.import_module("kura").authenticode
-        ds += [auth(open(p, "rb").read()) for p in a.efi]
-    assert ds and all(len(d) == 32 for d in ds), "give at least one SHA-256 hash"
-    k = keys(a.keys)
-    open(a.out, "wb").write(dbx_auth(ds, *k["KEK"]))
-    print("dbx update with %d hash(es) signed by the KEK: %s" % (len(ds), a.out))
+    when = datetime.datetime.fromisoformat(a.time) if a.time else datetime.datetime.utcnow().replace(microsecond=0)
+    if a.cmd == "newkey":
+        assert a.keys and a.name, "newkey needs --keys and --name"
+        _, c = new_key(a.keys, a.name, a.cn or "Kura Secure Boot %s" % a.name)
+        print("key %s/%s.key, certificate %s.crt (%s)" % (a.keys, a.name, a.name, c.subject.rfc4514_string()))
+        return
+    assert a.out, "give --out"
+    auth = importlib.import_module("kura").authenticode
+    if a.cmd == "sign":
+        assert len(a.efi) == 1, "sign takes one --efi"
+        k, c = signer_from(a, "db")
+        open(a.out, "wb").write(sign(open(a.efi[0], "rb").read(), k, c, auth))
+        print("signed %s with %s: %s" % (a.efi[0], c.subject.rfc4514_string(), a.out))
+        return
+    ds = [bytes.fromhex(h) for h in a.hash] + [auth(open(p, "rb").read()) for p in a.efi]
+    assert all(len(d) == 32 for d in ds), "hashes are SHA-256"
+    cs = [load_cert(p) for p in a.cert]
+    if a.cmd in ("kek", "kek-set"):
+        assert cs and not ds, "kek and kek-set take --cert only"
+        k, c = signer_from(a, "PK")
+        data = (kek_auth if a.cmd == "kek" else kek_set_auth)(cs, k, c, when)
+    else:
+        assert ds or cs, "give at least one --hash, --efi or --cert"
+        k, c = signer_from(a, "KEK")
+        data = dbx_auth(ds, k, c, when, certs=cs) if a.cmd == "dbx" else db_auth(cs, k, c, when, digests=ds)
+    open(a.out, "wb").write(data)
+    print("%s update with %d hash(es) and %d certificate(s) signed by %s: %s" % (
+        {"kek": "KEK", "kek-set": "KEK replacement"}.get(a.cmd, a.cmd), len(ds), len(cs), c.subject.rfc4514_string(), a.out))
 
 
 if __name__ == "__main__":
