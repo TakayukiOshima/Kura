@@ -122,6 +122,12 @@ fn wr(va: u64, v: u64) {
 const SPIN_COUNTER_VA: u64 = 0x0000_6100_0000_0000
 const T2_STACK: u64 = 0x0000_6200_0000_0000
 
+/// ktest の優先度（policy.toml）と、ktest に許された最大の優先度（試験の権限、root task が 254 にする）
+const KTEST_PRIO: u64 = 100
+const KTEST_MCP: u64 = 254
+/// T-08 の計測の間の ktest の優先度
+const T08_PRIO: u64 = 150
+
 /// T-08：無限ループするスレッド（予算 1 ms / 周期 10 ms）
 extern "C" fn spinner(counter: u64) {
     loop { wr(counter, rd(counter) + 1) }
@@ -412,7 +418,10 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts(" us\n")
     result("T-11", rt2.err() == kura_abi.E_TIMEOUT && el >= 9_000_000 && el < 200_000_000, kura_abi.error_name(rt2.err()))
 
-    // T-08：予算 1 ms / 周期 10 ms のスレッドが（より高い優先度で）無限ループしても、他のスレッドは動き続ける
+    // T-08：予算 1 ms / 周期 10 ms のスレッドが（より高い優先度で）無限ループしても、他のスレッドは動き続ける。
+    // 計測の間だけ ktest を T08_PRIO（同じコアの同じ優先度のサーバ（httpd・nginx の 100）より上、無限ループの 200 より下）に上げる：
+    // 同じ優先度のサーバとの順番の待ちを除き、遅れに効くのを無限ループのスレッドの予算だけにする
+    let up = inv.tcb_set_priority(server.S_TCB, server.S_TCB, T08_PRIO, KTEST_MCP)
     let base = busy_ns(100_000_000)
     let cf = new_obj(kura_abi.OBJ_FRAME, 12)
     map(cf, SPIN_COUNTER_VA, kura_abi.MAP_RW)
@@ -435,6 +444,7 @@ extern "C" fn _start(info: u64) -> ! {
     }
     let spun = rd(SPIN_COUNTER_VA)
     inv.tcb_suspend(sp)
+    let down = inv.tcb_set_priority(server.S_TCB, server.S_TCB, KTEST_PRIO, KTEST_MCP)
     io.puts("KTEST: T-08 work in 100 ms: alone ")
     io.dec(base)
     io.puts(", with spinner ")
@@ -443,8 +453,10 @@ extern "C" fn _start(info: u64) -> ! {
     io.dec(spun)
     io.puts("), worst wake-up delay ")
     io.dec(worst / 1000)
-    io.puts(" us\n")
-    result("T-08", spun > 0 && worst < 25_000_000 && with > 0, "budget enforced: a higher-priority infinite loop cannot starve other threads")
+    io.puts(" us (ktest at priority ")
+    io.dec(T08_PRIO)
+    io.puts(" while measuring)\n")
+    result("T-08", spun > 0 && worst < 25_000_000 && with > 0 && up == kura_abi.OK && down == kura_abi.OK, "budget enforced: a higher-priority infinite loop cannot starve other threads")
 
     // T-10：Call / ReplyRecv の往復（パッシブサーバへ予算を貸す経路、fastpath）
     let ep3 = new_obj(kura_abi.OBJ_ENDPOINT, 0)
