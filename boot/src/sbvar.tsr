@@ -1,0 +1,562 @@
+//! Secure Boot の鍵の変数（KEK・db・dbx）の更新（FR-01 の運用：鍵の入れ替えと失効）。ESP の次のファイル（tools/secureboot.py が作る、
+//! EFI_VARIABLE_AUTHENTICATION_2 + EFI_SIGNATURE_LIST）を、ファームウェアの SetVariable（時刻付きの認証つき変数、追記）で足す：
+//!   - \kura\KEK.upd：KEK に X.509 の証明書を足す（PK の鍵の署名）
+//!   - \kura\KEK.set：KEK を X.509 の証明書の並びで置き換える（PK の鍵の署名。追記でない書込みなので、時刻は今の KEK より新しいこと。
+//!     古い KEK を外す鍵の入れ替え）
+//!   - \kura\db.upd：db に X.509 の証明書か SHA-256 のハッシュを足す（KEK の鍵の署名。署名の鍵の入れ替え）
+//!   - \kura\dbx.upd：dbx に SHA-256（Authenticode）のハッシュか X.509 の証明書を足す（KEK の鍵の署名。ブートローダや古い鍵の失効）
+//! 署名を確かめるのはファームウェア（正しい鍵で署名されていなければ EFI_SECURITY_VIOLATION で拒む）。ブートローダは次を確かめる：
+//!   - Secure Boot が有効（ユーザモード）であること
+//!   - 中身がその変数に入れてよい種類の EFI_SIGNATURE_LIST だけであること（KEK は X.509 だけ）
+//!   - dbx：動いているブートローダ（PCR 4 のイベントログの計測値）と ESP の \EFI\BOOT\BOOTX64.EFI のハッシュ、BOOTX64.EFI の署名に
+//!     含まれる証明書を失効させないこと（自分を失効させると次から起動できない）
+//!   - すでに全部入っていれば何もしない（同じ更新を何度置いても同じ）
+//! 3 つとも PCR 7 に計測されるので、TPM があれば、イベントログのその変数の計測（UEFI_VARIABLE_DATA の SHA-256）が今の値から
+//! 計算した値と一致することを確かめ、更新後の値の計測で PCR 7 を予測してもう一方の置き場に封印し直してから SetVariable する
+//! （ファームウェアが拒めば新しい封印は消す）。書いた後で読み直し、予測と違えば実際の値で封印し直す。封印し直せる置き場は 1 つなので、
+//! 1 回の起動で更新するのは 1 つ（KEK・db・dbx の順）で、残りは次の起動に回す。
+//! また、新しいブートローダ（署名の鍵が変わるもの）に入れ替えるときの PCR 7 の予測（authority_pcr7）もここで行う。
+
+use kura_boot.efi
+use kura_boot.efi.{Efi, rd, rd32, call5}
+use kura_boot.serial
+use kura_boot.tpm
+use kura_abi.boot
+use kura_crypto.sha256
+use kura_crypto.sha256.Sha256
+use std.intrinsics
+
+/// 変数（パス・名前・PCR 7 の差し替えの種類はこの順）
+pub const V_KEK: usize = 0
+pub const V_KEK_SET: usize = 1
+pub const V_DB: usize = 2
+pub const V_DBX: usize = 3
+pub const NVAR: usize = 4
+pub const DBX_PATH: &str = "\\kura\\dbx.upd"
+pub const DB_PATH: &str = "\\kura\\db.upd"
+pub const KEK_PATH: &str = "\\kura\\KEK.upd"
+pub const KEK_SET_PATH: &str = "\\kura\\KEK.set"
+
+pub fn path(v: usize) -> &'static str { if v == V_KEK { KEK_PATH } else if v == V_KEK_SET { KEK_SET_PATH } else if v == V_DB { DB_PATH } else { DBX_PATH } }
+/// 変数（KEK.set も変数は KEK）
+fn var(v: usize) -> usize { if v == V_KEK_SET { V_KEK } else { v } }
+pub fn name(v: usize) -> &'static str { if var(v) == V_KEK { "KEK" } else if v == V_DB { "db" } else { "dbx" } }
+fn subst(v: usize) -> u64 { if var(v) == V_KEK { tpm.SUBST_KEK } else if v == V_DB { tpm.SUBST_DB } else { tpm.SUBST_DBX } }
+fn signer(v: usize) -> &'static str { if var(v) == V_KEK { "the PK" } else { "a KEK" } }
+
+/// 1 回の更新・今の変数から読む項目の数の上限
+const MAX_ENTRIES: usize = 512
+/// EFI_VARIABLE_NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS | TIME_BASED_AUTHENTICATED_WRITE_ACCESS | APPEND_WRITE
+const APPEND_ATTRS: u64 = 0x67
+/// 置き換え（APPEND_WRITE なし）
+const SET_ATTRS: u64 = 0x27
+/// 変数を読む入れ物（256 KiB）
+const VAR_PAGES: u64 = 64
+
+/// 項目の種類（EFI_SIGNATURE_LIST の SignatureType）
+const T_OTHER: u64 = 0
+const T_SHA256: u64 = 1
+const T_X509: u64 = 2
+
+const EFI_NOT_FOUND: u64 = 0x8000_0000_0000_000E
+const EFI_SECURITY_VIOLATION: u64 = 0x8000_0000_0000_001A
+const EFI_WRITE_PROTECTED: u64 = 0x8000_0000_0000_0008
+
+fn bytes(addr: u64, len: u64) -> &'static []u8 {
+    // SAFETY: addr..addr+len はブートローダが確保した領域か、ファイルを読み込んだ領域
+    unsafe { intrinsics.slice_from_raw_parts(addr as *const u8, len as usize) }
+}
+
+fn b8(addr: u64) -> u8 {
+    // SAFETY: 呼び出し側が範囲を確かめたアドレス
+    unsafe { *(addr as *const u8) }
+}
+
+fn guid_is(a: u64, d1: u32, d2: u16, d3: u16, d4: [8]u8) -> bool {
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    efi.guid(gp, d1, d2, d3, d4)
+    efi.guid_eq(a, gp)
+}
+
+/// 変数の GUID：db・dbx は EFI_IMAGE_SECURITY_DATABASE_GUID、KEK は EFI_GLOBAL_VARIABLE
+fn var_guid(v: usize, gp: u64) {
+    if var(v) == V_KEK { efi.guid(gp, 0x8be4df61, 0x93ca, 0x11d2, [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]) }
+    else { efi.guid(gp, 0xd719b2cb, 0x3d3a, 0x4596, [0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f]) }
+}
+
+/// 変数の名前（UTF-16、NUL 終端）と文字数
+fn var_name(v: usize) -> ([4]u16, u64) {
+    if var(v) == V_KEK { ([0x4B, 0x45, 0x4B, 0], 3) } else if v == V_DB { ([0x64, 0x62, 0, 0], 2) } else { ([0x64, 0x62, 0x78, 0], 3) }
+}
+
+/// EFI_SIGNATURE_LIST の種類
+fn list_type(a: u64) -> u64 {
+    if guid_is(a, 0xc1c41626, 0x504c, 0x4092, [0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93, 0x43, 0x28]) { return T_SHA256 }
+    if guid_is(a, 0xa5c059a1, 0x94e4, 0x4aa7, [0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72]) { return T_X509 }
+    T_OTHER
+}
+
+/// 項目（EFI_SIGNATURE_DATA：SignatureOwner（16）に中身が続く）の集まり
+struct Sigs {
+    at: [512]u64
+    ty: [512]u64
+    /// 項目の種類の GUID（リストの先頭）
+    tg: [512]u64
+    sz: [512]u64
+    n: usize
+}
+
+impl Sigs {
+    fn new() -> Sigs { Sigs { at: [0; 512], ty: [0; 512], tg: [0; 512], sz: [0; 512], n: 0 } }
+
+    /// 同じ種類・大きさで中身が同じ項目があるか（owner も比べるなら SignatureOwner も）
+    fn has(&self, tg: u64, at: u64, sz: u64, owner: bool) -> bool {
+        let mut i: usize = 0
+        while i < self.n {
+            if self.sz[i] == sz && efi.guid_eq(self.tg[i], tg) {
+                let mut same = true
+                let mut j: u64 = if owner { 0 } else { 16 }
+                while j < sz && same { if b8(self.at[i] + j) != b8(at + j) { same = false }; j += 1 }
+                if same { return true }
+            }
+            i += 1
+        }
+        false
+    }
+
+    fn has_digest(&self, d: &[32]u8) -> bool {
+        let mut i: usize = 0
+        while i < self.n {
+            if self.ty[i] == T_SHA256 {
+                let mut same = true
+                let mut j: u64 = 0
+                while j < 32 && same { if b8(self.at[i] + 16 + j) != d[j as usize] { same = false }; j += 1 }
+                if same { return true }
+            }
+            i += 1
+        }
+        false
+    }
+
+    fn count(&self, ty: u64) -> u64 {
+        let mut c: u64 = 0
+        let mut i: usize = 0
+        while i < self.n { if self.ty[i] == ty { c += 1 }; i += 1 }
+        c
+    }
+}
+
+/// EFI_SIGNATURE_LIST の並び（a..a+n）を辿り、項目を out に集める。allow は入れてよい種類（1 << T_*、0 なら何でも）。
+/// 形がおかしいか、許さない種類があれば false
+fn collect(a: u64, n: u64, out: &mut Sigs, allow: u64) -> bool {
+    let mut p: u64 = 0
+    while p < n {
+        if n - p < 28 { return false }
+        let lsize = rd32(a + p + 16) as u64
+        let hsize = rd32(a + p + 20) as u64
+        let ssize = rd32(a + p + 24) as u64
+        if lsize < 28 + hsize || lsize > n - p || ssize <= 16 { return false }
+        if (lsize - 28 - hsize) % ssize != 0 { return false }
+        let ty = list_type(a + p)
+        if allow != 0 && allow & (1 << ty) == 0 { return false }
+        if ty == T_SHA256 && ssize != 48 { return false }
+        let mut q = a + p + 28 + hsize
+        while q < a + p + lsize {
+            if out.n >= MAX_ENTRIES { return false }
+            out.at[out.n] = q
+            out.ty[out.n] = ty
+            out.tg[out.n] = a + p
+            out.sz[out.n] = ssize
+            out.n += 1
+            q += ssize
+        }
+        p += lsize
+    }
+    true
+}
+
+/// 変数 v を buf（cap バイト）に読む → 長さ（なければ 0）。読めなければ None
+fn read_var(e: &Efi, v: usize, buf: u64, cap: u64) -> Option[u64] {
+    let (n, _) = var_name(v)
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    var_guid(v, gp)
+    let mut size = cap
+    let mut attrs: u64 = 0
+    // EFI_RUNTIME_SERVICES の GetVariable（+72）
+    let gv = rd(rd(e.st + 88) + 72)
+    let r = call5(gv, &n as *const [4]u16 as u64, gp, &mut attrs as *mut u64 as u64, &mut size as *mut u64 as u64, buf)
+    if r == EFI_NOT_FOUND { return Some(0) }
+    if r != efi.EFI_SUCCESS { return None }
+    Some(size)
+}
+
+/// SetVariable(v, 追記, payload) → EFI の状態
+fn write_var(e: &Efi, v: usize, a: u64, len: u64) -> u64 {
+    let (n, _) = var_name(v)
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    var_guid(v, gp)
+    // EFI_RUNTIME_SERVICES の SetVariable（+88）
+    let sv = rd(rd(e.st + 88) + 88)
+    call5(sv, &n as *const [4]u16 as u64, gp, if v == V_KEK_SET { SET_ATTRS } else { APPEND_ATTRS }, len, a)
+}
+
+/// ファームウェアが PCR 7 に記録する変数 v の計測値：UEFI_VARIABLE_DATA（VariableName の GUID、名前の文字数、データの長さ、
+/// 名前（UTF-16、NUL なし）、データ）の SHA-256。db の証明書で検証した記録（EV_EFI_VARIABLE_AUTHORITY）も、データをその
+/// EFI_SIGNATURE_DATA にした同じ形
+fn var_digest(v: usize, a: u64, len: u64) -> [32]u8 {
+    let mut hd: [38]u8 = [0; 38]
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    var_guid(v, gp)
+    let (nm, nl) = var_name(v)
+    let mut i: usize = 0
+    while i < 16 { hd[i] = g[i]; i += 1 }
+    hd[16] = nl as u8
+    i = 0
+    while i < 8 { hd[24 + i] = (len >> (8 * i as u64)) as u8; i += 1 }
+    i = 0
+    while i < nl as usize { hd[32 + 2 * i] = nm[i] as u8; i += 1 }
+    let mut h = Sha256.new()
+    h.update(&hd[0..32 + 2 * nl as usize])
+    if len > 0 { h.update(bytes(a, len)) }
+    h.finish()
+}
+
+/// PE（a..a+n）の Authenticode のハッシュ（SHA-256、ファームウェアが PCR 4 に記録し、dbx と照らす値）。PE32+ でなければ None
+pub fn authenticode(a: u64, n: u64) -> Option[[32]u8] {
+    if n < 0x40 { return None }
+    let off = rd32(a + 0x3C) as u64
+    if off + 24 + 112 + 40 > n || rd32(a + off) != 0x4550 { return None }
+    let nsec = (rd32(a + off + 4) >> 16) as u64
+    let optsz = (rd32(a + off + 20) & 0xFFFF) as u64
+    let opt = off + 24
+    if rd32(a + opt) & 0xFFFF != 0x20B { return None }
+    let csum = opt + 64
+    let cdir = opt + 112 + 32
+    let hdrs = rd32(a + opt + 60) as u64
+    let csize = rd32(a + cdir + 4) as u64
+    if hdrs > n || cdir + 8 > hdrs || opt + optsz + 40 * nsec > n || nsec > 96 { return None }
+    let mut h = Sha256.new()
+    h.update(bytes(a, csum))
+    h.update(bytes(a + csum + 4, cdir - csum - 4))
+    h.update(bytes(a + cdir + 8, hdrs - cdir - 8))
+    // 節をファイルの位置の順に
+    let mut ptrs: [96]u64 = [0; 96]
+    let mut sizes: [96]u64 = [0; 96]
+    let mut k: usize = 0
+    let mut i: u64 = 0
+    while i < nsec {
+        let s = a + opt + optsz + 40 * i
+        let size = rd32(s + 16) as u64
+        let ptr = rd32(s + 20) as u64
+        if size > 0 {
+            if ptr + size > n { return None }
+            // 挿入ソート
+            let mut j = k
+            while j > 0 && ptrs[j - 1] > ptr { ptrs[j] = ptrs[j - 1]; sizes[j] = sizes[j - 1]; j -= 1 }
+            ptrs[j] = ptr
+            sizes[j] = size
+            k += 1
+        }
+        i += 1
+    }
+    let mut done = hdrs
+    i = 0
+    while i < k as u64 { h.update(bytes(a + ptrs[i as usize], sizes[i as usize])); done += sizes[i as usize]; i += 1 }
+    if n > done + csize { h.update(bytes(a + done, n - done - csize)) }
+    Some(h.finish())
+}
+
+fn refused(v: usize, why: &str) -> (u64, bool) {
+    serial.puts("KURA-BOOT: ")
+    serial.puts(name(v))
+    serial.puts(" update refused: ")
+    serial.puts(why)
+    serial.puts("\n")
+    (0, true)
+}
+
+fn eq32(a: &[32]u8, b: &[32]u8) -> bool {
+    let mut i = 0
+    while i < 32 { if a[i] != b[i] { return false }; i += 1 }
+    true
+}
+
+/// PE（a..a+n）の証明書の表（Authenticode の署名）の位置と長さ（なければ (0, 0)）
+fn pe_certs(a: u64, n: u64) -> (u64, u64) {
+    if n < 0x40 { return (0, 0) }
+    let off = rd32(a + 0x3C) as u64
+    if off + 24 + 112 + 40 > n || rd32(a + off) != 0x4550 { return (0, 0) }
+    let opt = a + off + 24
+    if rd32(opt) & 0xFFFF != 0x20B { return (0, 0) }
+    let ptr = rd32(opt + 112 + 32) as u64
+    let size = rd32(opt + 112 + 36) as u64
+    if size == 0 || ptr > n || size > n - ptr { return (0, 0) }
+    (a + ptr, size)
+}
+
+/// X.509 の項目（at、SignatureOwner の後ろが DER）の証明書が、領域 [ca, ca+cl)（PE の署名）の中にそのまま含まれるか
+fn cert_in(at: u64, sz: u64, ca: u64, cl: u64) -> bool {
+    let dl = sz - 16
+    if dl == 0 || dl > cl { return false }
+    let d = at + 16
+    let mut p: u64 = 0
+    while p + dl <= cl {
+        if b8(ca + p) == b8(d) {
+            let mut j: u64 = 1
+            while j < dl && b8(ca + p + j) == b8(d + j) { j += 1 }
+            if j == dl { return true }
+        }
+        p += 1
+    }
+    false
+}
+
+/// 更新のファイル（a..a+n）を変数 v に足す。loader は ESP の \EFI\BOOT\BOOTX64.EFI（dbx で確かめる）。
+/// t・key・slot は封印し直すための TPM と機械の秘密（slot が 2 なら秘密がない）。
+/// 戻り値：(Handoff.tpm に加える旗, ESP の更新のファイルを消すか)
+pub fn apply(e: &Efi, v: usize, a: u64, n: u64, sb: u64, loader: Option[(u64, u64)], t: Option[&mut tpm.Tpm], key: &[32]u8, slot: usize) -> (u64, bool) {
+    if sb & boot.SB_ENABLED == 0 || sb & boot.SB_SETUP_MODE != 0 { return refused(v, "UEFI Secure Boot is not enabled (the key variables are not enforced)") }
+    // EFI_VARIABLE_AUTHENTICATION_2：EFI_TIME（16）と WIN_CERTIFICATE_UEFI_GUID（dwLength・wRevision 0x0200・
+    // wCertificateType 0x0EF1・CertType = EFI_CERT_TYPE_PKCS7_GUID・PKCS#7）。その後ろが足すデータ
+    if n < 16 + 24 + 28 { return refused(v, "the update file is too short") }
+    let wlen = rd32(a + 16) as u64
+    let rev = rd32(a + 20)
+    let pkcs7 = guid_is(a + 24, 0x4aafd29d, 0x68df, 0x49ee, [0x8a, 0xa9, 0x34, 0x7d, 0x37, 0x56, 0x65, 0xa7])
+    if wlen < 24 || 16 + wlen >= n || rev & 0xFFFF != 0x0200 || rev >> 16 != 0x0EF1 || !pkcs7 {
+        return refused(v, "not a time-based authenticated variable (EFI_VARIABLE_AUTHENTICATION_2 with PKCS#7)")
+    }
+    let da = a + 16 + wlen
+    let dn = n - 16 - wlen
+    let mut add = Sigs.new()
+    let allow: u64 = if var(v) == V_KEK { 1 << T_X509 } else { (1 << T_X509) | (1 << T_SHA256) }
+    if !collect(da, dn, &mut add, allow) || add.n == 0 {
+        return refused(v, if var(v) == V_KEK { "the data is not a list of X.509 certificates" } else { "the data is not a list of X.509 certificates or SHA-256 (Authenticode) hashes" })
+    }
+    let mut running: Option[[32]u8] = None
+    match t {
+        Some(tp) => {
+            let z: [32]u8 = [0; 32]
+            match tp.replay_pcr4(&z) { Some((_, _, me)) => running = Some(me), None => {} }
+            return apply2(e, v, da, dn, a, n, &add, running, loader, Some(tp), key, slot)
+        }
+        None => {}
+    }
+    apply2(e, v, da, dn, a, n, &add, running, loader, None, key, slot)
+}
+
+fn apply2(e: &Efi, v: usize, da: u64, dn: u64, a: u64, n: u64, add: &Sigs, running: Option[[32]u8], loader: Option[(u64, u64)],
+          t: Option[&mut tpm.Tpm], key: &[32]u8, slot: usize) -> (u64, bool) {
+    if v == V_DBX {
+        // 自分を失効させない：動いているブートローダと、次に起動する ESP のブートローダのハッシュ、その署名の証明書
+        match running { Some(d) => if add.has_digest(&d) { return refused(v, "it revokes the running boot loader") }, None => {} }
+        match loader {
+            Some((la, ln)) => {
+                match authenticode(la, ln) {
+                    Some(d) => if add.has_digest(&d) { return refused(v, "it revokes \\EFI\\BOOT\\BOOTX64.EFI (this system would no longer boot)") }
+                    None => return refused(v, "cannot hash \\EFI\\BOOT\\BOOTX64.EFI")
+                }
+                let (ca, cl) = pe_certs(la, ln)
+                let mut i: usize = 0
+                while i < add.n {
+                    if add.ty[i] == T_X509 && cl > 0 && cert_in(add.at[i], add.sz[i], ca, cl) {
+                        return refused(v, "it revokes the certificate that signs \\EFI\\BOOT\\BOOTX64.EFI (this system would no longer boot)")
+                    }
+                    i += 1
+                }
+            }
+            None => return refused(v, "\\EFI\\BOOT\\BOOTX64.EFI not found")
+        }
+    }
+    // 今の値
+    let cur = e.alloc_pages(VAR_PAGES)
+    let pred = e.alloc_pages(VAR_PAGES)
+    if cur == 0 || pred == 0 { return refused(v, "out of memory") }
+    let cn = match read_var(e, v, cur, VAR_PAGES * 4096) { Some(x) => x, None => return refused(v, "cannot read the variable") }
+    let mut have = Sigs.new()
+    if !collect(cur, cn, &mut have, 0) { return refused(v, "the current variable is malformed or too large") }
+    let mut fresh: usize = 0
+    let mut i: usize = 0
+    while i < add.n { if !have.has(add.tg[i], add.at[i], add.sz[i], false) { fresh += 1 }; i += 1 }
+    // 置き換え：同じ中身なら何もしない
+    let same = v == V_KEK_SET && cn == dn && fresh == 0 && have.n == add.n
+    if v == V_KEK_SET && !same { fresh = add.n }
+    if fresh == 0 {
+        serial.puts("KURA-BOOT: ")
+        serial.puts(name(v))
+        serial.puts(" update: all ")
+        serial.dec(add.n as u64)
+        serial.puts(" entr(ies) are already in ")
+        serial.puts(name(v))
+        serial.puts("; nothing to do\n")
+        return (0, true)
+    }
+    // 追記した後の値の予測（ファームウェアは、今の値にある項目（SignatureOwner も含めて同じもの）を新しいリストから除いて後ろに足す）。
+    // 置き換えなら新しいデータそのもの
+    let mut pn = if v == V_KEK_SET { 0 } else { cn }
+    i = 0
+    while i < pn as usize { efi.wr8(pred + i as u64, b8(cur + i as u64)); i += 1 }
+    if v == V_KEK_SET {
+        let mut j: u64 = 0
+        while j < dn { efi.wr8(pred + j, b8(da + j)); j += 1 }
+        pn = dn
+    }
+    let mut p: u64 = if v == V_KEK_SET { dn } else { 0 }
+    while p < dn {
+        let lsize = rd32(da + p + 16) as u64
+        let hsize = rd32(da + p + 20) as u64
+        let ssize = rd32(da + p + 24) as u64
+        let start = pn
+        let mut j: u64 = 0
+        while j < 28 + hsize { efi.wr8(pred + pn + j, b8(da + p + j)); j += 1 }
+        pn += 28 + hsize
+        let mut q = da + p + 28 + hsize
+        while q < da + p + lsize {
+            if !have.has(da + p, q, ssize, true) {
+                j = 0
+                while j < ssize { efi.wr8(pred + pn + j, b8(q + j)); j += 1 }
+                pn += ssize
+            }
+            q += ssize
+        }
+        if pn == start + 28 + hsize { pn = start } else {
+            let l = pn - start
+            efi.wr8(pred + start + 16, l as u8)
+            efi.wr8(pred + start + 17, (l >> 8) as u8)
+            efi.wr8(pred + start + 18, (l >> 16) as u8)
+            efi.wr8(pred + start + 19, (l >> 24) as u8)
+        }
+        p += lsize
+        if pn > VAR_PAGES * 4096 - 4096 { return refused(v, "the new variable would be too large") }
+    }
+    // TPM：封印し直す（PCR 7 の予測）
+    let mut flags: u64 = 0
+    match t {
+        Some(tp) => {
+            if slot > 1 { return refused(v, "the machine key is not available from the TPM (cannot reseal for the new PCR 7)") }
+            let z: [32]u8 = [0; 32]
+            let (actual, _, old) = match tp.replay(7, subst(v), &z) { Some(x) => x, None => return refused(v, "the event log has no single measurement of the variable in PCR 7") }
+            let mut now: [32]u8 = [0; 32]
+            if !tp.pcr(7, &mut now) || !eq32(&now, &actual) { return refused(v, "the event log does not reproduce PCR 7") }
+            if !eq32(&old, &var_digest(v, cur, cn)) { return refused(v, "the measurement in the event log does not match the current variable") }
+            let (_, p7, _) = match tp.replay(7, subst(v), &var_digest(v, pred, pn)) { Some(x) => x, None => return refused(v, "cannot predict PCR 7") }
+            let auth = tpm.owner_auth(key)
+            let ns = match tpm.reseal_for_pcr7(tp, &auth, key, slot, &p7, name(v)) {
+                Some(s) => s
+                None => return refused(v, "resealing the machine key for the new PCR 7 failed")
+            }
+            let st = write_var(e, v, a, n)
+            if st != efi.EFI_SUCCESS {
+                tpm.remove_seal(tp, &auth, ns)
+                return set_failed(v, st)
+            }
+            // 読み直して、予測と違えば実際の値で封印し直す
+            let nn = match read_var(e, v, cur, VAR_PAGES * 4096) { Some(x) => x, None => 0 }
+            let real = var_digest(v, cur, nn)
+            if !eq32(&real, &var_digest(v, pred, pn)) {
+                serial.puts("KURA-BOOT: ")
+                serial.puts(name(v))
+                serial.puts(" update: the firmware's variable differs from the prediction; resealing with the actual value\n")
+                match tp.replay(7, subst(v), &real) {
+                    Some((_, p7b, _)) => { tpm.reseal_for_pcr7(tp, &auth, key, slot, &p7b, name(v)); }
+                    None => {}
+                }
+            }
+            flags |= boot.TPM_KEY_RESEALED
+        }
+        None => {
+            let st = write_var(e, v, a, n)
+            if st != efi.EFI_SUCCESS { return set_failed(v, st) }
+        }
+    }
+    serial.puts("KURA-BOOT: ")
+    serial.puts(name(v))
+    serial.puts(" updated: ")
+    if v == V_KEK_SET {
+        serial.puts("replaced by ")
+        serial.dec(add.count(T_X509))
+        serial.puts(" certificate(s)")
+    } else if v == V_DBX {
+        serial.dec(add.count(T_SHA256))
+        serial.puts(" boot loader hash(es) and ")
+        serial.dec(add.count(T_X509))
+        serial.puts(" certificate(s) revoked")
+    } else {
+        serial.dec(add.count(T_X509))
+        serial.puts(" certificate(s) and ")
+        serial.dec(add.count(T_SHA256))
+        serial.puts(" hash(es) added")
+    }
+    serial.puts(" (signed by ")
+    serial.puts(signer(v))
+    serial.puts("; checked by the firmware)\n")
+    (flags, true)
+}
+
+fn set_failed(v: usize, st: u64) -> (u64, bool) {
+    if st == EFI_SECURITY_VIOLATION {
+        serial.puts("KURA-BOOT: ")
+        serial.puts(name(v))
+        serial.puts(" update refused: the firmware rejected it: security violation (not signed by ")
+        serial.puts(signer(v))
+        serial.puts(", or an older timestamp)\n")
+        return (0, true)
+    }
+    if st == EFI_WRITE_PROTECTED { return refused(v, "the firmware rejected it: write protected") }
+    serial.puts("KURA-BOOT: ")
+    serial.puts(name(v))
+    serial.puts(" update refused: SetVariable failed (status ")
+    serial.hex(st)
+    serial.puts(")\n")
+    (0, true)
+}
+
+/// 新しいブートローダ（a..a+n）を検証する db の項目の、PCR 7 の計測値（EV_EFI_VARIABLE_AUTHORITY）。Secure Boot ではファームウェアが、
+/// ブートローダを検証した db の項目を PCR 7 に記録するので、署名の鍵を入れ替えると PCR 7 も変わる。
+/// db の X.509 の項目のうち、新しいブートローダの署名にそのまま含まれる最初のもの（ファームウェアが db の順に試すのと同じ）を、
+/// 検証する証明書とみなす（db の証明書で直接署名したもの。中間の証明書を挟む署名は、db の証明書を署名に含めること）。
+/// ファームウェアに拒まれるもの（db の証明書の署名でない、ハッシュか証明書が dbx にある）は Err（入れ替えを断る理由）
+pub fn loader_authority(e: &Efi, a: u64, n: u64) -> Result[[32]u8, &'static str] {
+    let (ca, cl) = pe_certs(a, n)
+    if cl == 0 { return Err("the new boot loader has no Secure Boot signature") }
+    let db = e.alloc_pages(VAR_PAGES)
+    let dbx = e.alloc_pages(VAR_PAGES)
+    if db == 0 || dbx == 0 { return Err("out of memory") }
+    let dn = match read_var(e, V_DB, db, VAR_PAGES * 4096) { Some(x) => x, None => return Err("cannot read db") }
+    let xn = match read_var(e, V_DBX, dbx, VAR_PAGES * 4096) { Some(x) => x, None => return Err("cannot read dbx") }
+    let mut dbs = Sigs.new()
+    let mut dbxs = Sigs.new()
+    if !collect(db, dn, &mut dbs, 0) || !collect(dbx, xn, &mut dbxs, 0) { return Err("db or dbx is malformed or too large") }
+    match authenticode(a, n) {
+        Some(d) => if dbxs.has_digest(&d) { return Err("the new boot loader is revoked in dbx") }
+        None => return Err("cannot hash the new boot loader")
+    }
+    let mut found = MAX_ENTRIES
+    let mut i: usize = 0
+    while i < dbs.n && found == MAX_ENTRIES {
+        if dbs.ty[i] == T_X509 && cert_in(dbs.at[i], dbs.sz[i], ca, cl) { found = i }
+        i += 1
+    }
+    if found == MAX_ENTRIES { return Err("the new boot loader is not signed by a certificate in db (the firmware would refuse it)") }
+    if dbxs.has(dbs.tg[found], dbs.at[found], dbs.sz[found], false) { return Err("the certificate that signs the new boot loader is revoked in dbx") }
+    Ok(var_digest(V_DB, dbs.at[found], dbs.sz[found]))
+}
+
+/// 新しいブートローダを検証する db の項目の計測値が d のときの PCR 7 の予測。Ok(None) なら PCR 7 は変わらない
+pub fn authority_pcr7(tp: &mut tpm.Tpm, d: &[32]u8) -> Result[Option[[32]u8], &'static str] {
+    let z: [32]u8 = [0; 32]
+    let (actual, _, old) = match tp.replay(7, tpm.SUBST_AUTHORITY, &z) { Some(x) => x, None => return Err("the event log has no single db authority measurement in PCR 7") }
+    let mut now: [32]u8 = [0; 32]
+    if !tp.pcr(7, &mut now) || !eq32(&now, &actual) { return Err("the event log does not reproduce PCR 7") }
+    if eq32(&old, d) { return Ok(None) }
+    match tp.replay(7, tpm.SUBST_AUTHORITY, d) {
+        Some((_, p7, _)) => {
+            serial.puts("KURA-BOOT: the new boot loader is signed by another db certificate; PCR 7 will change\n")
+            Ok(Some(p7))
+        }
+        None => Err("cannot predict PCR 7")
+    }
+}

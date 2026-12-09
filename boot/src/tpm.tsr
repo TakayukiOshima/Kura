@@ -42,6 +42,11 @@ const MAX_PCR_EVENTS: usize = 64
 /// Tpm.replay の差し替えの相手
 pub const SUBST_LAST_APP: u64 = 1
 pub const SUBST_DBX: u64 = 2
+/// 変数 db・KEK（EV_EFI_VARIABLE_DRIVER_CONFIG）、db の証明書で検証したことの記録（EV_EFI_VARIABLE_AUTHORITY）
+pub const SUBST_DB: u64 = 3
+pub const SUBST_KEK: u64 = 4
+pub const SUBST_AUTHORITY: u64 = 5
+const EV_EFI_VARIABLE_AUTHORITY: u64 = 0x8000_00E0
 
 pub struct Tpm {
     pub p: u64
@@ -344,7 +349,8 @@ impl Tpm {
     }
 
     /// ログを辿って PCR pcr を再生する。subst = SUBST_LAST_APP なら最後に起動したアプリ（このブートローダ）の、
-    /// SUBST_DBX なら変数 dbx（EV_EFI_VARIABLE_DRIVER_CONFIG）の計測値を d に差し替えた値も計算する。
+    /// SUBST_DBX・SUBST_DB・SUBST_KEK なら変数 dbx・db・KEK（EV_EFI_VARIABLE_DRIVER_CONFIG）の、SUBST_AUTHORITY なら db の証明書で
+    /// 検証した記録（EV_EFI_VARIABLE_AUTHORITY、名前 db）の計測値を d に差し替えた値も計算する（どれもログに 1 つだけのはず）。
     /// 戻り値：(ログどおりの値、差し替えた値、差し替えたイベントのログの計測値)。差し替える相手がなければ None
     pub fn replay(&mut self, pcr: u64, subst: u64, d: &[32]u8) -> Option[([32]u8, [32]u8, [32]u8)] {
         let (f, _, first, last) = match self.log_info() { Some(x) => x, None => return None }
@@ -361,7 +367,10 @@ impl Tpm {
                 if !ev.has || n >= MAX_PCR_EVENTS { return None }
                 ds[n] = ev.d
                 hit[n] = if subst == SUBST_LAST_APP { ev.typ == EV_EFI_BOOT_SERVICES_APPLICATION }
-                    else if subst == SUBST_DBX { ev.typ == EV_EFI_VARIABLE_DRIVER_CONFIG && is_dbx(ev.data, ev.dlen) } else { false }
+                    else if subst == SUBST_DBX { ev.typ == EV_EFI_VARIABLE_DRIVER_CONFIG && is_var(ev.data, ev.dlen, VAR_DBX) }
+                    else if subst == SUBST_DB { ev.typ == EV_EFI_VARIABLE_DRIVER_CONFIG && is_var(ev.data, ev.dlen, VAR_DB) }
+                    else if subst == SUBST_KEK { ev.typ == EV_EFI_VARIABLE_DRIVER_CONFIG && is_var(ev.data, ev.dlen, VAR_KEK) }
+                    else if subst == SUBST_AUTHORITY { ev.typ == EV_EFI_VARIABLE_AUTHORITY && is_var(ev.data, ev.dlen, VAR_DB) } else { false }
                 n += 1
             }
             p += ev.len
@@ -369,7 +378,7 @@ impl Tpm {
         // 最後のアプリ（このブートローダ）は最後の EV_EFI_BOOT_SERVICES_APPLICATION、dbx は 1 つだけのはず
         let mut me: usize = MAX_PCR_EVENTS
         let mut i: usize = 0
-        while i < n { if hit[i] { if subst == SUBST_DBX && me != MAX_PCR_EVENTS { return None }; me = i }; i += 1 }
+        while i < n { if hit[i] { if subst != SUBST_LAST_APP && me != MAX_PCR_EVENTS { return None }; me = i }; i += 1 }
         if subst != 0 && me == MAX_PCR_EVENTS { return None }
         let mut actual: [32]u8 = [0; 32]
         let mut pred: [32]u8 = [0; 32]
@@ -442,9 +451,18 @@ pub fn parse_event(f: &LogFmt, p: u64) -> Option[Event] {
 
 /// EV_EFI_VARIABLE_DRIVER_CONFIG のデータ（UEFI_VARIABLE_DATA：GUID、名前の文字数、データの長さ、名前（UTF-16）、データ）が
 /// EFI_IMAGE_SECURITY_DATABASE の dbx か
-fn is_dbx(a: u64, n: u64) -> bool {
-    if n < 32 + 6 || rd32(a) != 0xd719b2cb || rd(a + 16) != 3 { return false }
-    rd32(a + 32) == 0x0062_0064 && (rd32(a + 36) & 0xFFFF) == 0x78
+const VAR_DBX: u64 = 0
+const VAR_DB: u64 = 1
+const VAR_KEK: u64 = 2
+
+/// UEFI_VARIABLE_DATA（VariableName の GUID・名前の文字数・データの長さ・名前）が変数 dbx・db（EFI_IMAGE_SECURITY_DATABASE）か
+/// KEK（EFI_GLOBAL_VARIABLE）のものか（GUID は先頭の 4 バイトで見分ける）
+fn is_var(a: u64, n: u64, which: u64) -> bool {
+    if n < 32 + 6 { return false }
+    if which == VAR_KEK { return rd32(a) == 0x8be4df61 && rd(a + 16) == 3 && rd32(a + 32) == 0x0045_004B && (rd32(a + 36) & 0xFFFF) == 0x4B }
+    if rd32(a) != 0xd719b2cb { return false }
+    if which == VAR_DB { return rd(a + 16) == 2 && rd32(a + 32) == 0x0062_0064 }
+    rd(a + 16) == 3 && rd32(a + 32) == 0x0062_0064 && (rd32(a + 36) & 0xFFFF) == 0x78
 }
 
 /// イベントログの写し（遠隔証明でカーネルに渡す）。ExitBootServices の前に、ファームウェアのログをブートローダの領域に写し、
@@ -699,7 +717,8 @@ pub fn machine_key(t: &mut Tpm, file_key: Option[(u64, u64)], out: &mut [32]u8) 
 
 /// 新しいブートローダ（Authenticode のハッシュ app）のために、もう一方の置き場へ機械の秘密を封印し直す。
 /// PCR 4 はイベントログの再生で予測する（ログどおりの再生が今の PCR 4 と一致することを確かめてから）。できれば新しい置き場
-pub fn reseal_for_loader(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, app: &[32]u8) -> Option[usize] {
+/// pcr7 があれば、新しいブートローダを検証する db の証明書が変わるので、予測した PCR 7（sbvar.authority_pcr7）にも結び付ける
+pub fn reseal_for_loader(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, app: &[32]u8, pcr7: Option[[32]u8]) -> Option[usize] {
     let (actual, pred, me) = match t.replay_pcr4(app) {
         Some(x) => x
         None => { serial.puts("KURA-BOOT: TPM: cannot read the firmware event log (PCR 4)\n"); return None }
@@ -715,7 +734,7 @@ pub fn reseal_for_loader(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize,
     let mut same = true
     while i < 32 { if me[i] != app[i] { same = false }; i += 1 }
     if same { serial.puts("KURA-BOOT: TPM: the update is the boot loader that is running; nothing to reseal\n"); return None }
-    let policy = match t.seal_policy_with(Some(pred), None) { Some(p) => p, None => return None }
+    let policy = match t.seal_policy_with(Some(pred), pcr7) { Some(p) => p, None => return None }
     let ns = 1 - slot
     let rc = seal_into(t, owner, ns, &policy, key)
     if rc != 0 { serial.puts("KURA-BOOT: TPM: resealing failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
@@ -723,20 +742,26 @@ pub fn reseal_for_loader(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize,
     serial.puts(slot_name(ns))
     serial.puts(" for the new boot loader (predicted PCR 4 ")
     hex4(&pred)
+    match pcr7 {
+        Some(p7) => { serial.puts(".., PCR 7 "); hex4(&p7) }
+        None => {}
+    }
     serial.puts(".. from the event log)\n")
     Some(ns)
 }
 
 /// dbx を更新した後の PCR 7（pcr7、イベントログの再生で予測した値）のために、もう一方の置き場へ機械の秘密を封印し直す。
 /// 封印した置き場（0・1）を返す
-pub fn reseal_for_pcr7(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, pcr7: &[32]u8) -> Option[usize] {
+pub fn reseal_for_pcr7(t: &mut Tpm, owner: &[32]u8, key: &[32]u8, slot: usize, pcr7: &[32]u8, what: &str) -> Option[usize] {
     let policy = match t.seal_policy_with(None, Some(*pcr7)) { Some(p) => p, None => return None }
     let ns = 1 - slot
     let rc = seal_into(t, owner, ns, &policy, key)
     if rc != 0 { serial.puts("KURA-BOOT: TPM: resealing failed (rc "); serial.hex(rc); serial.puts(")\n"); return None }
     serial.puts("KURA-BOOT: TPM: machine key resealed in slot ")
     serial.puts(slot_name(ns))
-    serial.puts(" for the new dbx (predicted PCR 7 ")
+    serial.puts(" for the new ")
+    serial.puts(what)
+    serial.puts(" (predicted PCR 7 ")
     hex4(pcr7)
     serial.puts(".. from the event log)\n")
     Some(ns)

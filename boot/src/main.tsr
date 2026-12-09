@@ -8,14 +8,14 @@
 //!   6. ブートローダの更新（\kura\update\）：署名を確かめ、新しいブートローダのために機械の秘密を TPM に封印し直してから入れ替える
 //!   8. ファームウェアの更新（\kura\fwupd.sig）：署名した申込みで、次の 1 回の起動だけ PCR 0・2 を見ない封印を作り、
 //!      新しいファームウェアで初めて起動したら、その PCR で封印し直す
-//!   7. Secure Boot の失効リスト（dbx）の更新（\kura\dbx.upd、boot/src/dbx.tsr）：PCR 7 を予測して封印し直してから dbx に足す
+//!   7. Secure Boot の鍵の変数（KEK・db・dbx）の更新（\kura\KEK.upd・db.upd・dbx.upd、boot/src/sbvar.tsr）：PCR 7 を予測して封印し直してから足す
 
 use kura_boot.efi
 use kura_boot.efi.{Efi, rd, wr, call2, call3, call5}
 use kura_boot.serial
 use kura_boot.pubkey
 use kura_boot.tpm
-use kura_boot.dbx
+use kura_boot.sbvar
 use kura_boot.version
 use kura_abi.boot
 use kura_abi.boot.{Handoff, MemRegion, le64}
@@ -182,16 +182,6 @@ fn secure_boot_state(e: &Efi) -> u64 {
     f
 }
 
-/// PE の証明書の表（DataDirectory の 4 番、Authenticode の署名）の大きさ。PE32+ でなければ 0
-fn pe_cert_size(addr: u64, len: u64) -> u64 {
-    if len < 0x40 { return 0 }
-    let off = efi.rd32(addr + 0x3C) as u64
-    if off + 24 + 112 + 40 > len || efi.rd32(addr + off) != 0x4550 { return 0 }
-    let opt = addr + off + 24
-    if efi.rd32(opt) & 0xFFFF != 0x20B { return 0 }
-    efi.rd32(opt + 112 + 4 * 8 + 4) as u64
-}
-
 const UPDATE_SIG: &str = "\\kura\\update\\loader.sig"
 const UPDATE_EFI: &str = "\\kura\\update\\BOOTX64.EFI"
 const LOADER_PATH: &str = "\\EFI\\BOOT\\BOOTX64.EFI"
@@ -222,11 +212,13 @@ fn loader_update(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot
     let fh = sha256.hash(bytes(fa, fl))
     i = 0
     while i < 32 { if fh[i] != m[16 + i] { return update_refused(root, "BOOTX64.EFI does not match the signed hash") }; i += 1 }
-    // Secure Boot が有効なら、署名（Authenticode）のないブートローダは入れない（入れると次の起動でファームウェアに拒まれる）。
-    // 署名が db の鍵のものかはファームウェアが確かめる（このブートローダには RSA・X.509 の検証を持ち込まない）
+    // Secure Boot が有効なら、ファームウェアに拒まれるブートローダは入れない：署名（Authenticode）がない、db の証明書の署名でない、
+    // ハッシュか署名の証明書が dbx にある。署名そのもの（RSA）はファームウェアが確かめる（このブートローダには RSA の検証を持ち込まない）
     // SAFETY: ブートローダは単一スレッド
-    if unsafe { SECURE_BOOT } & boot.SB_ENABLED != 0 && pe_cert_size(fa, fl) == 0 {
-        return update_refused(root, "the new boot loader has no Secure Boot signature")
+    let sb_on = unsafe { SECURE_BOOT } & boot.SB_ENABLED != 0
+    let mut authority: [32]u8 = [0; 32]
+    if sb_on {
+        match sbvar.loader_authority(e, fa, fl) { Ok(d) => authority = d, Err(why) => return update_refused(root, why) }
     }
     let mut app: [32]u8 = [0; 32]
     i = 0
@@ -239,8 +231,12 @@ fn loader_update(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot
     match t {
         Some(tp) => {
             if slot > 1 { return update_refused(root, "the machine key is not available from the TPM (cannot reseal)") }
+            // Secure Boot：新しいブートローダを検証する db の証明書が変わるなら、PCR 7 も予測する
+            let p7 = if sb_on {
+                match sbvar.authority_pcr7(tp, &authority) { Ok(x) => x, Err(why) => return update_refused(root, why) }
+            } else { None }
             let auth = tpm.owner_auth(key)
-            match tpm.reseal_for_loader(tp, &auth, key, slot, &app) {
+            match tpm.reseal_for_loader(tp, &auth, key, slot, &app, p7) {
                 Some(_) => flags |= boot.TPM_KEY_RESEALED
                 None => return update_refused(root, "resealing the machine key for the new boot loader failed")
             }
@@ -302,15 +298,37 @@ fn fw_request(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot: u
     r
 }
 
-/// Secure Boot の dbx の更新（7）：\kura\dbx.upd があれば dbx に足す（boot/src/dbx.tsr）。Handoff.tpm に加える旗を返す
-fn dbx_update(e: &Efi, root: u64, sb: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot: usize) -> u64 {
-    let (a, n) = match read_file(e, root, dbx.DBX_PATH) { Some(x) => x, None => return 0 }
-    serial.puts("KURA-BOOT: dbx update found (\\kura\\dbx.upd, ")
-    serial.dec(n)
-    serial.puts(" bytes)\n")
-    let (f, remove) = dbx.apply(e, a, n, sb, read_file(e, root, LOADER_PATH), t, key, slot)
-    if remove { delete_file(root, dbx.DBX_PATH); }
-    f
+/// Secure Boot の鍵の変数の更新が置いてあるか
+fn sbvar_pending(e: &Efi, root: u64) -> bool {
+    let mut v: usize = 0
+    while v < sbvar.NVAR { if read_file(e, root, sbvar.path(v)).is_some() { return true }; v += 1 }
+    false
+}
+
+/// Secure Boot の鍵の変数の更新（7）：\kura\KEK.upd・db.upd・dbx.upd のうち最初にあるもの 1 つを足す（boot/src/sbvar.tsr。
+/// 封印し直せる置き場は 1 つなので、残りは次の起動に回す）。Handoff.tpm に加える旗を返す
+fn sbvar_update(e: &Efi, root: u64, sb: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot: usize) -> u64 {
+    let mut v: usize = 0
+    while v < sbvar.NVAR {
+        match read_file(e, root, sbvar.path(v)) {
+            Some((a, n)) => {
+                serial.puts("KURA-BOOT: ")
+                serial.puts(sbvar.name(v))
+                serial.puts(" update found (")
+                serial.puts(sbvar.path(v))
+                serial.puts(", ")
+                serial.dec(n)
+                serial.puts(" bytes)\n")
+                let (f, remove) = sbvar.apply(e, v, a, n, sb, read_file(e, root, LOADER_PATH), t, key, slot)
+                if remove { delete_file(root, sbvar.path(v)); }
+                if sbvar_pending(e, root) { serial.puts("KURA-BOOT: the other Secure Boot key variable update(s) are postponed to the next boot\n") }
+                return f
+            }
+            None => {}
+        }
+        v += 1
+    }
+    0
 }
 
 /// ページテーブル用のページを順に配る
@@ -468,17 +486,17 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
                 let mut uf: u64 = 0
                 if ff & boot.TPM_FW_WINDOW_OPENED != 0 {
                     // 窓を開いた起動では、ほかの封印し直し（ブートローダ・dbx の更新）は次の起動に回す（置き場は 2 つだけ）
-                    if read_file(&e, root, UPDATE_SIG).is_some() || read_file(&e, root, dbx.DBX_PATH).is_some() {
-                        serial.puts("KURA-BOOT: boot loader / dbx update postponed to the next boot (the firmware update window was opened in this boot)\n")
+                    if read_file(&e, root, UPDATE_SIG).is_some() || sbvar_pending(&e, root) {
+                        serial.puts("KURA-BOOT: boot loader / Secure Boot key variable update postponed to the next boot (the firmware update window was opened in this boot)\n")
                     }
                 } else {
                 uf = loader_update(&e, root, Some(&mut t), &tkey, slot)
                 // dbx の更新は、ブートローダの更新で封印し直していない起動で（封印し直せる置き場は 1 つだけ）
                 if uf & boot.TPM_KEY_RESEALED == 0 {
                     if tpm.remove_other_seal(&mut t, &auth, slot) { tpm_flags |= boot.TPM_OLD_SEAL_REMOVED }
-                    uf |= dbx_update(&e, root, sb, Some(&mut t), &tkey, slot)
-                } else if read_file(&e, root, dbx.DBX_PATH).is_some() {
-                    serial.puts("KURA-BOOT: dbx update postponed to the next boot (the boot loader update resealed the machine key in this boot)\n")
+                    uf |= sbvar_update(&e, root, sb, Some(&mut t), &tkey, slot)
+                } else if sbvar_pending(&e, root) {
+                    serial.puts("KURA-BOOT: Secure Boot key variable update postponed to the next boot (the boot loader update resealed the machine key in this boot)\n")
                 }
                 }
                 tpm_flags |= uf
@@ -486,7 +504,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
                 // 鍵がない：更新の申込みがあっても封印し直せないので受け付けない
                 let z: [32]u8 = [0; 32]
                 loader_update(&e, root, Some(&mut t), &z, 2);
-                dbx_update(&e, root, sb, Some(&mut t), &z, 2);
+                sbvar_update(&e, root, sb, Some(&mut t), &z, 2);
                 fw_request(&e, root, Some(&mut t), &z, 2);
             }
             if tpm.cap(&mut t) { tpm_flags |= boot.TPM_CAPPED } else { refuse("cannot extend PCR 8 to close the TPM secrets") }
@@ -497,7 +515,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
             serial.puts("KURA-BOOT: no TPM (TCG2 protocol not found); no measured boot, key from \\kura\\machine.key\n")
             let z: [32]u8 = [0; 32]
             loader_update(&e, root, None, &z, 2);
-            dbx_update(&e, root, sb, None, &z, 2);
+            sbvar_update(&e, root, sb, None, &z, 2);
             fw_request(&e, root, None, &z, 2);
         }
     }
