@@ -2049,7 +2049,7 @@ def main():
             KEEP_VARS = False
         ok0 = "KURA-BOOT" in o0 and "Access Denied" not in o0
         ok1 = "sealed to PCR 0, 2, 4, 7, 8 in slot A" in out1 and "KTEST: ALL PASSED" in out1 and attest_ok(out1)
-        ok2 = ("machine key resealed in slot B for the new dbx" in out2 and "dbx updated: 1 boot loader hash(es) revoked" in out2
+        ok2 = ("machine key resealed in slot B for the new dbx" in out2 and "dbx updated: 1 boot loader hash(es) and 0 certificate(s) revoked" in out2
                and "KTEST: ALL PASSED" in out2 and attest_ok(out2) and removed)
         ok3 = ("machine key unsealed from slot B" in out3 and "removed the previous seal of the machine key (slot A)" in out3
                and "dbx update" not in out3 and "KTEST: F-0 PASS" in out3 and "KTEST: ALL PASSED" in out3 and attest_ok(out3))
