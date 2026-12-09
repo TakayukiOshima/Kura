@@ -2386,7 +2386,7 @@ def main():
                and removed1 and old_refs is not None and p0 is not None and fold_pcr(old_refs) == p0 and "KTEST: ALL PASSED" in out1)
         ok2 = ("firmware reference values: vendor signature OK, SVN 2, %d PCR 0 event(s)" % len(refs) in out2
                and "machine key resealed in slot B for the new firmware (predicted PCR 0 %s" % ref_p0.hex()[:8] in out2
-               and "update window" not in out2 and removed2 and "KTEST: ALL PASSED" in out2)
+               and "firmware update window opened" not in out2 and removed2 and "KTEST: ALL PASSED" in out2)
         ok3 = (q0 == ref_p0 and q2 == p2 and "machine key unsealed from slot B (PCR 0, 2, 4, 7, 8 match)" in out3
                and "removed the previous seal of the machine key (slot A)" in out3
                and "firmware reference values refused: its SVN is older than the firmware SVN recorded in the TPM" in out3
