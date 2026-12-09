@@ -1091,7 +1091,7 @@ SIM = {}
 
 def link_sim_reset():
     SIM.clear()
-    SIM.update({"guest": None, "dad": [], "defended": [], "msgs": [], "ra": 0, "declined": False, "renew": 0})
+    SIM.update({"guest": None, "dad": [], "defended": [], "msgs": [], "ra": 0, "declined": False, "renew": 0, "macs": {}})
 
 
 def eui64(mac):
@@ -1191,7 +1191,9 @@ def link_sim():
         if len(f) < 54 or f[12:14] != b"\x86\xdd" or f[6:12] in (SIM_MAC, SLIRP_MAC):
             continue
         smac = f[6:12]
-        SIM["guest"] = smac
+        # ゲストは最も多くのフレームを送った MAC とする（ほかの送り手のフレームが混じることがある：GitHub Actions の 1 コアの試験で見た）
+        SIM["macs"][smac] = SIM["macs"].get(smac, 0) + 1
+        SIM["guest"] = max(SIM["macs"], key=SIM["macs"].get)
         src, dst, nh, p = f[22:38], f[38:54], f[20], f[54:]
         if nh == 58 and len(p) >= 24 and p[0] == 135 and src == b"\0" * 16:
             target = p[8:24]
@@ -1224,7 +1226,7 @@ def link_check():
     return "LINK-CHECK: %s DAD probes for %d address(es) (%d defended), DHCPv6 messages: %s%s" % (
         "FAIL" if missing else "PASS", len(set(dad)), len(SIM["defended"]),
         ", ".join("%s x%d" % (m, msgs.count(m)) for m in dict.fromkeys(msgs)) or "none",
-        "; missing: %s; guest %s, probed %s" % (", ".join(missing), g.hex(), " ".join(dict.fromkeys(dad))) if missing else "")
+        "; missing: %s; guest %s, frames by MAC %s, probed %s" % (", ".join(missing), g.hex(), ", ".join("%s x%d" % (m.hex(), n) for m, n in SIM["macs"].items()), " ".join(dict.fromkeys(dad))) if missing else "")
 
 
 def host_http_test(report):

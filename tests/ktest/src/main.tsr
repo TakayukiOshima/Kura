@@ -516,7 +516,7 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts("KTEST: T-10 IPC round trip (same core, passive server): ")
     io.dec(cyc)
     io.puts(" cycles")
-    if cyc > 1000 { io.puts(" (PR-01 target 1000 cycles is for x86-64 hardware; this run is QEMU TCG emulation)") }
+    if cyc > 1000 { io.puts(" (PR-01 target 1000 cycles is for x86-64 hardware; see the PERF lines)") }
     io.puts("\n")
     result("T-10", good, "20000 Call/ReplyRecv round trips correct")
 
