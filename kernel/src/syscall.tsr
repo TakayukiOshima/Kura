@@ -30,6 +30,22 @@ pub static mut DEBUG_SYSCALLS: bool = true
 /// このコアの番号（GS のコアごとの領域から読む）
 pub fn this_core() -> u64 { smp.this_core() }
 
+/// コアごとに、IA32_FS_BASE に書いてある値（ユーザは FS ベースを変えられない：CR4.FSGSBASE は立てない。変えるのは L_TCB_SET_TLS だけ）
+static mut FS_LOADED: [64]u64 = [0; 64]
+static mut FS_KNOWN: [64]bool = [false; 64]
+
+/// スレッドローカル記憶（FS ベース）を v にする。同じ値なら MSR を書かない
+fn load_fs(ci: u64, v: u64) {
+    let c = (ci & 63) as usize
+    // SAFETY: コアごとの欄を自分だけが読み書きする（ビッグカーネルロックの内側）
+    unsafe {
+        if FS_KNOWN[c] && FS_LOADED[c] == v { return }
+        FS_LOADED[c] = v
+        FS_KNOWN[c] = true
+    }
+    cpu.wrmsr(0xC000_0100, v)
+}
+
 /// カーネルに入った時刻で、現在のスレッドの予算を消費する（7.2）
 fn enter(ci: u64) -> u64 {
     let now = cpu.rdtsc()
@@ -413,7 +429,7 @@ extern "C" fn kura_prepare_return() -> u64 {
                     pcid.load_kernel(ci, unsafe { smp.KERNEL_CR3 })
                     smp.set_cur_vs(0)
                 }
-                apic.set_deadline(sched.next_deadline(ci, now))
+                apic.set_deadline(ci, sched.next_deadline(ci, now))
                 smp.send_kicks()
                 smp.unlock()
                 let t0 = cpu.rdtsc()
@@ -451,12 +467,12 @@ extern "C" fn kura_prepare_return() -> u64 {
         pcid.before_return(ci)
         switch_fpu(ci, tp)
         // スレッドローカル記憶（FS ベース、L_TCB_SET_TLS）
-        cpu.wrmsr(0xC000_0100, t.ctx[18])
+        load_fs(ci, t.ctx[18])
         // Intel CET：このスレッドのシャドースタックと IBT（SR-05）
         cet.load(ci, tp)
         gdt.percpu(ci).current_tcb = phys.va(tp)
         let n2 = cpu.rdtsc()
-        apic.set_deadline(sched.next_deadline(ci, n2))
+        apic.set_deadline(ci, sched.next_deadline(ci, n2))
         c.last_entry = n2
         smp.send_kicks()
         smp.unlock()

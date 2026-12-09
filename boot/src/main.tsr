@@ -482,6 +482,8 @@ fn efi_to_kind(t: u32) -> u64 {
 
 @export
 extern "C" fn efi_main(image: u64, st: u64) -> u64 {
+    // ファームウェアの後、ブートローダが動き始めた時刻（PR-08 の起動時間の起点）
+    let started = rdtsc()
     let e = Efi.new(image, st)
     e.disable_watchdog()
     serial.puts("KURA-BOOT: Kura boot loader (written in Tsurugi), version ")
@@ -772,7 +774,9 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     serial.hex(phys_offset)
     serial.puts(", TSC ")
     serial.dec(h.tsc_hz / 1000000)
-    serial.puts(" MHz\n")
+    serial.puts(" MHz, boot loader started at ")
+    serial.dec(started / (h.tsc_hz / 1000))
+    serial.puts(" ms (TSC)\n")
 
     // ---- 6. ブートサービスの終了（以後 UEFI は呼ばない） ----
     let mut tries = 0

@@ -108,6 +108,18 @@ fn map(frame: u64, va: u64, perm: u64) -> u64 {
     }
 }
 
+/// Frame を別のアドレス空間 vs にマップする（途中の表がなければ作る）
+fn map_in(frame: u64, vs: u64, va: u64, perm: u64) -> u64 {
+    let mut k = 0
+    loop {
+        let e = inv.frame_map(frame, vs, va, perm)
+        if e != kura_abi.E_FAILED_LOOKUP || k > 3 { return e }
+        let pt = new_obj(kura_abi.OBJ_PAGE_TABLE, 0)
+        inv.pt_map(pt, vs, va)
+        k += 1
+    }
+}
+
 fn rd(va: u64) -> u64 {
     // SAFETY: 呼出し元がマップ済みのアドレスだけを渡す
     unsafe { intrinsics.volatile_load(va as *const u64) }
@@ -312,6 +324,10 @@ fn audit_count(kind: u64) -> u64 {
 @export
 extern "C" fn _start(info: u64) -> ! {
     io.puts("KTEST: integration tests start (design 10.3)\n")
+    // PR-08：起動時間（tools/kura.py がブートローダの開始時刻との差を出す。どちらも TSC から）
+    io.puts("KTEST: PERF PR-08 ktest started at ")
+    io.dec(sys.time_ns() / 1_000_000)
+    io.puts(" ms (TSC)\n")
 
     // T-01：渡されていない CPtr への invocation
     let r = sys.call(200, kura_abi.L_UNTYPED_RETYPE, 4, [kura_abi.OBJ_ENDPOINT, 0, 100, 1])
@@ -500,9 +516,11 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts("KTEST: T-10 IPC round trip (same core, passive server): ")
     io.dec(cyc)
     io.puts(" cycles")
-    if cyc > 1000 { io.puts(" (PR-01 target 1000 cycles is for x86-64 hardware; this run is QEMU TCG emulation)") }
+    if cyc > 1000 { io.puts(" (PR-01 target 1000 cycles is for x86-64 hardware; see the PERF lines)") }
     io.puts("\n")
     result("T-10", good, "20000 Call/ReplyRecv round trips correct")
+
+    perf_tests(ep3, cyc)
 
     smp_tests()
 
@@ -2417,4 +2435,173 @@ fn smp_tests() {
         f += 1
     }
     result("S-6", w0 > 0 && ev == kura_abi.OK && er == kura_abi.OK && clean, "destroying a thread running on another core (eviction) leaves no stale writes")
+}
+
+// ---------------- 性能の測定（PR-01〜PR-03） ----------------
+
+/// 別のアドレス空間のパッシブなエコーサーバ（機械語。ktest のコードは別の空間から使えないため）：
+///   mov rbx, rdi; mov r14, rsi; mov r12, r14; xor r13d, r13d; mov eax, SYS_RECV; xor esi, esi; syscall
+/// loop:
+///   add rdx, 1; mov rdi, rbx; mov esi, tag(0, 2, 0); mov r12, r14; xor r13d, r13d; mov eax, SYS_REPLY_RECV; syscall; jmp loop
+/// 受け取った MR0 に 1 を足して返し（長さ 2）、次を待つ。スタックは使わない
+const PERF_CODE_VA: u64 = 0x0000_6400_0000_0000
+const PERF_ROUNDS: u64 = 20000
+
+fn perf_echo_bytes() -> [64]u8 {
+    let code: [43]u8 = [
+        0x48, 0x89, 0xFB,                   // mov rbx, rdi
+        0x49, 0x89, 0xF6,                   // mov r14, rsi
+        0x4D, 0x89, 0xF4,                   // mov r12, r14
+        0x45, 0x31, 0xED,                   // xor r13d, r13d
+        0xB8, 0x04, 0x00, 0x00, 0x00,       // mov eax, 4（SYS_RECV）
+        0x31, 0xF6,                         // xor esi, esi
+        0x0F, 0x05,                         // syscall
+        0x48, 0x83, 0xC2, 0x01,             // loop: add rdx, 1
+        0x48, 0x89, 0xDF,                   // mov rdi, rbx
+        0xBE, 0x02, 0x00, 0x00, 0x00,       // mov esi, 2（tag：ラベル 0、長さ 2）
+        0x4D, 0x89, 0xF4,                   // mov r12, r14
+        0x45, 0x31, 0xED,                   // xor r13d, r13d
+        0xB8, 0x07, 0x00, 0x00,             // mov eax, 7（SYS_REPLY_RECV）の前半
+    ]
+    let mut b: [64]u8 = [0xCC; 64]
+    let mut i: usize = 0
+    while i < 43 { b[i] = code[i]; i += 1 }
+    // mov eax, 7 の残り・syscall・jmp loop（rel8 = -(25 + 2)）
+    b[43] = 0x00
+    b[44] = 0x0F
+    b[45] = 0x05
+    b[46] = 0xEB
+    b[47] = 0xE5
+    b
+}
+
+/// 別のアドレス空間に、PERF_ECHO_CODE のエコーサーバのスレッドを作る（ktest と同じコア・CSpace）。戻り値は TCB
+fn perf_remote_echo(ep: u64, rp: u64) -> u64 {
+    let vs2 = new_obj(kura_abi.OBJ_VSPACE, 0)
+    // コードのページ：自分の空間に書けるようにマップして書き、外してから相手の空間に読取・実行でマップする
+    let code = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(code, PERF_CODE_VA, kura_abi.MAP_RW)
+    let b = perf_echo_bytes()
+    let mut i: u64 = 0
+    while i < 8 {
+        let mut w: u64 = 0
+        let mut k: u64 = 0
+        while k < 8 { w |= (b[(i * 8 + k) as usize] as u64) << (k * 8); k += 1 }
+        wr(PERF_CODE_VA + i * 8, w)
+        i += 1
+    }
+    inv.frame_unmap(code)
+    let e1 = map_in(code, vs2, PERF_CODE_VA, kura_abi.MAP_RX)
+    let ib = new_obj(kura_abi.OBJ_FRAME, 12)
+    let e2 = map_in(ib, vs2, sys.ipc_buffer_va(0), kura_abi.MAP_RW)
+    let t = new_obj(kura_abi.OBJ_TCB, 0)
+    let e3 = inv.tcb_configure(t, 0, sys.ipc_buffer_va(0), CN, vs2, ib)
+    inv.tcb_set_priority(t, server.S_TCB, 100, 100)
+    inv.tcb_set_affinity(t, server.info().core)
+    let e4 = inv.tcb_write_registers5(t, false, PERF_CODE_VA, PERF_CODE_VA + 4096, ep, rp)
+    if e1 != kura_abi.OK || e2 != kura_abi.OK || e3 != kura_abi.OK || e4 != kura_abi.OK {
+        io.puts("KTEST: PERF remote echo setup failed: ")
+        io.puts(kura_abi.error_name(e1))
+        io.puts(" ")
+        io.puts(kura_abi.error_name(e2))
+        io.puts(" ")
+        io.puts(kura_abi.error_name(e3))
+        io.puts(" ")
+        io.puts(kura_abi.error_name(e4))
+        io.puts("\n")
+    }
+    t
+}
+
+fn perf_mismatch(what: &str, k: u64, got: u64, err: u64) {
+    io.puts("KTEST: P-1 ")
+    io.puts(what)
+    io.puts(" round trip ")
+    io.dec(k)
+    io.puts(" got ")
+    io.dec(got)
+    io.puts(" err ")
+    io.puts(kura_abi.error_name(err))
+    io.puts("\n")
+}
+
+/// ns の小数 1 桁（x10 の値を受け取る）
+fn dec1(v10: u64) {
+    io.dec(v10 / 10)
+    io.puts(".")
+    io.dec(v10 % 10)
+}
+
+/// 性能の測定（詳細設計書の性能要件 PR-01〜PR-03）。判定は実機の値が要るので、ここでは値を出すだけ
+/// （tools/kura.py が KVM のときに要件と並べて報告する）。ep3 は T-10 のエコーサーバ（同じ空間、パッシブ）、t10 はその往復のサイクル
+fn perf_tests(ep3: u64, t10: u64) {
+    // PR-01：64 バイトのメッセージ（MR 8 語。4 語を超えるので IPC バッファを通り、fastpath は使わない）の往復
+    let mut k: u64 = 0
+    while k < 4 { sys.crate_ipcbuf_set(4 + k, k); k += 1 }
+    let mut ok = true
+    let c0 = sys.rdtsc()
+    k = 0
+    while k < PERF_ROUNDS {
+        let q = sys.call(ep3, 1, 8, [k, 0, 0, 0])
+        if q.mr(0) != k + 1 && ok { perf_mismatch("64-byte", k, q.mr(0), q.err()); ok = false }
+        k += 1
+    }
+    let ipc64 = (sys.rdtsc() - c0) / PERF_ROUNDS
+    // PR-02：ほぼ空のシステムコール（SYS_DEBUG_TIME：時刻を読んで返すだけ）の往復
+    let c1 = sys.rdtsc()
+    k = 0
+    while k < PERF_ROUNDS * 5 {
+        let _ = sys.time_ns()
+        k += 1
+    }
+    let sysc = (sys.rdtsc() - c1) / (PERF_ROUNDS * 5)
+    // PR-03：アドレス空間の切替えを伴う往復（別の空間のパッシブなエコーサーバ、同じコア）。1 往復 = 切替え 2 回
+    let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let rp = new_obj(kura_abi.OBJ_REPLY, 0)
+    let t = perf_remote_echo(ep, rp)
+    let sc = new_obj(kura_abi.OBJ_SCHED_CONTEXT, 0)
+    inv.sc_configure(sc, sctl(), 10_000_000, 10_000_000)
+    inv.sc_bind(sc, t)
+    inv.tcb_resume(t)
+    let first = sys.call(ep, 1, 1, [41, 0, 0, 0])
+    let ub = sys.call_caps(sc, kura_abi.L_SC_BIND, 1, [1, 0, 0, 0], &[t]).err()
+    let n0 = sys.time_ns()
+    let c2 = sys.rdtsc()
+    k = 0
+    let mut ok3 = first.mr(0) == 42 && ub == kura_abi.OK
+    while k < PERF_ROUNDS {
+        let q = sys.call(ep, 1, 1, [k, 0, 0, 0])
+        if q.mr(0) != k + 1 && ok3 { perf_mismatch("remote", k, q.mr(0), q.err()); ok3 = false }
+        k += 1
+    }
+    let xcyc = (sys.rdtsc() - c2) / PERF_ROUNDS
+    let xns10 = (sys.time_ns() - n0) * 10 / PERF_ROUNDS
+    inv.tcb_suspend(t)
+    io.puts("KTEST: PERF PR-01 IPC round trip, same core: 32-byte message ")
+    io.dec(t10)
+    io.puts(" cycles (fastpath), 64-byte message ")
+    io.dec(ipc64)
+    io.puts(" cycles\n")
+    io.puts("KTEST: PERF PR-02 system call round trip: ")
+    io.dec(sysc)
+    io.puts(" cycles\n")
+    io.puts("KTEST: PERF PR-03 context switch with an address-space switch: ")
+    dec1(xns10 / 2)
+    io.puts(" ns (IPC round trip to another address space ")
+    io.dec(xcyc)
+    io.puts(" cycles = 2 switches)\n")
+    if !(ok && ok3 && first.err() == kura_abi.OK) {
+        io.puts("KTEST: P-1 64-byte ")
+        io.puts(if ok { "ok" } else { "wrong" })
+        io.puts(", remote first ")
+        io.dec(first.mr(0))
+        io.puts(" ")
+        io.puts(kura_abi.error_name(first.err()))
+        io.puts(", unbind ")
+        io.puts(kura_abi.error_name(ub))
+        io.puts(", remote ")
+        io.puts(if ok3 { "ok" } else { "wrong" })
+        io.puts("\n")
+    }
+    result("P-1", ok && ok3 && first.err() == kura_abi.OK, "performance measured (PR-01 IPC, PR-02 system call, PR-03 address-space switch); 20000 round trips each correct")
 }

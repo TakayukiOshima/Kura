@@ -1000,6 +1000,34 @@ def ntp_loop():
         s.sendto(ntp_reply(d, time.time()), a)
 
 
+def perf_report(out):
+    """性能要件（PR-01・02・03・08）の測定値を要件と並べる。判定するのは KVM のときだけ（TCG の値はエミュレーションの速さ）。
+    GitHub Actions の KVM は入れ子の仮想化なので、VM exit を伴う操作は実機より大きく出る"""
+    kvm = os.path.exists("/dev/kvm")
+    lines = []
+
+    def num(pat):
+        m = re.search(pat, out)
+        return int(m.group(1)) if m else None
+
+    def line(req, what, val, unit, limit):
+        if val is None:
+            lines.append("PERF: %s %s: not measured" % (req, what))
+            return
+        verdict = ("meets" if val <= limit else "misses") if kvm else "TCG, reference only"
+        lines.append("PERF: %s %s: %s %s (target %s %s or less; %s)" % (req, what, "{:,}".format(val), unit, "{:,}".format(limit), unit, verdict))
+
+    line("PR-01", "IPC round trip, same core, 64-byte message", num(r"PR-01 IPC round trip.*64-byte message (\d+) cycles"), "cycles", 1000)
+    line("PR-02", "system call round trip", num(r"PR-02 system call round trip: (\d+) cycles"), "cycles", 150)
+    m = re.search(r"PR-03 context switch with an address-space switch: (\d+)\.(\d) ns", out)
+    line("PR-03", "context switch with an address-space switch", int(m.group(1)) if m else None, "ns", 1000)
+    a = num(r"boot loader started at (\d+) ms")
+    b = num(r"PR-08 ktest started at (\d+) ms")
+    line("PR-08", "boot time (boot loader start to ktest start)", b - a if a is not None and b is not None else None, "ms", 1000)
+    lines.append("PERF: measured %s" % ("under KVM" if kvm else "under TCG emulation (no /dev/kvm): the values are not comparable with the targets"))
+    return lines
+
+
 def clock_check(out):
     """FR-26：RTC（古い日付）で起動したゲストの実時間が、NTP でホストの時刻に合わせ直されたか"""
     rtc = re.search(r"kura: wall clock: RTC (\d+)", out)
@@ -1063,7 +1091,7 @@ SIM = {}
 
 def link_sim_reset():
     SIM.clear()
-    SIM.update({"guest": None, "dad": [], "defended": [], "msgs": [], "ra": 0, "declined": False, "renew": 0})
+    SIM.update({"guest": None, "dad": [], "defended": [], "msgs": [], "ra": 0, "declined": False, "renew": 0, "macs": {}})
 
 
 def eui64(mac):
@@ -1163,7 +1191,9 @@ def link_sim():
         if len(f) < 54 or f[12:14] != b"\x86\xdd" or f[6:12] in (SIM_MAC, SLIRP_MAC):
             continue
         smac = f[6:12]
-        SIM["guest"] = smac
+        # ゲストは最も多くのフレームを送った MAC とする（ほかの送り手のフレームが混じることがある：GitHub Actions の 1 コアの試験で見た）
+        SIM["macs"][smac] = SIM["macs"].get(smac, 0) + 1
+        SIM["guest"] = max(SIM["macs"], key=SIM["macs"].get)
         src, dst, nh, p = f[22:38], f[38:54], f[20], f[54:]
         if nh == 58 and len(p) >= 24 and p[0] == 135 and src == b"\0" * 16:
             target = p[8:24]
@@ -1188,11 +1218,15 @@ def link_check():
     ll = (bytes.fromhex("fe80000000000000") + eui64(g)).hex()
     slaac = [t for t in dad if t.startswith(FEC0.hex()) and t not in (DHCP6_DUP.hex(), DHCP6_GOOD.hex())]
     msgs = SIM["msgs"]
-    ok = (ll in dad and (FEC0 + eui64(g)).hex() in slaac and len(set(slaac)) >= 2 and DHCP6_DUP.hex() in dad and DHCP6_GOOD.hex() in dad
-          and "Solicit" in msgs and "Request" in msgs and "Decline" in msgs and SIM["renew"] >= 1)
-    return "LINK-CHECK: %s DAD probes for %d address(es) (%d defended), DHCPv6 messages: %s" % (
-        "PASS" if ok else "FAIL", len(set(dad)), len(SIM["defended"]),
-        ", ".join("%s x%d" % (m, msgs.count(m)) for m in dict.fromkeys(msgs)) or "none")
+    conds = [("link-local DAD", ll in dad), ("EUI-64 SLAAC DAD", (FEC0 + eui64(g)).hex() in slaac),
+             ("regenerated SLAAC DAD", len(set(slaac)) >= 2), ("DHCPv6 duplicate DAD", DHCP6_DUP.hex() in dad),
+             ("DHCPv6 address DAD", DHCP6_GOOD.hex() in dad), ("Solicit", "Solicit" in msgs), ("Request", "Request" in msgs),
+             ("Decline", "Decline" in msgs), ("Renew with IA_NA", SIM["renew"] >= 1)]
+    missing = [n for n, c in conds if not c]
+    return "LINK-CHECK: %s DAD probes for %d address(es) (%d defended), DHCPv6 messages: %s%s" % (
+        "FAIL" if missing else "PASS", len(set(dad)), len(SIM["defended"]),
+        ", ".join("%s x%d" % (m, msgs.count(m)) for m in dict.fromkeys(msgs)) or "none",
+        "; missing: %s; guest %s, frames by MAC %s, probed %s" % (", ".join(missing), g.hex(), ", ".join("%s x%d" % (m.hex(), n) for m, n in SIM["macs"].items()), " ".join(dict.fromkeys(dad))) if missing else "")
 
 
 def host_http_test(report):
@@ -1899,6 +1933,7 @@ def main():
         print(cc)
         lc = link_check()
         print(lc)
+        print("\n".join(perf_report(out)))
         ok = ("CET-CHECK: PASS" in cc and "LINK-CHECK: PASS" in lc and "KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out

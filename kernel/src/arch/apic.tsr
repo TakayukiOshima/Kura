@@ -100,9 +100,25 @@ pub fn deadline_mode() -> bool {
     unsafe { DEADLINE_MODE }
 }
 
-/// TSC の時刻 at にタイマ割込みを1回起こす（0xFFFF... なら止める）
-pub fn set_deadline(at: u64) {
+/// コアごとに、いま設定してあるタイマの時刻（TSC。0 = 未設定か、もう過ぎた）
+static mut ARMED: [64]u64 = [0; 64]
+
+/// コア ci（自分）のタイマを、TSC の時刻 at に割込みが 1 回起きるようにする（0xFFFF... なら要らない）。
+/// ユーザへ戻るたびに呼ばれるので、設定済みの時刻より早める必要がなければ書かない
+/// （TSC デッドラインの MSR の書込みは、仮想マシンでは VM exit になり、IPC の往復の大半を占めていた）。
+/// 設定済みの時刻が at より早いままなら、その時刻に割込みが起き、カーネルが次の時刻を設定し直すだけ（害はない）
+pub fn set_deadline(ci: u64, at: u64) {
+    let c = (ci & 63) as usize
+    // SAFETY: コアごとの欄を自分だけが読み書きする（ビッグカーネルロックの内側か、割込みを止めた自分のコア）
+    let armed = unsafe { ARMED[c] }
+    if armed != 0 && (at == armed || (at > armed && armed > cpu.rdtsc())) { return }
     // SAFETY: 同上
+    unsafe { ARMED[c] = if at == 0xFFFF_FFFF_FFFF_FFFF { 0 } else if at == 0 { 1 } else { at } }
+    program(at)
+}
+
+fn program(at: u64) {
+    // SAFETY: 起動時に一度だけ書かれる
     if unsafe { DEADLINE_MODE } {
         if at == 0xFFFF_FFFF_FFFF_FFFF { cpu.wrmsr(0x6E0, 0) } else { cpu.wrmsr(0x6E0, if at == 0 { 1 } else { at }) }
         return
