@@ -906,10 +906,20 @@ HTTP_PORT = int(os.environ.get("KURA_HTTP_PORT", "18080"))
 ATTEST_PORT = int(os.environ.get("KURA_ATTEST_PORT", "17700"))
 
 
+# リンクの模擬ノード（link_sim）とQEMU の間の UDP のポート（QEMU の dgram ネットデバイス。1 データグラム = 1 Ethernet フレーム）
+LINK_PORT = int(os.environ.get("KURA_LINK_PORT", "17210"))
+
+
 def net_args():
     """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する。
+    NIC・slirp・リンクの模擬ノード（link_sim、UDP の dgram）を QEMU のハブ 0 につなぎ、同じリンクに置く（N-16：DAD と DHCPv6）。
     デバイスはバス 0 の外に置く（SR-03）：virtio-blk は PCIe のルートポートの下、virtio-net はルートポート → スイッチ（上流・下流ポート）の下"""
-    return ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80,hostfwd=tcp:127.0.0.1:%d-:7700" % (HTTP_PORT, ATTEST_PORT),
+    return ["-netdev", "user,id=u0,hostfwd=tcp:127.0.0.1:%d-:80,hostfwd=tcp:127.0.0.1:%d-:7700" % (HTTP_PORT, ATTEST_PORT),
+            "-netdev", "hubport,id=hu,hubid=0,netdev=u0",
+            "-netdev", "dgram,id=sim0,local.type=inet,local.host=127.0.0.1,local.port=%d,remote.type=inet,remote.host=127.0.0.1,remote.port=%d"
+            % (LINK_PORT + 1, LINK_PORT),
+            "-netdev", "hubport,id=hs,hubid=0,netdev=sim0",
+            "-netdev", "hubport,id=n0,hubid=0",
             "-device", "intel-iommu,intremap=on,eim=off",
             "-device", "pcie-root-port,id=rp1,chassis=1,bus=pcie.0,addr=0x10",
             "-device", "pcie-root-port,id=rp2,chassis=2,bus=pcie.0,addr=0x11",
@@ -1001,8 +1011,154 @@ def start_echo_servers():
             d, a = s.recvfrom(65536)
             s.sendto(d, a)
 
-    for f in (tcp_loop, udp_loop, ntp_loop):
+    for f in (tcp_loop, udp_loop, ntp_loop, link_sim):
         threading.Thread(target=f, daemon=True).start()
+
+
+# ---------------- リンクの模擬ノード（N-16：IPv6 の DAD と DHCPv6） ----------------
+SIM_MAC = bytes.fromhex("525600000001")
+SLIRP_MAC = bytes.fromhex("52550a000202")
+SIM_LL = bytes.fromhex("fe80000000000000") + bytes([SIM_MAC[0] ^ 2]) + SIM_MAC[1:3] + b"\xff\xfe" + SIM_MAC[3:]
+FEC0 = bytes.fromhex("fec0000000000000")
+# DHCPv6 で最初に申し出て DAD で守るアドレスと、Decline の後に申し出るアドレス
+DHCP6_DUP = FEC0 + bytes.fromhex("0000000000d00001")
+DHCP6_GOOD = FEC0 + bytes.fromhex("0000000000d00002")
+DNS6 = FEC0 + bytes.fromhex("0000000000000003")
+SIM = {}
+
+
+def link_sim_reset():
+    SIM.clear()
+    SIM.update({"guest": None, "dad": [], "defended": [], "msgs": [], "ra": 0, "declined": False, "renew": 0})
+
+
+def eui64(mac):
+    return bytes([mac[0] ^ 2]) + mac[1:3] + b"\xff\xfe" + mac[3:]
+
+
+def csum(b):
+    if len(b) % 2:
+        b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+
+def ip6_frame(dmac, src, dst, nh, payload, hop=255):
+    ph = src + dst + struct.pack("!IxxxB", len(payload), nh)
+    c = csum(ph + payload)
+    off = 2 if nh == 58 else 6
+    payload = payload[:off] + struct.pack("!H", c or 0xFFFF) + payload[off + 2:]
+    return dmac + SIM_MAC + b"\x86\xdd" + struct.pack("!IHBB", 0x60000000, len(payload), nh, hop) + src + dst + payload
+
+
+def mc_mac(dst):
+    return b"\x33\x33" + dst[12:]
+
+
+def link_sim():
+    """ゲストと同じリンクにいるノード（QEMU のハブ）：
+    - ルータ広告（ルータの寿命 0、M・O フラグ）でゲストに DHCPv6 を使わせる
+    - ゲストの DAD の近隣要請を記録し、ゲストの EUI-64 の SLAAC アドレスと DHCP6_DUP を近隣広告で守る（重複に見せる）
+    - DHCPv6 のサーバ：最初は DHCP6_DUP を、Decline の後は DHCP6_GOOD を申し出る（T1 3 秒・T2 5 秒・推奨 8 秒・有効 12 秒）。DNS は fec0::3"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", LINK_PORT))
+    peer = ("127.0.0.1", LINK_PORT + 1)
+    link_sim_reset()
+    s.settimeout(1.0)
+
+    def send(f):
+        try:
+            s.sendto(f, peer)
+        except OSError:
+            pass
+
+    def ra():
+        body = struct.pack("!BBHBBHII", 134, 0, 0, 64, 0xC0, 0, 0, 0) + bytes([1, 1]) + SIM_MAC
+        SIM["ra"] += 1
+        send(ip6_frame(mc_mac(b"\0" * 15 + b"\1"), SIM_LL, bytes.fromhex("ff020000000000000000000000000001"), 58, body))
+
+    def na(target):
+        body = struct.pack("!BBHI", 136, 0, 0, 0x20000000) + target + bytes([2, 1]) + SIM_MAC
+        send(ip6_frame(mc_mac(b"\0" * 15 + b"\1"), SIM_LL, bytes.fromhex("ff020000000000000000000000000001"), 58, body))
+
+    def dhcp(src_mac, src, msg):
+        typ, xid = msg[0], msg[1:4]
+        opts, q = {}, 4
+        while q + 4 <= len(msg):
+            code, ln = struct.unpack("!HH", msg[q:q + 4])
+            opts.setdefault(code, msg[q + 4:q + 4 + ln])
+            q += 4 + ln
+        names = {1: "Solicit", 3: "Request", 5: "Renew", 6: "Rebind", 9: "Decline", 11: "Information-request"}
+        SIM["msgs"].append(names.get(typ, str(typ)))
+        if 1 not in opts:
+            return
+        opt = lambda c, d: struct.pack("!HH", c, len(d)) + d
+        base = opt(1, opts[1]) + opt(2, b"\0\3\0\1" + SIM_MAC)
+        if typ == 9:
+            SIM["declined"] = True
+            reply = 7, base + opt(13, b"\0\0")
+        elif typ == 11:
+            reply = 7, base + opt(23, DNS6)
+        elif typ in (1, 3, 5, 6) and 3 in opts:
+            iaid = opts[3][:4]
+            addr = DHCP6_GOOD if SIM["declined"] else DHCP6_DUP
+            if typ in (5, 6):
+                SIM["renew"] += 1
+            ia = iaid + struct.pack("!II", 3, 5) + opt(5, addr + struct.pack("!II", 8, 12))
+            reply = (2 if typ == 1 else 7), base + opt(3, ia) + opt(23, DNS6)
+        else:
+            return
+        body = struct.pack("!HHHH", 547, 546, 8 + 4 + len(reply[1]), 0) + bytes([reply[0]]) + xid + reply[1]
+        send(ip6_frame(src_mac, SIM_LL, src, 17, body, hop=64))
+
+    last_ra = 0.0
+    while True:
+        # ゲストを見つけてから 30 秒の間、2 秒ごとにルータ広告を送る（ルータ要請にはすぐ答える）
+        if SIM["guest"] is not None and time.time() - last_ra > 2 and SIM["ra"] < 15:
+            last_ra = time.time()
+            ra()
+        try:
+            f, _ = s.recvfrom(2048)
+        except socket.timeout:
+            continue
+        except OSError:
+            return
+        if len(f) < 54 or f[12:14] != b"\x86\xdd" or f[6:12] in (SIM_MAC, SLIRP_MAC):
+            continue
+        smac = f[6:12]
+        SIM["guest"] = smac
+        src, dst, nh, p = f[22:38], f[38:54], f[20], f[54:]
+        if nh == 58 and len(p) >= 24 and p[0] == 135 and src == b"\0" * 16:
+            target = p[8:24]
+            SIM["dad"].append(target.hex())
+            if target == FEC0 + eui64(smac) or target == DHCP6_DUP:
+                SIM["defended"].append(target.hex())
+                na(target)
+        elif nh == 58 and len(p) >= 8 and p[0] == 133:
+            last_ra = time.time()
+            ra()
+        elif nh == 17 and len(p) >= 12 and struct.unpack("!H", p[2:4])[0] == 547:
+            dhcp(smac, src, p[8:])
+
+
+def link_check():
+    """N-16 のホスト側の確かめ：リンクローカル・SLAAC（守った EUI-64 と作り直したもの）・DHCPv6（守ったものと次のもの）の DAD の
+    近隣要請を見て、Solicit・Request・Decline・Renew が来た"""
+    g = SIM.get("guest")
+    if g is None:
+        return "LINK-CHECK: FAIL no frame from the guest reached the link"
+    dad = SIM["dad"]
+    ll = (bytes.fromhex("fe80000000000000") + eui64(g)).hex()
+    slaac = [t for t in dad if t.startswith(FEC0.hex()) and t not in (DHCP6_DUP.hex(), DHCP6_GOOD.hex())]
+    msgs = SIM["msgs"]
+    ok = (ll in dad and (FEC0 + eui64(g)).hex() in slaac and len(set(slaac)) >= 2 and DHCP6_DUP.hex() in dad and DHCP6_GOOD.hex() in dad
+          and "Solicit" in msgs and "Request" in msgs and "Decline" in msgs and SIM["renew"] >= 1)
+    return "LINK-CHECK: %s DAD probes for %d address(es) (%d defended), DHCPv6 messages: %s" % (
+        "PASS" if ok else "FAIL", len(set(dad)), len(SIM["defended"]),
+        ", ".join("%s x%d" % (m, msgs.count(m)) for m in dict.fromkeys(msgs)) or "none")
 
 
 def host_http_test(report):
@@ -1183,6 +1339,7 @@ def qemu(timeout=120, extra=(), mem="512", smp=None):
         cmd[cmd.index(machine)] = machine + ",kernel-irqchip=split"
         cmd[1:1] = ["-enable-kvm"]
     start_echo_servers()
+    link_sim_reset()
     start = time.time()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     import threading
@@ -1655,7 +1812,9 @@ def main():
         print(ic)
         cc = cet_check()
         print(cc)
-        ok = ("CET-CHECK: PASS" in cc and "KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
+        lc = link_check()
+        print(lc)
+        ok = ("CET-CHECK: PASS" in cc and "LINK-CHECK: PASS" in lc and "KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
               and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and attest_ok(out) and ring_check(out, "httpd-linux") and msi_check(out)

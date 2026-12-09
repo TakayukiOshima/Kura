@@ -1,8 +1,14 @@
-//! IPv6（RFC 8200）と近隣探索（RFC 4861）・アドレスの自動設定（SLAAC、RFC 4862）。
+//! IPv6（RFC 8200）と近隣探索（RFC 4861）・アドレスの自動設定（SLAAC、RFC 4862）・重複アドレス検出（DAD）。
 //! - リンクローカルアドレスは MAC から作る修正 EUI-64（fe80::/64）。ルータ要請（RS）を送り、ルータ広告（RA）の
-//!   接頭辞情報（A フラグ、長さ 64）からグローバルアドレスを作る。RA の MTU とルータ（既定の経路）も使う
+//!   接頭辞情報（A フラグ、長さ 64）からグローバルアドレスを作る。RA の MTU とルータ（既定の経路）も使う。
+//!   RA の M・O フラグは dhcp6（DHCPv6）が見る。DHCPv6 で得たアドレスも持つ（アドレスは 3 つ：リンクローカル・SLAAC・DHCPv6）
+//! - どのアドレスも、使う前に DAD を行う（RFC 4862 5.4）：仮（tentative）の間は送信元に使わず、宛先としても受け取らず、
+//!   送信元 :: の近隣要請（NS）を要請ノードマルチキャストへ送る（nonce のオプション付き、RFC 7527。自分の NS が返ってきても重複としない）。
+//!   1 秒の間に、同じアドレスへの他の DAD の NS（送信元 ::）か、そのアドレスの近隣広告（NA）が来たら重複。
+//!   リンクローカルが重複なら IPv6 を止める（MAC から作るアドレスが重なっている）。SLAAC のアドレスが重複なら、インタフェース ID を
+//!   接頭辞・MAC・秘密の値・試行の回数から作り直して（RFC 7217 の方式）3 回まで試す。DHCPv6 のアドレスが重複なら dhcp6 が Decline を送る
 //! - 近隣要請（NS）と近隣広告（NA）でアドレスを解決する（キャッシュ 16 件。解決を待つフレームは 4 つまで、2 秒で捨てる）。
-//!   自分のアドレスへの NS には NA で答える。重複アドレス検出（DAD）は省く（試験の環境は QEMU のユーザネットワーク）
+//!   自分のアドレスへの NS には NA で答える
 //! - 拡張ヘッダ：ホップバイホップ・宛先オプション・経路（残りのセグメントが 0 のもの）を読み飛ばす。断片ヘッダは呼出し側に返す
 //! - 宛先が自分のアドレスか ::1 のフレームは NIC を通さずに折り返す
 //! ICMPv6 のエコー・UDP・TCP は呼出し側（main）が処理する。送信の作業フレームでは上位の層は 54 バイト目（ipx.L4_6）から
@@ -16,11 +22,38 @@ const L4: usize = 54
 const ETH_V6: u64 = 0x86DD
 const LL_PREFIX: u64 = 0xFE80_0000_0000_0000
 
+/// アドレスの欄：リンクローカル・SLAAC のグローバル・DHCPv6
+pub const A_LL: usize = 0
+pub const A_SLAAC: usize = 1
+pub const A_DHCP: usize = 2
+const NA_: usize = 3
+/// アドレスの状態
+pub const S_NONE: u64 = 0
+pub const S_TENTATIVE: u64 = 1
+pub const S_PREFERRED: u64 = 2
+pub const S_DUPLICATE: u64 = 3
+/// DAD の NS の数と待ち時間（RFC 4862 の DupAddrDetectTransmits・RFC 4861 の RetransTimer）
+const DAD_TRANSMITS: u64 = 1
+const RETRANS: u64 = 1_000_000_000
+/// SLAAC のインタフェース ID を作り直す回数（RFC 7217 の IDGEN_RETRIES）
+const IDGEN_RETRIES: u64 = 3
+
+/// MAC から作ったインタフェース ID（修正 EUI-64）
 static mut IID: u64 = 0
-static mut HAVE_LL: bool = false
-static mut GH: u64 = 0
-static mut GL: u64 = 0
-static mut HAVE_G: bool = false
+static mut AH: [3]u64 = [0; 3]
+static mut AL: [3]u64 = [0; 3]
+static mut AST: [3]u64 = [0; 3]
+static mut DAD_LEFT: [3]u64 = [0; 3]
+static mut DAD_NEXT: [3]u64 = [0; 3]
+static mut NONCE: [3]u64 = [0; 3]
+/// SLAAC のインタフェース ID を作り直した回数（今の接頭辞で）
+static mut REGEN: u64 = 0
+/// RFC 7217 の秘密の値（起動ごとに乱数から）
+static mut SECRET: u64 = 0
+/// 統計：送った DAD の NS・見つけた重複・作り直した SLAAC のインタフェース ID
+pub static mut DAD_SENT: u64 = 0
+pub static mut DAD_DUPS: u64 = 0
+pub static mut REGENS: u64 = 0
 /// グローバルの接頭辞がリンク上にあるか（RA の L フラグ）
 static mut ONLINK: bool = false
 static mut MTU: u64 = 1500
@@ -29,22 +62,53 @@ static mut RTR: u64 = 0
 static mut RS_TRIES: u64 = 0
 static mut RS_NEXT: u64 = 0
 pub static mut RA_SEEN: u64 = 0
+/// これまでに受け取った RA の M（0x80、アドレスは DHCPv6 で）・O（0x40、その他の設定は DHCPv6 で）フラグ
+pub static mut RA_FLAGS: u64 = 0
 
 // SAFETY: ネットワークサーバは単一スレッド（この module の static mut はすべて同じ）
 pub fn mtu() -> u64 { unsafe { MTU } }
 
-/// 状態（kura_abi.NET_V6_*）と、グローバルアドレス（なければリンクローカル）
-pub fn status() -> (u64, u64, u64) {
+/// アドレスの欄 i の状態とアドレス
+pub fn addr(i: usize) -> (u64, u64, u64) {
     // SAFETY: 同上
-    unsafe {
-        let f = (if HAVE_LL { 1 } else { 0 }) | (if HAVE_G { 2 } else { 0 })
-        if HAVE_G { (f, GH, GL) } else if HAVE_LL { (f, LL_PREFIX, IID) } else { (0, 0, 0) }
-    }
+    unsafe { (AST[i % NA_], AH[i % NA_], AL[i % NA_]) }
 }
 
-pub fn is_mine(h: u64, l: u64) -> bool {
+fn pref(i: usize) -> bool { addr(i).0 == S_PREFERRED }
+
+/// MAC から作ったインタフェース ID
+pub fn eui64_iid() -> u64 {
     // SAFETY: 同上
-    unsafe { (HAVE_LL && h == LL_PREFIX && l == IID) || (HAVE_G && h == GH && l == GL) }
+    unsafe { IID }
+}
+
+/// 状態（kura_abi.NET_V6_*）と、グローバルアドレス（SLAAC、なければ DHCPv6、なければリンクローカル）
+pub fn status() -> (u64, u64, u64) {
+    let f = (if pref(A_LL) { 1 } else { 0 }) | (if pref(A_SLAAC) || pref(A_DHCP) { 2 } else { 0 })
+    let (_, h, l) = if pref(A_SLAAC) { addr(A_SLAAC) } else if pref(A_DHCP) { addr(A_DHCP) } else if pref(A_LL) { addr(A_LL) } else { (0, 0, 0) }
+    (f, h, l)
+}
+
+/// 自分のアドレス（DAD の済んだもの）か
+pub fn is_mine(h: u64, l: u64) -> bool {
+    let mut i: usize = 0
+    while i < NA_ {
+        let (st, ah, al) = addr(i)
+        if st == S_PREFERRED && ah == h && al == l { return true }
+        i += 1
+    }
+    false
+}
+
+/// 仮か使用中のアドレスの欄（なければ NA_）
+fn slot_of(h: u64, l: u64) -> usize {
+    let mut i: usize = 0
+    while i < NA_ {
+        let (st, ah, al) = addr(i)
+        if (st == S_TENTATIVE || st == S_PREFERRED) && ah == h && al == l { return i }
+        i += 1
+    }
+    NA_
 }
 
 fn is_ll(h: u64) -> bool { (h >> 54) == (0xFE80 >> 6) }
@@ -54,43 +118,166 @@ fn is_loop(h: u64, l: u64) -> bool { h == 0 && l == 1 }
 /// 宛先へ送るときの自分のアドレス（使えるものがなければ (0, 0)）
 pub fn source_for(h: u64, l: u64) -> (u64, u64) {
     if is_loop(h, l) { return (0, 1) }
-    // SAFETY: 同上
-    unsafe {
-        if !HAVE_LL { return (0, 0) }
-        if is_ll(h) || (is_mc(h) && ((h >> 48) & 0xF) <= 2) { return (LL_PREFIX, IID) }
-        if HAVE_G { return (GH, GL) }
-        if is_mine(h, l) { return (h, l) }
-    }
+    if !pref(A_LL) { return (0, 0) }
+    if is_ll(h) || (is_mc(h) && ((h >> 48) & 0xF) <= 2) { let (_, ah, al) = addr(A_LL); return (ah, al) }
+    if pref(A_SLAAC) { let (_, ah, al) = addr(A_SLAAC); return (ah, al) }
+    if pref(A_DHCP) { let (_, ah, al) = addr(A_DHCP); return (ah, al) }
+    if is_mine(h, l) { return (h, l) }
     (0, 0)
 }
 
-/// NIC が使えるようになった：リンクローカルアドレスを作り、ルータ要請を始める
+fn mix(x0: u64) -> u64 {
+    let mut x = x0
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    x ^ (x >> 31)
+}
+
+/// RFC 7217 の方式のインタフェース ID：F(接頭辞, MAC, 試行の回数, 秘密の値)。0 と予約された範囲（RFC 5453）は避ける
+fn stable_iid(prefix: u64, n: u64) -> u64 {
+    // SAFETY: 同上
+    let mut v = mix(prefix ^ mix(ifc.mac() ^ mix(n ^ unsafe { SECRET })))
+    if v == 0 || (v >> 8) == 0xFDFF_FFFF_FFFF_FF { v ^= 0x0100_0000_0000_0000 }
+    v
+}
+
+/// 欄 i のアドレスを仮にして DAD を始める（delay 後に最初の NS）
+fn begin_dad(i: usize, h: u64, l: u64, now: u64, delay: u64) {
+    // SAFETY: 同上
+    unsafe {
+        AH[i] = h
+        AL[i] = l
+        AST[i] = S_TENTATIVE
+        DAD_LEFT[i] = DAD_TRANSMITS
+        DAD_NEXT[i] = now + delay
+        NONCE[i] = mix(sys.rdtsc() ^ SECRET ^ l) & 0xFFFF_FFFF_FFFF
+        if NONCE[i] == 0 { NONCE[i] = 1 }
+    }
+}
+
+/// DHCPv6 で得たアドレスを仮にして DAD を始める（dhcp6 が使う）
+pub fn set_dhcp_addr(h: u64, l: u64, now: u64) { begin_dad(A_DHCP, h, l, now, 0) }
+
+/// DHCPv6 のアドレスを捨てる
+pub fn clear_dhcp_addr() {
+    // SAFETY: 同上
+    unsafe { AST[A_DHCP] = S_NONE }
+}
+
+fn print_addr(i: usize) {
+    let (_, h, l) = addr(i)
+    pkt.print_ip6(h, l)
+}
+
+/// 欄 i のアドレスが重複していた
+fn duplicate(i: usize, now: u64) {
+    // SAFETY: 同上
+    unsafe {
+        AST[i] = S_DUPLICATE
+        DAD_DUPS += 1
+    }
+    io.puts("net: IPv6 duplicate address detected (DAD): ")
+    print_addr(i)
+    if i == A_LL {
+        // MAC から作ったアドレスが重なっている：このインタフェースの IPv6 を止める（RFC 4862 5.4.5）
+        // SAFETY: 同上
+        unsafe { AST[A_SLAAC] = S_NONE; AST[A_DHCP] = S_NONE }
+        io.puts("; IPv6 disabled on this interface\n")
+        return
+    }
+    if i == A_SLAAC {
+        // SAFETY: 同上
+        let n = unsafe { REGEN }
+        if n < IDGEN_RETRIES {
+            let (_, h, _) = addr(i)
+            let l = stable_iid(h, n + 1)
+            // SAFETY: 同上
+            unsafe { REGEN = n + 1; REGENS += 1 }
+            io.puts("; trying ")
+            pkt.print_ip6(h, l)
+            io.puts("\n")
+            begin_dad(i, h, l, now, 0)
+            return
+        }
+        io.puts("; no SLAAC address\n")
+        return
+    }
+    io.puts("; the DHCPv6 client declines it\n")
+}
+
+/// 欄 i のアドレスの DAD が済んだ
+fn preferred(i: usize, now: u64) {
+    // SAFETY: 同上
+    unsafe { AST[i] = S_PREFERRED }
+    if i == A_LL {
+        // ルータ要請を始める（送信元はこのリンクローカルアドレス）
+        // SAFETY: 同上
+        unsafe { RS_TRIES = 0; RS_NEXT = now }
+        return
+    }
+    io.puts("net: IPv6 address ")
+    print_addr(i)
+    io.puts(if i == A_SLAAC { " (SLAAC" } else { " (DHCPv6" })
+    io.puts(", DAD done), link-local ")
+    print_addr(A_LL)
+    io.puts("\n")
+}
+
+/// NIC が使えるようになった：リンクローカルアドレスを作って DAD を始める（済めばルータ要請）。
+/// 同じ MAC のまま NIC がやり直したときは、済んだアドレスをそのまま使う
 pub fn start(now: u64) {
     let m = ifc.mac()
     // 修正 EUI-64：MAC の上位 3 バイト（U/L ビットを反転）・ff:fe・下位 3 バイト
     let hi = ((m >> 24) & 0xFF_FFFF) ^ 0x02_0000
+    let iid = (hi << 40) | (0xFFFEu64 << 24) | (m & 0xFF_FFFF)
     // SAFETY: 同上
     unsafe {
-        IID = (hi << 40) | (0xFFFEu64 << 24) | (m & 0xFF_FFFF)
-        HAVE_LL = true
-        RS_TRIES = 0
-        RS_NEXT = now
+        if AST[A_LL] == S_PREFERRED && IID == iid { return }
+        if SECRET == 0 { SECRET = mix(sys.rdtsc() ^ m) | 1 }
+        IID = iid
+        AST[A_SLAAC] = S_NONE
+        AST[A_DHCP] = S_NONE
+        REGEN = 0
+        RA_FLAGS = 0
+        RS_TRIES = 4
+        // 最初の NS は 0〜200 ms 待ってから（同時に起動した機械と重ならないように。RFC 4862 5.4.2）
+        begin_dad(A_LL, LL_PREFIX, iid, now, (sys.rdtsc() >> 4) % 200_000_000)
     }
 }
 
-/// ルータ要請の再送（1 秒ごとに 4 回まで）。次に呼んでほしい時刻（0 ならなし）
+/// DAD とルータ要請の再送（1 秒ごとに 4 回まで）。次に呼んでほしい時刻（0 ならなし）
 pub fn timer(now: u64) -> u64 {
     expire(now)
+    let mut next: u64 = 0
+    let mut i: usize = 0
+    while i < NA_ {
+        // SAFETY: 同上
+        let (st, left, at) = unsafe { (AST[i], DAD_LEFT[i], DAD_NEXT[i]) }
+        if st == S_TENTATIVE {
+            if now >= at {
+                if left > 0 {
+                    send_dad_ns(i)
+                    // SAFETY: 同上
+                    unsafe { DAD_LEFT[i] = left - 1; DAD_NEXT[i] = now + RETRANS }
+                } else { preferred(i, now) }
+            }
+            // SAFETY: 同上
+            let t = unsafe { DAD_NEXT[i] }
+            if addr(i).0 == S_TENTATIVE && (next == 0 || t < next) { next = t }
+        }
+        i += 1
+    }
     // SAFETY: 同上
     unsafe {
-        if !HAVE_LL || HAVE_G || RS_TRIES >= 4 { return 0 }
-        if now < RS_NEXT { return RS_NEXT }
+        if !pref(A_LL) || AST[A_SLAAC] != S_NONE || RS_TRIES >= 4 { return next }
+        if now < RS_NEXT { return if next != 0 && next < RS_NEXT { next } else { RS_NEXT } }
         RS_TRIES += 1
         RS_NEXT = now + 1_000_000_000
     }
     send_rs()
     // SAFETY: 同上
-    unsafe { RS_NEXT }
+    let t = unsafe { RS_NEXT }
+    if next != 0 && next < t { next } else { t }
 }
 
 // ---------------- 近隣キャッシュ ----------------
@@ -208,7 +395,7 @@ fn send_hl(sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, len: usize, hl: u64) 
     // 次の転送先：リンクローカルかリンク上の接頭辞ならそのもの、それ以外は既定のルータ
     // SAFETY: 同上
     let (hh, hl2) = unsafe {
-        if is_ll(dh) || (ONLINK && HAVE_G && dh == GH) { (dh, dl) } else if RTR != 0 { (LL_PREFIX, RTR) } else { (0, 0) }
+        if is_ll(dh) || (ONLINK && AST[A_SLAAC] == S_PREFERRED && dh == AH[A_SLAAC]) { (dh, dl) } else if RTR != 0 { (LL_PREFIX, RTR) } else { (0, 0) }
     }
     if hh == 0 && hl2 == 0 {
         // SAFETY: 同上
@@ -268,10 +455,28 @@ fn send_ns(h: u64, l: u64) {
     icmp6_out(sh, sl, 0xFF02_0000_0000_0000, 0x0000_0001_FF00_0000 | (l & 0xFF_FFFF), 32, 255)
 }
 
+/// DAD の近隣要請：送信元 ::・宛先は欄 i のアドレスの要請ノードマルチキャスト。送信元のリンク層アドレスは付けず（:: なので）、nonce を付ける
+fn send_dad_ns(i: usize) {
+    let (_, h, l) = addr(i)
+    // SAFETY: 同上
+    let nonce = unsafe { NONCE[i] }
+    let o = ifc.out()
+    pkt.put8(o, L4, 135)
+    pkt.put8(o, L4 + 1, 0)
+    pkt.put32(o, L4 + 4, 0)
+    put_addr(o, L4 + 8, h, l)
+    pkt.put8(o, L4 + 24, 14)
+    pkt.put8(o, L4 + 25, 1)
+    pkt.put16(o, L4 + 26, nonce >> 32)
+    pkt.put32(o, L4 + 28, nonce & 0xFFFF_FFFF)
+    // SAFETY: 同上
+    unsafe { DAD_SENT += 1 }
+    icmp6_out(0, 0, 0xFF02_0000_0000_0000, 0x0000_0001_FF00_0000 | (l & 0xFF_FFFF), 32, 255)
+}
+
 /// ルータ要請（全ルータ ff02::2 へ）
 fn send_rs() {
-    // SAFETY: 同上
-    let iid = unsafe { IID }
+    let (_, lh, ll) = addr(A_LL)
     let o = ifc.out()
     pkt.put8(o, L4, 133)
     pkt.put8(o, L4 + 1, 0)
@@ -279,7 +484,7 @@ fn send_rs() {
     pkt.put8(o, L4 + 8, 1)
     pkt.put8(o, L4 + 9, 1)
     pkt.put_mac(o, L4 + 10, ifc.mac())
-    icmp6_out(LL_PREFIX, iid, 0xFF02_0000_0000_0000, 2, 16, 255)
+    icmp6_out(lh, ll, 0xFF02_0000_0000_0000, 2, 16, 255)
 }
 
 /// 近隣広告（target について、宛先 (dh, dl) へ。solicited なら S フラグ）
@@ -318,22 +523,26 @@ pub struct In {
 
 fn nothing() -> In { In { proto: 0, off: 0, len: 0, sh: 0, sl: 0, dh: 0, dl: 0, frag: false, fid: 0, foff: 0, fmore: false } }
 
-/// 自分が受け取る宛先か（自分のアドレス、全ノード、自分の要請ノードマルチキャスト）
+/// 自分が受け取る宛先か（自分のアドレス、全ノード、仮か使用中のアドレスの要請ノードマルチキャスト）
 fn accept_dst(h: u64, l: u64) -> bool {
     if is_mine(h, l) || is_loop(h, l) { return true }
     if h == 0xFF02_0000_0000_0000 && l == 1 { return true }
-    // SAFETY: 同上
-    let iid = unsafe { IID }
-    // SAFETY: 同上
-    let gl = unsafe { GL }
-    h == 0xFF02_0000_0000_0000 && (l >> 24) == 0x0000_0001_FF && ((l & 0xFF_FFFF) == (iid & 0xFF_FFFF) || (l & 0xFF_FFFF) == (gl & 0xFF_FFFF))
+    if h != 0xFF02_0000_0000_0000 || (l >> 24) != 0x0000_0001_FF { return false }
+    let mut i: usize = 0
+    while i < NA_ {
+        let (st, _, al) = addr(i)
+        if (st == S_TENTATIVE || st == S_PREFERRED) && (al & 0xFF_FFFF) == (l & 0xFF_FFFF) { return true }
+        i += 1
+    }
+    false
 }
 
 /// フレーム f（n バイト、Ethernet の種類は IPv6）を処理する
 pub fn input(f: &[1536]u8, n: usize, now: u64) -> In {
     let none = nothing()
     // SAFETY: 同上
-    if n < L4 || f[L3] >> 4 != 6 || !unsafe { HAVE_LL } { return none }
+    let ll = unsafe { AST[A_LL] }
+    if n < L4 || f[L3] >> 4 != 6 || (ll != S_TENTATIVE && ll != S_PREFERRED) { return none }
     let plen = pkt.get16(f, L3 + 4) as usize
     if L4 + plen > n { return none }
     let sh = get_h(f, L3 + 8)
@@ -404,6 +613,18 @@ fn opt_mac(f: &[1536]u8, from: usize, end: usize, typ: u64) -> u64 {
     0
 }
 
+/// オプション（[from, end)）の nonce（RFC 7527、6 バイト。なければ 0）
+fn opt_nonce(f: &[1536]u8, from: usize, end: usize) -> u64 {
+    let mut q = from
+    while q + 8 <= end {
+        let ol = f[q + 1] as usize * 8
+        if ol == 0 || q + ol > end { return 0 }
+        if f[q] == 14 && ol == 8 { return (pkt.get16(f, q + 2) << 32) | pkt.get32(f, q + 4) }
+        q += ol
+    }
+    0
+}
+
 fn nd_input(f: &[1536]u8, p: usize, len: usize, sh: u64, sl: u64, dh: u64, dl: u64, now: u64) {
     let typ = f[p] as u64
     let end = p + len
@@ -413,6 +634,8 @@ fn nd_input(f: &[1536]u8, p: usize, len: usize, sh: u64, sl: u64, dh: u64, dl: u
         // SAFETY: 同上
         unsafe { RA_SEEN += 1 }
         let life = pkt.get16(f, p + 6)
+        // SAFETY: 同上
+        unsafe { RA_FLAGS |= (f[p + 5] as u64) & 0xC0 }
         let smac = opt_mac(f, p + 16, end, 1)
         if smac != 0 { nb_learn(sh, sl, smac) }
         // SAFETY: 同上
@@ -434,19 +657,13 @@ fn nd_input(f: &[1536]u8, p: usize, len: usize, sh: u64, sl: u64, dh: u64, dl: u
                 let ph = get_h(f, q + 16)
                 if plen == 64 && fl & 0x40 != 0 && valid != 0 && !is_ll(ph) && !is_mc(ph) {
                     // SAFETY: 同上
-                    unsafe {
-                        let first = !HAVE_G || GH != ph
-                        GH = ph
-                        GL = IID
-                        HAVE_G = true
-                        ONLINK = fl & 0x80 != 0
-                        if first {
-                            io.puts("net: IPv6 address ")
-                            pkt.print_ip6(GH, GL)
-                            io.puts(" (SLAAC), link-local ")
-                            pkt.print_ip6(LL_PREFIX, IID)
-                            io.puts("\n")
-                        }
+                    unsafe { ONLINK = fl & 0x80 != 0 }
+                    // 新しい接頭辞なら、MAC から作ったインタフェース ID で DAD を始める（同じ接頭辞の RA が続いてもやり直さない）
+                    let (st, gh, _) = addr(A_SLAAC)
+                    if pref(A_LL) && (st == S_NONE || gh != ph) {
+                        // SAFETY: 同上
+                        unsafe { REGEN = 0 }
+                        begin_dad(A_SLAAC, ph, eui64_iid(), now, 0)
                     }
                 }
             }
@@ -455,11 +672,18 @@ fn nd_input(f: &[1536]u8, p: usize, len: usize, sh: u64, sl: u64, dh: u64, dl: u
         return
     }
     if typ == 135 && len >= 24 {
-        // 近隣要請：自分のアドレスなら答える
+        // 近隣要請：自分のアドレスなら答える。仮のアドレスへの他の DAD の NS（送信元 ::）は重複の印
         let th = get_h(f, p + 8)
         let tl = get_l(f, p + 8)
-        if !is_mine(th, tl) { return }
+        let k = slot_of(th, tl)
+        if k == NA_ { return }
         let unspec = sh == 0 && sl == 0
+        if addr(k).0 == S_TENTATIVE {
+            // 自分の NS が返ってきたもの（nonce が同じ）は数えない
+            // SAFETY: 同上
+            if unspec && opt_nonce(f, p + 24, end) != unsafe { NONCE[k] } { duplicate(k, now) }
+            return
+        }
         if !unspec {
             let smac = opt_mac(f, p + 24, end, 1)
             if smac != 0 { nb_learn(sh, sl, smac) }
@@ -470,9 +694,14 @@ fn nd_input(f: &[1536]u8, p: usize, len: usize, sh: u64, sl: u64, dh: u64, dl: u
         return
     }
     if typ == 136 && len >= 24 {
-        // 近隣広告
+        // 近隣広告。仮のアドレスについての NA は重複の印
         let th = get_h(f, p + 8)
         let tl = get_l(f, p + 8)
+        let k = slot_of(th, tl)
+        if k != NA_ {
+            if addr(k).0 == S_TENTATIVE && pkt.get_mac(f, 6) != ifc.mac() { duplicate(k, now) }
+            return
+        }
         let tmac = opt_mac(f, p + 24, end, 2)
         let m = if tmac != 0 { tmac } else { pkt.get_mac(f, 6) }
         nb_learn(th, tl, m)

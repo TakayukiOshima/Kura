@@ -1893,7 +1893,50 @@ fn net_ip_tests() {
     let (ra3, _, fo3) = tcp_stats(3)
     result("N-13", sent13 && got13 == 6000 && same13 && sp13 == a.mr(2) && fo3 - fo2 >= 5 && ra3 > ra2,
         "6000-byte UDP datagram over IPv6: fragment headers on send, reassembled on receive")
+    // N-16：重複アドレス検出（DAD）と DHCPv6。リンクにはホストの模擬ノード（tools/kura.py の link_sim）がいて、
+    // ゲストの EUI-64 の SLAAC アドレスと、DHCPv6 で最初に申し出たアドレス（fec0::d0:1）を DAD の NA で守る。
+    // ゲストは SLAAC のインタフェース ID を作り直し、DHCPv6 では Decline を送って別のアドレス（fec0::d0:2）を得て、T1 で Renew する
+    let t16 = sys.time_ns()
+    let mut dh = q6(kura_abi.NET_V6_Q_DHCP)
+    let mut ds = q6(kura_abi.NET_V6_Q_DHCP_STATS)
+    while (dh.mr(1) & 1 == 0 || ds.mr(1) == 0) && sys.time_ns() - t16 < 30_000_000_000 {
+        busy_ns(50_000_000)
+        dh = q6(kura_abi.NET_V6_Q_DHCP)
+        ds = q6(kura_abi.NET_V6_Q_DHCP_STATS)
+    }
+    let dad = q6(kura_abi.NET_V6_Q_DAD)
+    let dns = q6(kura_abi.NET_V6_Q_DNS)
+    let g16 = q6(0)
+    io.puts("KTEST: N-16 DAD: ")
+    io.dec(dad.mr(1))
+    io.puts(" probe(s), ")
+    io.dec(dad.mr(2))
+    io.puts(" duplicate(s), SLAAC address ")
+    io.hex(g16.mr(2))
+    io.puts(":")
+    io.hex(g16.mr(3))
+    io.puts(" (EUI-64 ")
+    io.hex(ds.mr(3))
+    io.puts("); DHCPv6 address ")
+    io.hex(dh.mr(2))
+    io.puts(":")
+    io.hex(dh.mr(3))
+    io.puts(", DNS ")
+    io.hex(dns.mr(3))
+    io.puts(", ")
+    io.dec(ds.mr(2))
+    io.puts(" decline(s), ")
+    io.dec(ds.mr(1))
+    io.puts(" renewal(s)\n")
+    let slaac_ok = g16.mr(2) == 0xFEC0_0000_0000_0000 && g16.mr(3) != ds.mr(3) && g16.mr(3) != 0 && dad.mr(3) >= 1
+    let dhcp_ok = dh.mr(1) & 3 == 3 && dh.mr(2) == 0xFEC0_0000_0000_0000 && dh.mr(3) == 0xD0_0002 && ds.mr(2) >= 1 && ds.mr(1) >= 1
+    let dns_ok = dns.mr(1) == 1 && dns.mr(2) == 0xFEC0_0000_0000_0000 && dns.mr(3) == 3
+    result("N-16", dad.mr(1) >= 5 && dad.mr(2) >= 2 && slaac_ok && dhcp_ok && dns_ok,
+        "DAD: a defended SLAAC address gets a new RFC 7217 interface ID, a defended DHCPv6 address is declined; DHCPv6 Solicit/Request/Renew with DNS")
 }
+
+/// IPv6 の状態の問い合わせ（NET_STATUS6 の MR0 = sel）
+fn q6(sel: u64) -> sys.Regs { sys.call(CAP_NET_OUT, kura_abi.NET_STATUS6, 1, [sel, 0, 0, 0]) }
 
 /// ネットワークの試験（FR-22・FR-23）：DHCP、ICMP、外への TCP（データの往復）、拒否された接続、権限のない接続、UDP
 fn net_tests() {

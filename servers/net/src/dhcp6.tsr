@@ -1,0 +1,396 @@
+//! DHCPv6 のクライアント（RFC 8415）。ルータ広告（RA）のフラグで始める：
+//! - M（アドレスは DHCPv6 で）：Solicit → Advertise → Request → Reply で IA_NA のアドレスを 1 つ得る。アドレスは ip6 が DAD をしてから使い、
+//!   重複なら Decline を送って Solicit からやり直す。T1 で Renew（同じサーバへ）、T2 で Rebind（どのサーバでも）、有効期間が切れたら捨てる
+//! - O だけ（その他の設定は DHCPv6 で）：Information-Request → Reply（DNS サーバ）
+//! どちらも DNS サーバ（オプション 23）を頼み、最初のものを覚える（NET_STATUS6 の MR0 = 2 で読める）。
+//! クライアントの識別子は DUID-LL（MAC）、IAID は 1。送信元はリンクローカルアドレス、宛先は ff02::1:2（全リレー・サーバ）
+
+use kura_libos.{io, sys}
+use kura_net.pkt
+use kura_net.ifc
+use kura_net.ip6
+use kura_net.ipx
+
+const L4: usize = 54
+/// メッセージ（UDP のデータ）の位置
+const M: usize = L4 + 8
+const CLIENT_PORT: u64 = 546
+const SERVER_PORT: u64 = 547
+
+const SOLICIT: u64 = 1
+const ADVERTISE: u64 = 2
+const REQUEST: u64 = 3
+const RENEW: u64 = 5
+const REBIND: u64 = 6
+const REPLY: u64 = 7
+const DECLINE: u64 = 9
+const INFO_REQUEST: u64 = 11
+
+const O_CLIENTID: u64 = 1
+const O_SERVERID: u64 = 2
+const O_IA_NA: u64 = 3
+const O_IAADDR: u64 = 5
+const O_ORO: u64 = 6
+const O_ELAPSED: u64 = 8
+const O_STATUS: u64 = 13
+const O_DNS: u64 = 23
+const O_DOMAINS: u64 = 24
+
+/// 状態
+const IDLE: u64 = 0
+const ST_SOLICIT: u64 = 1
+const ST_REQUEST: u64 = 2
+const BOUND: u64 = 3
+const ST_RENEW: u64 = 4
+const ST_REBIND: u64 = 5
+const ST_DECLINE: u64 = 6
+const ST_INFO: u64 = 7
+const INFO_DONE: u64 = 8
+
+const SEC: u64 = 1_000_000_000
+
+static mut STATE: u64 = IDLE
+static mut XID: u64 = 0
+static mut TRIES: u64 = 0
+static mut NEXT: u64 = 0
+/// 今のやりとりを始めた時刻（Elapsed Time）
+static mut T0: u64 = 0
+static mut SID: [128]u8 = [0; 128]
+static mut SID_LEN: usize = 0
+static mut OH: u64 = 0
+static mut OL: u64 = 0
+/// アドレスを得た（Reply を受けた）時刻と、T1・T2・有効期間（秒）
+static mut BOUND_AT: u64 = 0
+static mut T1: u64 = 0
+static mut T2: u64 = 0
+static mut VALID: u64 = 0
+static mut DNS_H: u64 = 0
+static mut DNS_L: u64 = 0
+static mut HAVE_DNS: bool = false
+static mut INFO_OK: bool = false
+/// 統計：Renew・Rebind への Reply、送った Decline
+pub static mut RENEWED: u64 = 0
+pub static mut DECLINES: u64 = 0
+
+// SAFETY: ネットワークサーバは単一スレッド（この module の static mut はすべて同じ）
+fn state() -> u64 { unsafe { STATE } }
+
+/// 状態（MR1 のビット：0 = アドレスを使っている、1 = DNS サーバを知っている、2 = Information-Request の Reply を受けた）とアドレス
+pub fn status() -> (u64, u64, u64) {
+    let (st, h, l) = ip6.addr(ip6.A_DHCP)
+    // SAFETY: 同上
+    let f = (if st == ip6.S_PREFERRED { 1 } else { 0 }) | (if unsafe { HAVE_DNS } { 2 } else { 0 }) | (if unsafe { INFO_OK } { 4 } else { 0 })
+    if st == ip6.S_PREFERRED { (f, h, l) } else { (f, 0, 0) }
+}
+
+pub fn dns() -> (bool, u64, u64) {
+    // SAFETY: 同上
+    unsafe { (HAVE_DNS, DNS_H, DNS_L) }
+}
+
+/// NIC がやり直した（ip6.start がアドレスを捨てたとき）：最初から
+pub fn reset() {
+    // SAFETY: 同上
+    unsafe { STATE = IDLE }
+}
+
+/// 新しいやりとりを始める（新しい transaction id、すぐに送る）
+fn begin(st: u64, now: u64) {
+    // SAFETY: 同上
+    unsafe {
+        STATE = st
+        XID = (sys.rdtsc() >> 5) & 0xFF_FFFF
+        TRIES = 0
+        NEXT = now
+        T0 = now
+    }
+}
+
+/// 再送の間隔：1・2・4・8 秒、以降は 8 秒（RFC 8415 の SOL_TIMEOUT・REQ_TIMEOUT などを丸めたもの）
+fn rt(tries: u64) -> u64 { SEC << (if tries < 3 { tries } else { 3 }) }
+
+pub fn timer(now: u64) -> u64 {
+    let (lst, _, _) = ip6.addr(ip6.A_LL)
+    if lst != ip6.S_PREFERRED { return 0 }
+    // SAFETY: 同上
+    let flags = unsafe { ip6.RA_FLAGS }
+    let st = state()
+    // RA が M を示したら（Information-Request の途中・後でも）アドレスを求める。O だけなら Information-Request
+    if (st == IDLE || st == ST_INFO || st == INFO_DONE) && flags & 0x80 != 0 { begin(ST_SOLICIT, now) }
+    else if st == IDLE && flags & 0x40 != 0 { begin(ST_INFO, now) }
+    let st2 = state()
+    if st2 == IDLE || st2 == INFO_DONE { return 0 }
+    // SAFETY: 同上
+    let (at, t1, t2, valid) = unsafe { (BOUND_AT, T1, T2, VALID) }
+    if st2 == BOUND || st2 == ST_RENEW || st2 == ST_REBIND {
+        let (ast, _, _) = ip6.addr(ip6.A_DHCP)
+        if ast == ip6.S_DUPLICATE && st2 == BOUND {
+            // DAD で重複：Decline を送る
+            // SAFETY: 同上
+            unsafe { DECLINES += 1 }
+            begin(ST_DECLINE, now)
+        } else if now >= at + valid * SEC {
+            io.puts("net: DHCPv6 address expired\n")
+            ip6.clear_dhcp_addr()
+            begin(ST_SOLICIT, now)
+        } else if st2 == BOUND && now >= at + t1 * SEC {
+            begin(ST_RENEW, now)
+        } else if st2 == ST_RENEW && now >= at + t2 * SEC {
+            begin(ST_REBIND, now)
+        } else if st2 == BOUND {
+            let d = at + t1 * SEC
+            return if d < at + valid * SEC { d } else { at + valid * SEC }
+        }
+    }
+    let st3 = state()
+    // SAFETY: 同上
+    let (next, tries) = unsafe { (NEXT, TRIES) }
+    if now < next { return next }
+    // 送り直しの上限：Request は 10 回、Decline は 5 回で Solicit から
+    if (st3 == ST_REQUEST && tries >= 10) || (st3 == ST_DECLINE && tries >= 5) {
+        if st3 == ST_DECLINE { ip6.clear_dhcp_addr() }
+        begin(ST_SOLICIT, now)
+        return now
+    }
+    send(st3, now)
+    // SAFETY: 同上
+    unsafe {
+        NEXT = now + rt(TRIES)
+        TRIES += 1
+        NEXT
+    }
+}
+
+fn opt(o: &mut [1536]u8, at: usize, code: u64, len: usize) -> usize {
+    pkt.put16(o, at, code)
+    pkt.put16(o, at + 2, len as u64)
+    at + 4
+}
+
+fn put_addr(o: &mut [1536]u8, at: usize, h: u64, l: u64) {
+    pkt.put32(o, at, h >> 32)
+    pkt.put32(o, at + 4, h & 0xFFFF_FFFF)
+    pkt.put32(o, at + 8, l >> 32)
+    pkt.put32(o, at + 12, l & 0xFFFF_FFFF)
+}
+
+/// 状態 st のメッセージを送る
+fn send(st: u64, now: u64) {
+    let typ = match st {
+        ST_SOLICIT => SOLICIT
+        ST_REQUEST => REQUEST
+        ST_RENEW => RENEW
+        ST_REBIND => REBIND
+        ST_DECLINE => DECLINE
+        _ => INFO_REQUEST
+    }
+    let o = ifc.out()
+    // SAFETY: 同上
+    let xid = unsafe { XID }
+    pkt.put32(o, M, (typ << 24) | xid)
+    let mut p = M + 4
+    // クライアントの識別子：DUID-LL（種類 3、ハードウェア 1 = Ethernet、MAC）
+    p = opt(o, p, O_CLIENTID, 10)
+    pkt.put16(o, p, 3)
+    pkt.put16(o, p + 2, 1)
+    pkt.put_mac(o, p + 4, ifc.mac())
+    p += 10
+    // 経過時間（1/100 秒）
+    p = opt(o, p, O_ELAPSED, 2)
+    // SAFETY: 同上
+    let cs = (now - unsafe { T0 }) / 10_000_000
+    pkt.put16(o, p, if cs > 0xFFFF { 0xFFFF } else { cs })
+    p += 2
+    if typ == REQUEST || typ == RENEW || typ == DECLINE {
+        // SAFETY: 同上
+        unsafe {
+            p = opt(o, p, O_SERVERID, SID_LEN)
+            let mut k: usize = 0
+            while k < SID_LEN { o[p + k] = SID[k]; k += 1 }
+            p += SID_LEN
+        }
+    }
+    if typ != INFO_REQUEST {
+        // IA_NA（IAID 1、T1・T2 はサーバに任せる）。Solicit 以外は得た（申し出られた）アドレスを入れる
+        let with_addr = typ != SOLICIT
+        p = opt(o, p, O_IA_NA, if with_addr { 12 + 28 } else { 12 })
+        pkt.put32(o, p, 1)
+        pkt.put32(o, p + 4, 0)
+        pkt.put32(o, p + 8, 0)
+        p += 12
+        if with_addr {
+            p = opt(o, p, O_IAADDR, 24)
+            // SAFETY: 同上
+            unsafe { put_addr(o, p, OH, OL) }
+            pkt.put32(o, p + 16, 0)
+            pkt.put32(o, p + 20, 0)
+            p += 24
+        }
+    }
+    if typ != DECLINE {
+        p = opt(o, p, O_ORO, 4)
+        pkt.put16(o, p, O_DNS)
+        pkt.put16(o, p + 2, O_DOMAINS)
+        p += 4
+    }
+    let n = p - M
+    let (_, sh, sl) = ip6.addr(ip6.A_LL)
+    let src = ipx.v6(sh, sl)
+    let dst = ipx.v6(0xFF02_0000_0000_0000, 0x0000_0000_0001_0002)
+    let len = (n + 8) as u64
+    pkt.put16(o, L4, CLIENT_PORT)
+    pkt.put16(o, L4 + 2, SERVER_PORT)
+    pkt.put16(o, L4 + 4, len)
+    pkt.put16(o, L4 + 6, 0)
+    let mut c = pkt.fold(pkt.sum(ipx.pseudo(src, dst, 17, len), o, L4, n + 8))
+    if c == 0 { c = 0xFFFF }
+    pkt.put16(o, L4 + 6, c)
+    ip6.send(sh, sl, 0xFF02_0000_0000_0000, 0x0000_0000_0001_0002, 17, n + 8)
+}
+
+fn g128h(d: &[]u8, at: usize) -> u64 { (pkt.g32(d, at) << 32) | pkt.g32(d, at + 4) }
+fn g128l(d: &[]u8, at: usize) -> u64 { (pkt.g32(d, at + 8) << 32) | pkt.g32(d, at + 12) }
+
+/// 受け取ったメッセージから読んだもの
+struct Msg {
+    client_ok: bool
+    sid_at: usize
+    sid_len: usize
+    /// 最上位の状態コード（なければ 0 = Success）
+    status: u64
+    have_addr: bool
+    ah: u64
+    al: u64
+    preferred: u64
+    valid: u64
+    t1: u64
+    t2: u64
+    /// IA_NA の中の状態コード
+    ia_status: u64
+    have_dns: bool
+    dh: u64
+    dl: u64
+}
+
+/// IA_NA（オプションの中身 [at, end)）を読む
+fn parse_ia(d: &[]u8, at: usize, end: usize, m: &mut Msg) {
+    if at + 12 > end || pkt.g32(d, at) != 1 { return }
+    m.t1 = pkt.g32(d, at + 4)
+    m.t2 = pkt.g32(d, at + 8)
+    let mut q = at + 12
+    while q + 4 <= end {
+        let code = pkt.g16(d, q)
+        let len = pkt.g16(d, q + 2) as usize
+        if q + 4 + len > end { return }
+        let v = q + 4
+        if code == O_IAADDR && len >= 24 && !m.have_addr {
+            let valid = pkt.g32(d, v + 20)
+            let pref = pkt.g32(d, v + 16)
+            if valid != 0 && pref <= valid {
+                m.have_addr = true
+                m.ah = g128h(d, v)
+                m.al = g128l(d, v)
+                m.preferred = pref
+                m.valid = valid
+            }
+        }
+        if code == O_STATUS && len >= 2 { m.ia_status = pkt.g16(d, v) }
+        q = v + len
+    }
+}
+
+/// サーバからのメッセージ（UDP のデータ。送信元のポートは 547、宛先は 546）を受け取る
+pub fn input(d: &[]u8, now: u64) {
+    let n = d.len()
+    if n < 4 { return }
+    let typ = d[0] as u64
+    // SAFETY: 同上
+    if pkt.g32(d, 0) & 0xFF_FFFF != unsafe { XID } || (typ != ADVERTISE && typ != REPLY) { return }
+    let mut m = Msg { client_ok: false, sid_at: 0, sid_len: 0, status: 0, have_addr: false, ah: 0, al: 0, preferred: 0, valid: 0,
+                      t1: 0, t2: 0, ia_status: 0, have_dns: false, dh: 0, dl: 0 }
+    let mac = ifc.mac()
+    let mut q: usize = 4
+    while q + 4 <= n {
+        let code = pkt.g16(d, q)
+        let len = pkt.g16(d, q + 2) as usize
+        if q + 4 + len > n { return }
+        let v = q + 4
+        if code == O_CLIENTID && len == 10 && pkt.g16(d, v) == 3 && pkt.g16(d, v + 2) == 1 {
+            m.client_ok = ((pkt.g32(d, v + 4) << 16) | pkt.g16(d, v + 8)) == mac
+        }
+        if code == O_SERVERID && len >= 1 && len <= 128 { m.sid_at = v; m.sid_len = len }
+        if code == O_STATUS && len >= 2 { m.status = pkt.g16(d, v) }
+        if code == O_IA_NA { parse_ia(d, v, v + len, &mut m) }
+        if code == O_DNS && len >= 16 && !m.have_dns { m.have_dns = true; m.dh = g128h(d, v); m.dl = g128l(d, v) }
+        q = v + len
+    }
+    // 自分の識別子を含み、サーバの識別子のあるものだけ（RFC 8415 16.3・16.10）
+    if !m.client_ok || m.sid_len == 0 { return }
+    let st = state()
+    if m.have_dns {
+        // SAFETY: 同上
+        unsafe { DNS_H = m.dh; DNS_L = m.dl; HAVE_DNS = true }
+    }
+    if st == ST_SOLICIT && typ == ADVERTISE {
+        // NoAddrsAvail（2）などで、アドレスのない Advertise は使わない
+        if m.status != 0 || m.ia_status != 0 || !m.have_addr { return }
+        // SAFETY: 同上
+        unsafe {
+            let mut k: usize = 0
+            while k < m.sid_len { SID[k] = d[m.sid_at + k]; k += 1 }
+            SID_LEN = m.sid_len
+            OH = m.ah
+            OL = m.al
+        }
+        begin(ST_REQUEST, now)
+        return
+    }
+    if typ != REPLY { return }
+    if st == ST_INFO {
+        // SAFETY: 同上
+        unsafe { STATE = INFO_DONE; INFO_OK = true }
+        io.puts("net: DHCPv6 information (stateless)")
+        if m.have_dns { io.puts(", DNS "); pkt.print_ip6(m.dh, m.dl) }
+        io.puts("\n")
+        return
+    }
+    if st == ST_DECLINE {
+        ip6.clear_dhcp_addr()
+        begin(ST_SOLICIT, now)
+        return
+    }
+    if st != ST_REQUEST && st != ST_RENEW && st != ST_REBIND { return }
+    if m.status != 0 || m.ia_status != 0 || !m.have_addr {
+        // 断られた：Request なら Solicit から、Renew・Rebind は期限まで続ける
+        if st == ST_REQUEST { begin(ST_SOLICIT, now) }
+        return
+    }
+    // SAFETY: 同上
+    let (oh, ol) = unsafe { (OH, OL) }
+    let same = m.ah == oh && m.al == ol
+    // T1・T2 が 0 ならクライアントが決める（推奨の期間の 0.5・0.8 倍）
+    let t1 = if m.t1 != 0 && m.t1 < m.valid { m.t1 } else { m.preferred / 2 }
+    let t2 = if m.t2 != 0 && m.t2 < m.valid && m.t2 >= t1 { m.t2 } else { m.preferred * 4 / 5 }
+    // SAFETY: 同上
+    unsafe {
+        let mut k: usize = 0
+        while k < m.sid_len { SID[k] = d[m.sid_at + k]; k += 1 }
+        SID_LEN = m.sid_len
+        OH = m.ah
+        OL = m.al
+        BOUND_AT = now
+        T1 = if t1 == 0 { 1 } else { t1 }
+        T2 = if t2 <= t1 { t1 + 1 } else { t2 }
+        VALID = m.valid
+        STATE = BOUND
+        if st != ST_REQUEST { RENEWED += 1 }
+    }
+    if st == ST_REQUEST || !same || ip6.addr(ip6.A_DHCP).0 == ip6.S_NONE {
+        io.puts("net: DHCPv6 address ")
+        pkt.print_ip6(m.ah, m.al)
+        io.puts(" offered (valid ")
+        io.dec(m.valid)
+        io.puts(" s), checking with DAD\n")
+        ip6.set_dhcp_addr(m.ah, m.al, now)
+    }
+}
