@@ -64,6 +64,10 @@ python3 tools/kura.py test-nginx
 ```
 
 ```bash
+KURA_IPC_STRESS=20 python3 tools/kura.py test-ipc-stress
+```
+
+```bash
 python3 tools/kura.py test-secureboot
 ```
 
@@ -233,7 +237,7 @@ tools/ci.sh fuzz
 - `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
-- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・1 コアと 2 コアの `test`。
+- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・1 コアの `test-ipc-stress`（6 回）・1 コアと 2 コアの `test`。
 - `fuzz`（`python3 tools/kura.py test-fuzz`）：QEMU の中でのファジング。ktest の代わりにファジング用のサーバ（`tests/fuzz`）を、hello-linux の代わりに `tests/linux/fuzz.c` を入れて起動する。
   - カーネル・IPC・サーバ：毎回、使い捨ての砂場（CNode・Untyped・各種オブジェクト・実際のファイル・ネットワーク・鍵・監査サーバへの送信権）を作り、
     被験スレッドに乱数の syscall（番号・ケイパビリティのアドレス・タグ・メッセージ・IPC バッファの中身）を呼ばせる。40 回の後、
@@ -389,6 +393,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | SB-1 | UEFI Secure Boot（PK・KEK・db を登録した OVMF）で起動（FR-01） | 合格（ブートローダは SecureBoot = 1・SetupMode = 0 を読み、root task・ktest まで状態が届く。`test-secureboot`：未署名・改ざん・db にない鍵のブートローダはファームウェアが Access Denied、署名のない更新はブートローダが拒否） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。往復のサイクル数は下の「性能の測定」 |
 | P-1 | 性能の測定（PR-01・PR-02・PR-03） | 合格（64 バイトのメッセージの IPC、ほぼ空のシステムコール、別のアドレス空間のパッシブなエコーサーバ（手で組み立てた機械語）との IPC を各 2 万回以上、すべて正しい。値は下の「性能の測定」） |
+| IPC-STRESS | IPC の返信の取違えの負荷試験（`test-ipc-stress`） | 合格（P-1 の 2 つの往復（同じ空間への 64 バイト・別の空間へ）を 1 回 4 万往復として KURA_IPC_STRESS 回。奇数回目は 0.2 ms ごとに目覚める高い優先度のスレッドが割り込む。4 コア・1 コアで各 80 万往復、取違え 0。P-1 は手元で一度だけ往復の値が合わずに失敗したが（原因の詳細は出していなかった）、この試験と 80 回以上の起動では再現しない。取り違えたときは、その往復の番号・期待値・受け取った値・エラー・ラベル・長さを出す） |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
 | T-12 | io_uring を使う nginx | 合格（`test-nginx`：上流の nginx 1.24.0 を musl で静的リンクしたものが、ホストからの HTTP 要求に virtio-net と TCP/IP スタック経由で答え（静的ファイル・sendfile・keep-alive・範囲の要求・404）、/data にアクセスログを書き、SIGTERM で正しく終わる。master と 2 つの worker のプロセスで動き、要求は worker が処理する。上流の nginx は io_uring を使わず epoll を使うため、io_uring は次の静的実行ファイルで確かめる。`tests/linux/hello.c`：ファイル・ソケット・epoll・sendfile・io_uring の読取り・clone と futex。`tests/linux/httpd.c`：ホストからの HTTP 要求に virtio-net と TCP/IP スタック経由で答え、256 KiB のファイルを壊さずに返す（TCG で 約 300 KiB/s）。対象外の io_uring の操作は -ENOSYS となり監査に記録される） |
 | T-13 | 64 コア・2 NUMA ノード | 一部合格（4 コア・2 ノードで `test-numa`：全コアでスレッドが動き、各コアのカーネルデータとサーバのメモリがそのコアのノードにある。コア数は 8 まで確認） |
