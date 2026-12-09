@@ -100,7 +100,7 @@ pub fn deadline_mode() -> bool {
     unsafe { DEADLINE_MODE }
 }
 
-/// コアごとに、いま設定してあるタイマの時刻（TSC。0 = 未設定か、もう過ぎた）
+/// コアごとに、いま設定してあるタイマの時刻（TSC。0 = 未設定、u64 の最大値 = 止めてある）
 static mut ARMED: [64]u64 = [0; 64]
 
 /// コア ci（自分）のタイマを、TSC の時刻 at に割込みが 1 回起きるようにする（0xFFFF... なら要らない）。
@@ -113,7 +113,7 @@ pub fn set_deadline(ci: u64, at: u64) {
     let armed = unsafe { ARMED[c] }
     if armed != 0 && (at == armed || (at > armed && armed > cpu.rdtsc())) { return }
     // SAFETY: 同上
-    unsafe { ARMED[c] = if at == 0xFFFF_FFFF_FFFF_FFFF { 0 } else if at == 0 { 1 } else { at } }
+    unsafe { ARMED[c] = if at == 0 { 1 } else { at } }
     program(at)
 }
 

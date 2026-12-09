@@ -135,11 +135,8 @@ pub extern "C" fn kura_syscall() {
                         flags |= types.IPC_CALL
                         let fast = fastpath_target(ci, tp, c.obj(), now)
                         ipc.send(tp, c.obj(), c.w1, flags, true, now)
-                        if fast != 0 && tcb(fast).in_ready != 0 {
-                            // fastpath：スケジューラを通さず受信側へ直接切り替える
-                            sched.dequeue(fast)
-                            sched.core(ci).current = fast
-                        }
+                        // fastpath：スケジューラを通さず受信側へ直接切り替える
+                        if fast != 0 { direct_switch(ci, fast) }
                     } else {
                         ipc.send(tp, c.obj(), c.w1, flags, num == kura_abi.SYS_SEND, now)
                     }
@@ -168,8 +165,11 @@ pub extern "C" fn kura_syscall() {
             t.ctx[ipc.RAX] = do_reply(tp, now)
         }
         kura_abi.SYS_REPLY_RECV => {
-            let _ = do_reply(tp, now)
+            let cp = reply_caller(tp)
+            let ok = do_reply(tp, now) == kura_abi.OK
             do_recv(tp, true, now)
+            // fastpath（5.3）：返信した相手へスケジューラを通さず直接切り替える（受信で止まり、相手が同じコアの最高優先度のとき）
+            if ok && tcb(tp).state != kura_abi.TS_READY { direct_switch(ci, cp) }
         }
         kura_abi.SYS_YIELD => {
             t.ctx[ipc.RAX] = kura_abi.OK
@@ -235,6 +235,28 @@ fn do_reply(tp: u64, now: u64) -> u64 {
     }
     if cte(slot).cap.typ() != kura_abi.OBJ_REPLY { return kura_abi.E_INVALID_CAPABILITY }
     ipc.do_reply(tp, cte(slot).cap.obj(), now)
+}
+
+/// tp が R12 で指す Reply の呼出し元（Reply でなければ 0）
+fn reply_caller(tp: u64) -> u64 {
+    let t = tcb(tp)
+    match cspace.lookup(&t.cspace_root.cap, t.ctx[ipc.R12]) {
+        Ok(s) => if cte(s).cap.typ() == kura_abi.OBJ_REPLY { types.reply(cte(s).cap.obj()).caller } else { 0 }
+        Err(_) => 0
+    }
+}
+
+/// 実行可能キューにいる tp を、このコアでいちばん優先度が高ければそのまま次に動かす（pick_next を通さない）
+fn direct_switch(ci: u64, tp: u64) {
+    if tp == 0 { return }
+    let r = tcb(tp)
+    if r.in_ready == 0 || r.affinity as u64 != ci { return }
+    match sched.highest_priority(ci) {
+        Some(p) => if (r.priority as u64) < p { return }
+        None => return
+    }
+    sched.dequeue(tp)
+    sched.core(ci).current = tp
 }
 
 fn do_recv(tp: u64, blocking: bool, now: u64) {

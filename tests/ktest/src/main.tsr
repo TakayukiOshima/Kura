@@ -2555,6 +2555,21 @@ fn perf_tests(ep3: u64, t10: u64) {
         k += 1
     }
     let sysc = (sys.rdtsc() - c1) / (PERF_ROUNDS * 5)
+    // 同じシステムコールを、入口（ユーザの rdtsc → カーネルの rdtsc、SYS_DEBUG_TIME の R8）と出口（その後ユーザの rdtsc まで）に分ける
+    let mut sin: u64 = 0
+    let mut sout: u64 = 0
+    k = 0
+    while k < PERF_ROUNDS {
+        let mut r = sys.Regs.new(kura_abi.SYS_DEBUG_TIME, 0, 0)
+        let a = sys.rdtsc()
+        sys.syscall(&mut r)
+        let b = sys.rdtsc()
+        if r.r8 > a && b > r.r8 {
+            sin += r.r8 - a
+            sout += b - r.r8
+        }
+        k += 1
+    }
     // PR-03：アドレス空間の切替えを伴う往復（別の空間のパッシブなエコーサーバ、同じコア）。1 往復 = 切替え 2 回
     let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
     let rp = new_obj(kura_abi.OBJ_REPLY, 0)
@@ -2583,7 +2598,11 @@ fn perf_tests(ep3: u64, t10: u64) {
     io.puts(" cycles\n")
     io.puts("KTEST: PERF PR-02 system call round trip: ")
     io.dec(sysc)
-    io.puts(" cycles\n")
+    io.puts(" cycles (entry to the kernel's clock read ")
+    io.dec(sin / PERF_ROUNDS)
+    io.puts(", from there back to user ")
+    io.dec(sout / PERF_ROUNDS)
+    io.puts(")\n")
     io.puts("KTEST: PERF PR-03 context switch with an address-space switch: ")
     dec1(xns10 / 2)
     io.puts(" ns (IPC round trip to another address space ")
