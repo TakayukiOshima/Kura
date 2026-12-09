@@ -389,7 +389,8 @@ pub const NET_UDP_MAX: u64 = 16376
 //   RecvFrom6 MR0 ソケット、MR1 最大長 | NET_RECV_PARTIAL → MR1 長さ | 送信元ポート << 16 | 続きがあれば 1 << 32、MR2・MR3 送信元
 //   Connect6  MR0 ポート、MR1・MR2 宛先 → MR1 ソケット（::1 はループバック、IPv4 の形なら IPv4 で接続）
 //   Peer6     MR0 ソケット → MR1 相手のポート、MR2・MR3 相手のアドレス（Local6 は自分の側）
-//   Status6   → MR1 状態（NET_V6_*）、MR2・MR3 グローバルアドレス（なければリンクローカル）
+//   Status6   MR0 = 0 → MR1 状態（NET_V6_*）、MR2・MR3 グローバルアドレス（SLAAC、なければ DHCPv6、なければリンクローカル）。
+//             MR0 = NET_V6_Q_* で DHCPv6・DNS・DAD の状態（下を参照）
 //   Ping6     MR1・MR2 宛先 → OK（結果は NET_PING_RESULT）
 pub const NET_SENDTO6: u64 = 0x110
 pub const NET_RECVFROM6: u64 = 0x111
@@ -401,6 +402,14 @@ pub const NET_PING6: u64 = 0x116
 /// Status6 の状態：リンクローカルアドレスが使える・ルータ広告からグローバルアドレスを得た
 pub const NET_V6_LINK: u64 = 1
 pub const NET_V6_GLOBAL: u64 = 2
+/// Status6 の MR0：DHCPv6 → MR1 ビット 0 = アドレスを使っている（DAD 済み）・1 = DNS サーバを知っている・2 = Information-Request に答えがあった、MR2・MR3 アドレス
+pub const NET_V6_Q_DHCP: u64 = 1
+/// Status6 の MR0：DNS サーバ（DHCPv6 で得たもの）→ MR1 あれば 1、MR2・MR3 アドレス
+pub const NET_V6_Q_DNS: u64 = 2
+/// Status6 の MR0：重複アドレス検出 → MR1 送った DAD の近隣要請、MR2 見つけた重複、MR3 作り直した SLAAC のインタフェース ID
+pub const NET_V6_Q_DAD: u64 = 3
+/// Status6 の MR0：MR1 DHCPv6 の Renew・Rebind に答えがあった数、MR2 送った Decline、MR3 MAC から作ったインタフェース ID（修正 EUI-64）
+pub const NET_V6_Q_DHCP_STATS: u64 = 4
 // アプリとネットワークサーバの共有リング（ゼロコピー）。ポリシーの { to = "net", kind = "ring", badge = B, slots = N } で、
 // root task がアプリ専用の N 個のリングを作り、アプリとネットワークサーバの両方にマップする（ServerInfo の ring_*）。
 // 1 つのリングは制御ページ（4 KiB）・受信データ（32 KiB）・送信データ（32 KiB）。TCP のソケットに結び付けると、

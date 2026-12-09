@@ -16,6 +16,7 @@ use kura_net.sock.s
 use kura_net.tcp
 use kura_net.ipx
 use kura_net.ipx.Addr
+use kura_net.dhcp6
 use kura_net.frag
 use kura_net.ip6
 
@@ -368,6 +369,7 @@ fn udp_input(d: &[]u8, src: Addr, dst: Addr) -> bool {
     let sport = pkt.g16(d, 0)
     let dport = pkt.g16(d, 2)
     if dport == 68 && sport == 67 && !src.v6 { return true }
+    if dport == 546 && sport == 547 && src.v6 { dhcp6.input(&d[8..len], sys.time_ns()); return false }
     udp_deliver(dport, src, sport, &d[8..len])
     false
 }
@@ -696,6 +698,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
             // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
             if unsafe { DH_STATE } != DH_BOUND { dhcp_start(now) } else { ping(unsafe { ifc.GW }, false) }
             ip6.start(now)
+            if ip6.addr(ip6.A_LL).0 != ip6.S_PREFERRED { dhcp6.reset() }
             return ([kura_abi.OK, 0, 0, 0], 1)
         }
         // ネットワークサーバが再起動した後は、ドライバに Hello からやり直してもらう
@@ -920,8 +923,15 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         }
         kura_abi.NET_STATUS6 => {
             len = 4
-            let (st6, h, l) = ip6.status()
-            [kura_abi.OK, st6, h, l]
+            match r.mr(0) {
+                kura_abi.NET_V6_Q_DHCP => { let (f, h, l) = dhcp6.status(); [kura_abi.OK, f, h, l] }
+                kura_abi.NET_V6_Q_DNS => { let (ok, h, l) = dhcp6.dns(); [kura_abi.OK, if ok { 1 } else { 0 }, h, l] }
+                // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+                kura_abi.NET_V6_Q_DAD => unsafe { [kura_abi.OK, ip6.DAD_SENT, ip6.DAD_DUPS, ip6.REGENS] }
+                // SAFETY: 同上
+                kura_abi.NET_V6_Q_DHCP_STATS => unsafe { [kura_abi.OK, dhcp6.RENEWED, dhcp6.DECLINES, ip6.eui64_iid()] }
+                _ => { let (st6, h, l) = ip6.status(); [kura_abi.OK, st6, h, l] }
+            }
         }
         kura_abi.NET_PING6 => {
             let a = from6(r.mr(1), r.mr(2))
@@ -1003,7 +1013,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
 
 @export
 extern "C" fn _start(info: u64) -> ! {
-    io.puts("net: started (TCP/IP: Ethernet, ARP, IPv4, IPv6 + ND/SLAAC, ICMP, ICMPv6, UDP, TCP, DHCP, IP fragments; loopback streams)\n")
+    io.puts("net: started (TCP/IP: Ethernet, ARP, IPv4, IPv6 + ND/SLAAC/DAD, DHCPv6, ICMP, ICMPv6, UDP, TCP, DHCP, IP fragments; loopback streams)\n")
     if server.info().shm_pages < kura_abi.NETDRV_DMA_PAGES { io.puts("net: no shared driver memory; NIC disabled\n") }
     let mut r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, 100_000_000)
     loop {
@@ -1019,12 +1029,14 @@ extern "C" fn _start(info: u64) -> ! {
         drain_loopback(now2)
         let t2 = dhcp_timer(now2)
         let t3 = ip6.timer(now2)
+        let t4 = dhcp6.timer(now2)
         ifc.expire(now2)
         frag.expire(now2)
         let mut next = now2 + 100_000_000
         if t1 != 0 && t1 < next { next = t1 }
         if t2 != 0 && t2 < next { next = t2 }
         if t3 != 0 && t3 < next { next = t3 }
+        if t4 != 0 && t4 < next { next = t4 }
         // 共有リングに結び付けたソケットの位置と状態をアプリに見せる
         sock.publish_all()
         let wait = if next > now2 + 1_000_000 { next - now2 } else { 1_000_000 }
