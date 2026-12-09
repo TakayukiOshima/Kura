@@ -326,6 +326,12 @@ fn udp_send(sport: u64, dst: Addr, dport: u64, data: &[]u8) {
     frag.send_big(src, dst, 17, &bb[0..n + 8])
 }
 
+/// 受信領域に空きがなくて捨てたデータグラムの数
+pub static mut UDP_RX_DROPS: u64 = 0
+/// 共有リングから送ったデータグラムの数・断ったものの数
+pub static mut UDP_RING_SENT: u64 = 0
+pub static mut UDP_RING_REFUSED: u64 = 0
+
 /// UDP の受信リングに置くデータグラムの見出し：長さ（2）・IPv6 か（1）・0（1）・送信元ポート（2）・送信元アドレス（16。IPv4 は先頭の 4 バイト）
 const UHDR: u64 = 22
 
@@ -335,7 +341,13 @@ fn udp_deliver(port: u64, src: Addr, sport: u64, data: &[]u8) {
     let mut i: u64 = 0
     while i < sock.NSOCK as u64 {
         if s(i).kind == sock.UDP && s(i).port == port {
-            if sock.rx_space(i) < n as u64 + UHDR { return }
+            // 共有リングなら、アプリが読み進めた分を先に取り込む（アプリは読むときに知らせない）
+            sock.sync(i)
+            if sock.rx_space(i) < n as u64 + UHDR {
+                // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+                unsafe { UDP_RX_DROPS += 1 }
+                return
+            }
             sock.rx_push(i, ((n >> 8) & 0xFF) as u8)
             sock.rx_push(i, (n & 0xFF) as u8)
             sock.rx_push(i, if src.v6 { 1 } else { 0 })
@@ -352,6 +364,8 @@ fn udp_deliver(port: u64, src: Addr, sport: u64, data: &[]u8) {
             }
             let mut j: usize = 0
             while j < n { sock.rx_push(i, data[j]); j += 1 }
+            // 共有リングなら、すぐにアプリに見せる
+            sock.publish(i)
             return
         }
         i += 1
@@ -590,7 +604,7 @@ fn to6(a: Addr) -> (u64, u64) {
 
 /// UDP の送信（SendTo・SendTo6）。more ならためるだけ
 fn udp_sendto(x: u64, badge: u64, dst: Addr, dport: u64, want: u64, more: bool) -> [4]u64 {
-    if !sock.owned(x, badge) || s(x).kind != sock.UDP { return [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+    if !sock.owned(x, badge) || s(x).kind != sock.UDP || sock.ring_of(x) != 0 { return [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
     let n = min(want, sys.BYTES_MAX)
     let pend = s(x).tx_len
     if pend + n > UDP_MAX {
@@ -612,25 +626,74 @@ fn udp_sendto(x: u64, badge: u64, dst: Addr, dport: u64, want: u64, more: bool) 
     s(x).tx_len = 0
     s(x).tx_head = 0
     let total = (pend + n) as usize
+    let e = udp_emit(x, badge, dst, dport, &ub[0..total])
+    [e, if e == kura_abi.OK { n } else { 0 }, 0, 0]
+}
+
+/// ソケット x（持ち主 badge）からデータグラム data を dst へ送る（ループバック・権限・経路を確かめる）。戻り値はエラーコード
+fn udp_emit(x: u64, badge: u64, dst: Addr, dport: u64, data: &[]u8) -> u64 {
     let loop4 = !dst.v6 && dst.v4 >> 24 == 127
     let loop6 = dst.v6 && dst.h == 0 && dst.l == 1
     if loop4 || loop6 {
         // ループバック：同じ計算機の UDP ソケットへ直接届ける
-        udp_deliver(dport, if loop6 { dst } else { ipx.v4(0x7F00_0001) }, s(x).port, &ub[0..total])
-        return [kura_abi.OK, n, 0, 0]
+        udp_deliver(dport, if loop6 { dst } else { ipx.v4(0x7F00_0001) }, s(x).port, data)
+        return kura_abi.OK
     }
     if badge & kura_abi.NET_BADGE_CONNECT == 0 && !ipx.is_local(dst) {
         audit_denied(if dst.v6 { kura_abi.NET_SENDTO6 } else { kura_abi.NET_SENDTO }, if dst.v6 { dst.l } else { dst.v4 })
-        return [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
+        return kura_abi.E_PERMISSION_DENIED
     }
-    if (!dst.v6 && !ifc.up()) || (dst.v6 && ipx.is_zero(ipx.source(dst))) { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
-    udp_send(s(x).port, dst, dport, &ub[0..total])
-    [kura_abi.OK, n, 0, 0]
+    if dport == 0 || (!dst.v6 && !ifc.up()) || (dst.v6 && ipx.is_zero(ipx.source(dst))) { return kura_abi.E_FAILED_LOOKUP }
+    udp_send(s(x).port, dst, dport, data)
+    kura_abi.OK
+}
+
+/// 共有リングに結び付けた UDP のソケット x の送信領域にそろった記録を全部送る。戻り値は（送った数、断ったものの最後のエラー）
+fn udp_ring_flush(x: u64) -> (u64, u64) {
+    let badge = s(x).owner
+    let mut sent: u64 = 0
+    let mut err = kura_abi.OK
+    // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+    let ub = unsafe { &mut UDPBUF }
+    while s(x).tx_len >= UHDR {
+        let dl = ((sock.tx_peek(x, 0) as u64) << 8) | (sock.tx_peek(x, 1) as u64)
+        if dl > UDP_MAX {
+            // 長すぎる記録（壊れた見出し）：記録の区切りが分からないので、残りを全部捨てる
+            sock.tx_drop(x, s(x).tx_len)
+            err = kura_abi.E_INVALID_ARGUMENT
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+            unsafe { UDP_RING_REFUSED += 1 }
+            break
+        }
+        // まだ書き終えていない記録は次の知らせまで待つ（アプリは記録を書いてから位置を進めるので、ふつうは起きない）
+        if s(x).tx_len < UHDR + dl { break }
+        let v6 = sock.tx_peek(x, 2) != 0
+        let dport = ((sock.tx_peek(x, 4) as u64) << 8) | (sock.tx_peek(x, 5) as u64)
+        let mut h: u64 = 0
+        let mut l: u64 = 0
+        let mut k: u64 = 0
+        while k < 8 { h = (h << 8) | (sock.tx_peek(x, 6 + k) as u64); l = (l << 8) | (sock.tx_peek(x, 14 + k) as u64); k += 1 }
+        k = 0
+        while k < dl { ub[k as usize] = sock.tx_peek(x, UHDR + k); k += 1 }
+        let dst = if v6 { ipx.v6(h, l) } else { ipx.v4(h >> 32) }
+        let e = udp_emit(x, badge, dst, dport, &ub[0..dl as usize])
+        sock.tx_drop(x, UHDR + dl)
+        if e == kura_abi.OK {
+            sent += 1
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
+            unsafe { UDP_RING_SENT += 1 }
+        } else {
+            err = e
+            // SAFETY: 同上
+            unsafe { UDP_RING_REFUSED += 1 }
+        }
+    }
+    (sent, err)
 }
 
 /// UDP の受信（RecvFrom・RecvFrom6）。戻り値は（返信、データの長さ）。読みかけの位置は rcv_nxt に持つ（UDP では使わない欄）
 fn udp_recvfrom(x: u64, badge: u64, m1: u64, six: bool) -> ([4]u64, u64) {
-    if !sock.owned(x, badge) || s(x).kind != sock.UDP { return ([kura_abi.E_INVALID_ARGUMENT, 0, 0, 0], 0) }
+    if !sock.owned(x, badge) || s(x).kind != sock.UDP || sock.ring_of(x) != 0 { return ([kura_abi.E_INVALID_ARGUMENT, 0, 0, 0], 0) }
     if s(x).len < UHDR { return ([kura_abi.E_TIMEOUT, 0, 0, 0], 0) }
     let partial = m1 & kura_abi.NET_RECV_PARTIAL != 0
     let max = min(m1 & 0xFFFF_FFFF, sys.BYTES_MAX)
@@ -952,7 +1015,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         kura_abi.NET_RING_ATTACH => {
             let x = r.mr(0)
             let rg = ring_for(badge, r.mr(1))
-            if !sock.owned(x, badge) || s(x).kind != sock.TCP || s(x).owner == sock.ORPHAN { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if rg == 0 {
+            if !sock.owned(x, badge) || (s(x).kind != sock.TCP && s(x).kind != sock.UDP) || s(x).owner == sock.ORPHAN { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else if rg == 0 {
                 audit_denied(kura_abi.NET_RING_ATTACH, r.mr(1))
                 [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
             } else {
@@ -970,12 +1033,19 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
             let x = r.mr(0)
             if !sock.owned(x, badge) || sock.ring_of(x) == 0 { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
                 sock.sync(x)
-                if s(x).kind == sock.TCP {
-                    tcp.after_read(x)
-                    tcp.output(x, now)
+                if s(x).kind == sock.UDP {
+                    let (sent, err) = udp_ring_flush(x)
+                    sock.publish(x)
+                    len = 4
+                    [kura_abi.OK, (if s(x).len > 0 { kura_abi.NET_POLL_IN } else { 0 }) | kura_abi.NET_POLL_OUT, sent, err]
+                } else {
+                    if s(x).kind == sock.TCP {
+                        tcp.after_read(x)
+                        tcp.output(x, now)
+                    }
+                    sock.publish(x)
+                    [kura_abi.OK, tcp.poll(x), 0, 0]
                 }
-                sock.publish(x)
-                [kura_abi.OK, tcp.poll(x), 0, 0]
             }
         }
         kura_abi.NET_TEST => {
@@ -997,6 +1067,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
                     0 => [kura_abi.OK, tcp.RETRANSMITS, tcp.FAST_RETX, tcp.HOLE_RETX]
                     2 => { tcp.dump(); [kura_abi.OK, 0, 0, 0] }
                     3 => [kura_abi.OK, frag.REASSEMBLED, frag.FRAGS_IN, frag.FRAGS_OUT]
+                    4 => [kura_abi.OK, UDP_RING_SENT, UDP_RING_REFUSED, UDP_RX_DROPS]
                     _ => [kura_abi.OK, tcp.OOO_SEGS, tcp.SACK_IN, tcp.DROPPED]
                 }
             }

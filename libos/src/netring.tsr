@@ -98,6 +98,83 @@ impl Ring {
 
     pub fn write(&self, src: &[]u8) -> u64 { self.write_from(src.as_ptr() as u64, src.len() as u64) }
 
+    // ---- UDP（データグラムの記録。kura_abi の RING_DGRAM_HDR） ----
+
+    fn rx_byte(&self, off: u64) -> u64 {
+        let p = self.ctl(kura_abi.RING_RX_HEAD).wrapping_add(off) % kura_abi.RING_CAP
+        // SAFETY: リングの受信領域の中（p < RING_CAP）
+        unsafe { *((self.base + kura_abi.RING_RX_OFF + p) as *const u8) as u64 }
+    }
+
+    /// 次のデータグラムの（長さ、IPv6 か、送信元ポート、送信元アドレスの上位・下位 64 ビット。IPv4 は上位の上 32 ビット）。なければ None
+    pub fn peek_dgram(&self) -> Option[(u64, bool, u64, u64, u64)] {
+        let avail = self.readable()
+        if avail < kura_abi.RING_DGRAM_HDR || avail > kura_abi.RING_CAP { return None }
+        let dl = (self.rx_byte(0) << 8) | self.rx_byte(1)
+        if avail < kura_abi.RING_DGRAM_HDR + dl { return None }
+        let mut h: u64 = 0
+        let mut l: u64 = 0
+        let mut k: u64 = 0
+        while k < 8 { h = (h << 8) | self.rx_byte(6 + k); l = (l << 8) | self.rx_byte(14 + k); k += 1 }
+        Some((dl, self.rx_byte(2) != 0, (self.rx_byte(4) << 8) | self.rx_byte(5), h, l))
+    }
+
+    /// 次のデータグラムのデータを（仮想アドレス dst に）最大 n バイト写し、記録を丸ごと読んだことにする（残りは捨てる）。
+    /// 戻り値は写した数（データグラムがなければ None）
+    pub fn read_dgram_to(&self, dst: u64, n: u64) -> Option[u64] {
+        let (dl, _, _, _, _) = self.peek_dgram()?
+        let want = if n < dl { n } else { dl }
+        let head = self.ctl(kura_abi.RING_RX_HEAD)
+        let at = head.wrapping_add(kura_abi.RING_DGRAM_HDR) % kura_abi.RING_CAP
+        let first = if want < kura_abi.RING_CAP - at { want } else { kura_abi.RING_CAP - at }
+        let src = self.base + kura_abi.RING_RX_OFF
+        // SAFETY: リングの受信領域と、呼出し側が確かめた dst の n バイト
+        unsafe {
+            intrinsics.copy_nonoverlapping((src + at) as *const u8, dst as *mut u8, first as usize)
+            if want > first { intrinsics.copy_nonoverlapping(src as *const u8, (dst + first) as *mut u8, (want - first) as usize) }
+        }
+        virtio.w64(self.base + kura_abi.RING_RX_HEAD, head.wrapping_add(kura_abi.RING_DGRAM_HDR + dl))
+        Some(want)
+    }
+
+    fn tx_put(&self, off: u64, b: u64) {
+        let p = self.ctl(kura_abi.RING_TX_TAIL).wrapping_add(off) % kura_abi.RING_CAP
+        // SAFETY: リングの送信領域の中（p < RING_CAP）
+        unsafe { *((self.base + kura_abi.RING_TX_OFF + p) as *mut u8) = (b & 0xFF) as u8 }
+    }
+
+    /// データグラム（仮想アドレス src の n バイト）を宛先（v6・アドレスの上位 h・下位 l、IPv4 は h の上 32 ビット・ポート port）への
+    /// 記録として送信領域に書く（送るのは kick で）。空きがなければ false
+    pub fn write_dgram_from(&self, v6: bool, h: u64, l: u64, port: u64, src: u64, n: u64) -> bool {
+        if n > 0xFFFF || self.writable() < kura_abi.RING_DGRAM_HDR + n { return false }
+        self.tx_put(0, n >> 8)
+        self.tx_put(1, n)
+        self.tx_put(2, if v6 { 1 } else { 0 })
+        self.tx_put(3, 0)
+        self.tx_put(4, port >> 8)
+        self.tx_put(5, port)
+        let mut k: u64 = 0
+        while k < 8 { self.tx_put(6 + k, h >> (56 - 8 * k)); self.tx_put(14 + k, l >> (56 - 8 * k)); k += 1 }
+        let tail = self.ctl(kura_abi.RING_TX_TAIL)
+        let at = tail.wrapping_add(kura_abi.RING_DGRAM_HDR) % kura_abi.RING_CAP
+        let first = if n < kura_abi.RING_CAP - at { n } else { kura_abi.RING_CAP - at }
+        let dst = self.base + kura_abi.RING_TX_OFF
+        // SAFETY: リングの送信領域と、呼出し側が確かめた src の n バイト
+        unsafe {
+            intrinsics.copy_nonoverlapping(src as *const u8, (dst + at) as *mut u8, first as usize)
+            if n > first { intrinsics.copy_nonoverlapping((src + first) as *const u8, dst as *mut u8, (n - first) as usize) }
+        }
+        // 記録を書き終えてから位置を進める
+        virtio.w64(self.base + kura_abi.RING_TX_TAIL, tail.wrapping_add(kura_abi.RING_DGRAM_HDR + n))
+        true
+    }
+
+    /// UDP の送信領域の記録を送らせる。戻り値は（送った数、断ったものの最後のエラー。なければ OK）
+    pub fn kick_dgrams(&self, cap: u64, sock: u64) -> (u64, u64) {
+        let r = sys.call(cap, kura_abi.NET_RING_KICK, 1, [sock, 0, 0, 0])
+        if r.mr(0) == kura_abi.OK { (r.mr(2), r.mr(3)) } else { (0, r.mr(0)) }
+    }
+
     /// ネットワークサーバに知らせる（書いたデータを送り、読んだ分の受信ウィンドウを開く）。戻り値は状態（NET_POLL_*）か 0
     pub fn kick(&self, cap: u64, sock: u64) -> u64 {
         let r = sys.call(cap, kura_abi.NET_RING_KICK, 1, [sock, 0, 0, 0])

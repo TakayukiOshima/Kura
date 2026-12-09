@@ -1802,6 +1802,144 @@ fn net_ring_tests() {
         "shared ring reused for the next connection (64 KiB echoed by the host); a ring not granted by the policy and another badge's socket are refused")
 }
 
+/// N-17 で往復させるデータグラムの数
+const N17: u64 = 40
+
+/// N-17 のデータグラム i の長さ（1〜900 バイト）
+fn dg_len(i: u64) -> u64 { (i * 97) % 900 + 1 }
+
+/// UDP の共有リング（ゼロコピー）
+fn net_udp_ring_test() {
+    // N-17：UDP のソケット A をリングに結び付け、IPC のソケット B とループバックでデータグラムを往復させる。
+    // A の送受信は記録をリングに読み書きするだけで、データは IPC を通らない（送るときの知らせだけ）。境界・送信元・内容を確かめ、
+    // ホストのエコーサーバとは 6000 バイト（IP の断片）を往復させる。リングの A への SendTo・RecvFrom と壊れた記録は断られる
+    let (s0, rf0, _) = tcp_stats(4)
+    let a = sys.call(CAP_NET_OUT, kura_abi.NET_UDP_BIND, 1, [0, 0, 0, 0])
+    let b = sys.call(CAP_NET_OUT, kura_abi.NET_UDP_BIND, 1, [0, 0, 0, 0])
+    let (sa, pa) = (a.mr(1), a.mr(2))
+    let (sb, pb) = (b.mr(1), b.mr(2))
+    let mut ok_out = false
+    let mut ok_in = false
+    let mut ok_host = false
+    let mut ok_deny = false
+    let mut ok_bad = false
+    let mut kicks: u64 = 0
+    let mut n_in: u64 = 0
+    let mut n_out: u64 = 0
+    if a.mr(0) == kura_abi.OK && b.mr(0) == kura_abi.OK {
+        match netring.attach(CAP_NET_OUT, 0x60000, sa, 0) {
+            Some(r) => {
+                // A → B：10 個ずつまとめて書いて 1 回知らせる
+                let mut i: u64 = 0
+                let mut sent: u64 = 0
+                let mut err = kura_abi.OK
+                while i < N17 {
+                    rbuf_fill(dg_len(i), i, 251)
+                    if !r.write_dgram_from(false, 0x7F00_0001u64 << 32, 0, pb, rbuf_va(), dg_len(i)) { err = kura_abi.E_NOT_ENOUGH_MEMORY }
+                    i += 1
+                    if i % 10 == 0 {
+                        let (c, e) = r.kick_dgrams(CAP_NET_OUT, sa)
+                        sent += c
+                        if e != kura_abi.OK { err = e }
+                        kicks += 1
+                    }
+                }
+                // B は IPC で受け取る：長さ・送信元・内容
+                let mut good = sent == N17 && err == kura_abi.OK
+                i = 0
+                let t0 = sys.time_ns()
+                while i < N17 && sys.time_ns() - t0 < 5_000_000_000 {
+                    let q = sys.call(CAP_NET_OUT, kura_abi.NET_RECVFROM, 2, [sb, 928, 0, 0])
+                    if q.mr(0) == kura_abi.E_TIMEOUT { sys.yield_now(); continue }
+                    let n = q.mr(1) & 0xFFFF
+                    if q.mr(0) != kura_abi.OK || n != dg_len(i) || q.mr(2) != 0x7F00_0001 || q.mr(3) & 0xFFFF != pa { good = false }
+                    let mut k: u64 = 0
+                    while k < n { if sys.get_byte(k) as u64 != (i + k) % 251 { good = false }; k += 1 }
+                    i += 1
+                }
+                n_out = i
+                ok_out = good && i == N17
+                // B → A：IPC で送り、A はリングから直接読む（IPC なし）
+                i = 0
+                while i < N17 {
+                    let n = dg_len(i)
+                    rbuf_fill(n, i * 3, 241)
+                    // SAFETY: ktest は単一スレッド
+                    sys.put_bytes(unsafe { &RBUF[0..n as usize] });
+                    sys.call(CAP_NET_OUT, kura_abi.NET_SENDTO, sys.words_for(n), [sb, n, 0x7F00_0001, pa]);
+                    i += 1
+                }
+                good = true
+                i = 0
+                let t1 = sys.time_ns()
+                while i < N17 && sys.time_ns() - t1 < 5_000_000_000 {
+                    match r.peek_dgram() {
+                        Some((dl, v6, sport, h, _)) => {
+                            let got = match r.read_dgram_to(rbuf_va(), 16384) { Some(g) => g, None => 0 }
+                            if dl != dg_len(i) || got != dl || v6 || sport != pb || h >> 32 != 0x7F00_0001 || !rbuf_check(got, i * 3, 241) { good = false }
+                            i += 1
+                        }
+                        None => sys.yield_now()
+                    }
+                }
+                n_in = i
+                ok_in = good && i == N17
+                // ホストのエコーサーバと 6000 バイト（送るときに断片に分け、戻りを組み立ててリングに置く）
+                rbuf_fill(6000, 7, 249)
+                r.write_dgram_from(false, HOST << 32, 0, ECHO_UDP, rbuf_va(), 6000);
+                let (c6, e6) = r.kick_dgrams(CAP_NET_OUT, sa)
+                kicks += 1
+                let t2 = sys.time_ns()
+                while r.peek_dgram().is_none() && sys.time_ns() - t2 < 5_000_000_000 { sys.yield_now() }
+                match r.peek_dgram() {
+                    Some((dl, _, sport, h, _)) => {
+                        let got = match r.read_dgram_to(rbuf_va(), 16384) { Some(g) => g, None => 0 }
+                        ok_host = c6 == 1 && e6 == kura_abi.OK && dl == 6000 && got == 6000 && sport == ECHO_UDP && h >> 32 == HOST && rbuf_check(6000, 7, 249)
+                    }
+                    None => {}
+                }
+                // リングの A には IPC の SendTo・RecvFrom は使えない
+                let d1 = sys.call(CAP_NET_OUT, kura_abi.NET_SENDTO, 1, [sa, 4, 0x7F00_0001, pb]).mr(0)
+                let d2 = sys.call(CAP_NET_OUT, kura_abi.NET_RECVFROM, 2, [sa, 64, 0, 0]).mr(0)
+                ok_deny = d1 == kura_abi.E_INVALID_ARGUMENT && d2 == kura_abi.E_INVALID_ARGUMENT
+                // 壊れた記録（長さ 0xFFFF）は残りごと捨てられ、その後の記録は送られる
+                let mut hdr: [22]u8 = [0; 22]
+                hdr[0] = 0xFF
+                hdr[1] = 0xFF
+                r.write(&hdr);
+                let (cb, eb) = r.kick_dgrams(CAP_NET_OUT, sa)
+                rbuf_fill(5, 0, 251)
+                r.write_dgram_from(false, 0x7F00_0001u64 << 32, 0, pb, rbuf_va(), 5);
+                let (cg, eg) = r.kick_dgrams(CAP_NET_OUT, sa)
+                kicks += 2
+                let t3 = sys.time_ns()
+                let mut q = sys.call(CAP_NET_OUT, kura_abi.NET_RECVFROM, 2, [sb, 928, 0, 0])
+                while q.mr(0) == kura_abi.E_TIMEOUT && sys.time_ns() - t3 < 2_000_000_000 { sys.yield_now(); q = sys.call(CAP_NET_OUT, kura_abi.NET_RECVFROM, 2, [sb, 928, 0, 0]) }
+                ok_bad = cb == 0 && eb == kura_abi.E_INVALID_ARGUMENT && cg == 1 && eg == kura_abi.OK && q.mr(0) == kura_abi.OK && q.mr(1) & 0xFFFF == 5
+            }
+            None => {}
+        }
+    }
+    if a.mr(0) == kura_abi.OK { sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [sa, 0, 0, 0]); }
+    if b.mr(0) == kura_abi.OK { sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [sb, 0, 0, 0]); }
+    let (s1, rf1, _) = tcp_stats(4)
+    io.puts("KTEST: N-17 UDP over the shared ring: ")
+    io.dec(n_out)
+    io.puts(" datagram(s) out and ")
+    io.dec(n_in)
+    io.puts(" in through the ring with ")
+    io.dec(kicks)
+    io.puts(" notification(s); host echo ")
+    io.puts(if ok_host { "6000 bytes" } else { "failed" })
+    io.puts("; server: ")
+    io.dec(s1 - s0)
+    io.puts(" sent from rings, ")
+    io.dec(rf1 - rf0)
+    io.puts(" refused\n")
+    result("N-17", ok_out && ok_in && ok_host && ok_deny && ok_bad && s1 - s0 >= N17 + 2 && rf1 - rf0 >= 1,
+        "UDP over the shared ring (zero-copy): datagram boundaries, source and data intact both ways and through the host echo (IP fragments); IPC SendTo/RecvFrom on a ringed socket and a corrupt record are refused")
+}
+
 /// IP の断片化と IPv6（FR-23）
 fn net_ip_tests() {
     // N-10：MTU を越える UDP のデータグラム（6000 バイト）をホストとの間で往復させる。送るときに IP の断片に分け、
@@ -2008,6 +2146,7 @@ fn net_tests() {
     net_tcp_loss_tests()
     net_ip_tests()
     net_ring_tests()
+    net_udp_ring_test()
     clock_tests()
 
     // I-2（SR-03）：ドライバに MSI-X の表を書き換えさせ、他のデバイスの再マップの項目・作られていない項目を指す割込みを出させる →

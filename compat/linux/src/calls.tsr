@@ -48,6 +48,7 @@ pub const ENOSPC: i64 = 28
 pub const ENOTEMPTY: i64 = 39
 pub const EIO: i64 = 5
 pub const ENETUNREACH: i64 = 101
+pub const ENOBUFS: i64 = 105
 pub const ECONNRESET: i64 = 104
 pub const EINPROGRESS: i64 = 115
 pub const ESRCH: i64 = 3
@@ -144,7 +145,13 @@ fn udp_bind(i: u64, port: u64) -> i64 {
     if fd(i).id != st.UNBOUND { return if port == 0 { 0 } else { -EINVAL } }
     let r = sys.call(CAP_NET, kura_abi.NET_UDP_BIND, 1, [port, 0, 0, 0])
     match r.mr(0) {
-        kura_abi.OK => { fd(i).id = r.mr(1); fd(i).port = r.mr(2); 0 }
+        kura_abi.OK => {
+            fd(i).id = r.mr(1)
+            fd(i).port = r.mr(2)
+            // ポリシーで共有リングを渡されていれば、データグラムもリングで運ぶ（尽きていれば IPC のまま）
+            ring.attach(CAP_NET, fd(i).id)
+            0
+        }
         kura_abi.E_PERMISSION_DENIED => -EACCES
         kura_abi.E_DELETE_FIRST => -EADDRINUSE
         _ => -ENOMEM
@@ -158,6 +165,18 @@ fn udp_send(i: u64, buf: u64, n: u64, d: SA) -> i64 {
     let b = udp_bind(i, 0)
     if b < 0 { return b }
     let dst = if d.ip == 0 { 0x7F00_0001 } else { d.ip }
+    if ring.has(fd(i).id) {
+        // 共有リング：データグラムを丸ごと送信領域に書いて知らせる（データは IPC を通らない）
+        let s0 = if n > 0 { mem.bytes(buf, n).as_ptr() as u64 } else { 0 }
+        let (h, l) = if d.v6 { (d.h, d.l) } else { (dst << 32, 0) }
+        return match ring.send_dgram(CAP_NET, fd(i).id, d.v6, h, l, d.port, s0, n) {
+            kura_abi.OK => n as i64
+            kura_abi.E_PERMISSION_DENIED => -EACCES
+            kura_abi.E_FAILED_LOOKUP => -ENETUNREACH
+            kura_abi.E_NOT_ENOUGH_MEMORY => -ENOBUFS
+            _ => -EINVAL
+        }
+    }
     let mut off: u64 = 0
     loop {
         let c = if n - off > sys.BYTES_MAX { sys.BYTES_MAX } else { n - off }
@@ -185,6 +204,20 @@ fn udp_recv(i: u64, buf: u64, n: u64, addr: u64, alenp: u64, nonblock: bool) -> 
     if fd(i).id == st.UNBOUND { return if nonblock || fd(i).nonblock { -EAGAIN } else { -1000 } }
     let mut got: u64 = 0
     let mut src = SA { v6: false, ip: 0, h: 0, l: 0, port: 0 }
+    if ring.has(fd(i).id) {
+        // 共有リング：記録を直接読む（IPC なし）
+        let (dl, v6, sport, h, l) = match ring.peek_dgram(fd(i).id) {
+            Some(x) => x
+            None => return if nonblock || fd(i).nonblock { -EAGAIN } else { -1000 }
+        }
+        let m = if n < dl { n } else { dl }
+        let d = if m > 0 { mem.bytes_mut(buf, m).as_ptr() as u64 } else { 0 }
+        got = match ring.recv_dgram(fd(i).id, d, m) { Some(g) => g, None => 0 }
+        src = if v6 { from6(h, l, sport) } else { SA { v6: false, ip: h >> 32, h: 0, l: 0, port: sport } }
+        if !src.v6 && src.ip == 0x7F00_0001 { src.ip = 0 }
+        write_sa(addr, alenp, fd(i).fam6, src)
+        return got as i64
+    }
     loop {
         let want = if n - got > sys.BYTES_MAX { sys.BYTES_MAX } else { n - got }
         let r = sys.call(CAP_NET, kura_abi.NET_RECVFROM6, 2, [fd(i).id, want | kura_abi.NET_RECV_PARTIAL, 0, 0])
@@ -558,7 +591,12 @@ pub fn close(i: i64) -> i64 {
 /// 最後の参照がなくなった資源を閉じる（パイプは pipe_ref が数える）
 fn release(f: &Fd) {
     match f.kind {
-        F_UDP => { if f.id != st.UNBOUND { net1(kura_abi.NET_CLOSE, f.id); } }
+        F_UDP => {
+            if f.id != st.UNBOUND {
+                ring.release(f.id)
+                net1(kura_abi.NET_CLOSE, f.id);
+            }
+        }
         // SAFETY: 互換レイヤは単一スレッド
         F_EVENTFD => unsafe { st.EVF_USED[(f.id as usize) % st.NEVF] = false }
         F_FILE | F_DIR => { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [f.id, 0, 0, 0]); }
@@ -882,6 +920,7 @@ fn readiness(i: i64) -> u32 {
         }
         F_UDP => {
             if f.id == st.UNBOUND { return 4 }
+            if ring.has(f.id) { return (if ring.peek_dgram(f.id).is_some() { 1 } else { 0 }) | 4 }
             let b = net1(kura_abi.NET_POLL, f.id).mr(1)
             (if b & kura_abi.NET_POLL_IN != 0 { 1 } else { 0 }) | 4
         }
@@ -1277,8 +1316,12 @@ fn terminate(wstatus: u64, code: u64) {
             io.dec(ring.BYTES_OUT)
             io.puts(" bytes out, ")
             io.dec(ring.KICKS)
+            io.puts(" notification(s), UDP ")
+            io.dec(ring.DGRAMS_OUT)
+            io.puts(" datagram(s) sent, ")
+            io.dec(ring.DGRAMS_IN)
         }
-        io.puts(" notification(s))\n")
+        io.puts(" received)\n")
         return
     }
     stop_threads(me)

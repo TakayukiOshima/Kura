@@ -282,6 +282,14 @@ def ring_check(out, app):
     return ok
 
 
+def udp_ring_check(out, app):
+    """Linux 互換レイヤの UDP のデータグラムが共有リングで運ばれたか（終了時の統計を見る）"""
+    m = re.search(app + r" exited with status \d+ \(.*UDP (\d+) datagram\(s\) sent, (\d+) received\)", out)
+    ok = m is not None and int(m.group(1)) > 0 and int(m.group(2)) > 0
+    print("UDP-RING-CHECK:", "PASS" if ok else "FAIL", app, ("%s datagram(s) sent and %s received through the shared ring" % m.groups()) if m else "no statistics")
+    return ok
+
+
 def elf_cet(path):
     """ELF の GNU property（PT_GNU_PROPERTY の NT_GNU_PROPERTY_TYPE_0、GNU_PROPERTY_X86_FEATURE_1_AND）の IBT・SHSTK の旗と、
     入口の最初の 4 バイトが ENDBR64 か"""
@@ -1824,7 +1832,7 @@ def main():
         ok = ("CET-CHECK: PASS" in cc and "LINK-CHECK: PASS" in lc and "KTEST: ALL PASSED" in out and "LINUX-TEST: done, 0 failure(s)" in out and "hello-linux exited with status 0" in out
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
-              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and attest_ok(out) and ring_check(out, "httpd-linux") and msi_check(out)
+              and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and attest_ok(out) and ring_check(out, "httpd-linux") and udp_ring_check(out, "hello-linux") and msi_check(out)
               and key_check(out) and "AUDIT-CHECK: PASS" in dc and clock_check(out)
               and (not use_secureboot() or ("KURA-BOOT: UEFI Secure Boot: enabled" in out and "KTEST: SB-1 PASS" in out)))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
