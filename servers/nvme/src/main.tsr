@@ -1,0 +1,206 @@
+//! NVMe ドライバ（基本設計書 7.3、FR-22）。virtio-blk ドライバ（servers/vblk）と同じ要求（abi の BLK_*・BLKDRV_*）を受けるので、
+//! ブロックサーバは区別しない。policy の vblk の項目の alt_pci・alt_image で、virtio-blk がなく NVMe（QEMU の 1b36:0010）が
+//! あればこのドライバが同じ名前・同じ権限で動く。非特権のサーバとして、root task から渡された BAR0・MSI-X のベクタ・
+//! DMA 用メモリ（IOMMU があればそのデバイス専用の IOSpace の中）だけを使う。
+//! 管理キューと I/O キューを 1 組ずつ（各 16 項目）作り、要求を 1 つずつ渡して完了を待つ。データはブロックサーバと共有する
+//! DMA 用メモリの BLKDRV_DATA_OFF から（PRP と PRP の一覧で渡す、ゼロコピー）。
+//! 完了は MSI-X の割込み（ベクタ 0）で知り、届かなくても 10 ms ごとに完了キューを見る。デバイスが書く値（完了の項目）は
+//! 番号と位相を確かめてから使う。
+
+use kura_libos.{io, sys, server, rt, inv, virtio}
+use kura_libos.virtio.{r32, w32, va, dma}
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
+
+const S_IRQ_NTFN: u64 = 64
+/// キューの項目の数（管理・I/O とも）
+const QS: u64 = 16
+/// DMA 用メモリの配置（データはページ 3 から 16 ページ、ブロックサーバと共有。その後ろにキュー・Identify・PRP の一覧）
+const ASQ_OFF: u64 = 19 * 4096
+const ACQ_OFF: u64 = 20 * 4096
+const IOSQ_OFF: u64 = 21 * 4096
+const IOCQ_OFF: u64 = 22 * 4096
+const IDENT_OFF: u64 = 23 * 4096
+const PRP_OFF: u64 = 24 * 4096
+const PAGES: u64 = 25
+
+/// レジスタ（BAR0）
+const CAP: u64 = 0x00
+const CC: u64 = 0x14
+const CSTS: u64 = 0x1C
+const AQA: u64 = 0x24
+const ASQ: u64 = 0x28
+const ACQ: u64 = 0x30
+
+/// 命令
+const OP_FLUSH: u64 = 0x00
+const OP_WRITE: u64 = 0x01
+const OP_READ: u64 = 0x02
+const ADM_CREATE_SQ: u64 = 0x01
+const ADM_CREATE_CQ: u64 = 0x05
+const ADM_IDENTIFY: u64 = 0x06
+
+/// 1 組のキュー（送信キューと完了キュー）
+struct Q {
+    sq: u64
+    cq: u64
+    qid: u64
+    tail: u64
+    head: u64
+    phase: u64
+    cid: u64
+}
+
+static mut REGS: u64 = 0
+static mut DSTRD: u64 = 0
+
+fn reg(off: u64) -> u64 {
+    // SAFETY: ドライバは単一スレッド
+    unsafe { REGS + off }
+}
+
+fn fail(what: &str) -> ! {
+    io.puts("nvme: ")
+    io.puts(what)
+    io.puts("\n")
+    loop { sys.wait(server.S_NTFN) }
+}
+
+fn doorbell(qid: u64, cq: bool) -> u64 {
+    // SAFETY: ドライバは単一スレッド
+    reg(0x1000 + (2 * qid + if cq { 1 } else { 0 }) * (4u64 << unsafe { DSTRD }))
+}
+
+/// 命令（64 バイト）を送信キューに置いて完了を待つ。cdw は CDW10〜15。戻り値は状態（0 = 成功、0xFFFF = デバイスが答えない）
+fn submit(q: &mut Q, op: u64, nsid: u64, prp1: u64, prp2: u64, cdw: [6]u64) -> u64 {
+    q.cid = (q.cid + 1) & 0xFFFF
+    let e = va(q.sq) + q.tail * 64
+    let mut k: u64 = 0
+    while k < 64 { w32(e + k, 0); k += 4 }
+    w32(e, op | (q.cid << 16))
+    w32(e + 4, nsid)
+    w32(e + 24, prp1 & 0xFFFF_FFFF)
+    w32(e + 28, prp1 >> 32)
+    w32(e + 32, prp2 & 0xFFFF_FFFF)
+    w32(e + 36, prp2 >> 32)
+    let mut i: u64 = 0
+    while i < 6 { w32(e + 40 + i * 4, cdw[i as usize]); i += 1 }
+    q.tail = (q.tail + 1) % QS
+    w32(doorbell(q.qid, false), q.tail)
+    let t0 = sys.time_ns()
+    loop {
+        let c = va(q.cq) + q.head * 16
+        let dw3 = r32(c + 12)
+        if (dw3 >> 16) & 1 == q.phase {
+            q.head += 1
+            if q.head == QS { q.head = 0; q.phase ^= 1 }
+            w32(doorbell(q.qid, true), q.head)
+            // 番号の違う完了（前の要求の時間切れの後に届いたもの）は捨てて待ち続ける
+            if dw3 & 0xFFFF == q.cid { return (dw3 >> 17) & 0x7FFF }
+            continue
+        }
+        if sys.time_ns() - t0 > 10_000_000_000 { return 0xFFFF }
+        sys.wait_timeout(server.S_NTFN, 10_000_000);
+    }
+}
+
+/// 読み書き：データ領域の先頭から blocks ブロック。PRP1 は 1 ページ目、2 ページなら PRP2 は 2 ページ目、それより多ければ PRP の一覧
+fn rw(q: &mut Q, write: bool, lba: u64, nlb: u64, blocks: u64) -> u64 {
+    let prp1 = dma(kura_abi.BLKDRV_DATA_OFF)
+    let prp2 = if blocks <= 1 { 0 } else if blocks == 2 { dma(kura_abi.BLKDRV_DATA_OFF + 4096) } else {
+        let mut i: u64 = 1
+        while i < blocks {
+            let a = dma(kura_abi.BLKDRV_DATA_OFF + i * 4096)
+            w32(va(PRP_OFF + (i - 1) * 8), a & 0xFFFF_FFFF)
+            w32(va(PRP_OFF + (i - 1) * 8 + 4), a >> 32)
+            i += 1
+        }
+        dma(PRP_OFF)
+    }
+    submit(q, if write { OP_WRITE } else { OP_READ }, 1, prp1, prp2, [lba & 0xFFFF_FFFF, lba >> 32, nlb - 1, 0, 0, 0])
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let inf = server.info()
+    if inf.dev_found == 0 { fail("no NVMe controller was granted") }
+    if inf.dma_pages < PAGES { fail("DMA memory is too small") }
+    let bar0 = virtio.bar_addr(0, 0, 0x2000)
+    if bar0 == 0 { fail("BAR0 is not mapped") }
+    // SAFETY: ドライバは単一スレッド
+    unsafe { REGS = bar0 }
+    let table = virtio.msix_find()
+    if table == 0 { fail("MSI-X table not found") }
+    let cap = r32(reg(CAP)) | (r32(reg(CAP + 4)) << 32)
+    // SAFETY: ドライバは単一スレッド
+    unsafe { DSTRD = (cap >> 32) & 0xF }
+    // 待つ時間の上限（CAP.TO は 500 ms 単位）
+    let to_ns = (((cap >> 24) & 0xFF) + 1) * 500_000_000
+    // 止める → 管理キューを設定 → 動かす（CC：4 KiB ページ、NVM 命令セット、送信 64 バイト・完了 16 バイトの項目）
+    w32(reg(CC), 0)
+    let mut t0 = sys.time_ns()
+    while r32(reg(CSTS)) & 1 != 0 { if sys.time_ns() - t0 > to_ns { fail("the controller did not stop") }; sys.yield_now() }
+    let mut k: u64 = 0
+    while k < 4 * 4096 { w32(va(ASQ_OFF + k), 0); k += 4 }
+    w32(reg(AQA), ((QS - 1) << 16) | (QS - 1))
+    w32(reg(ASQ), dma(ASQ_OFF) & 0xFFFF_FFFF)
+    w32(reg(ASQ + 4), dma(ASQ_OFF) >> 32)
+    w32(reg(ACQ), dma(ACQ_OFF) & 0xFFFF_FFFF)
+    w32(reg(ACQ + 4), dma(ACQ_OFF) >> 32)
+    virtio.msix_route(table)
+    if inv.mint(server.S_CNODE, S_IRQ_NTFN, server.S_CNODE, server.S_NTFN, kura_abi.R_ALL, 1) != kura_abi.OK { fail("mint irq notification") }
+    if inv.irq_set_notification(server.S_IRQ, S_IRQ_NTFN) != kura_abi.OK { fail("irq set notification") }
+    w32(reg(CC), 1 | (6 << 16) | (4 << 20))
+    t0 = sys.time_ns()
+    while r32(reg(CSTS)) & 1 == 0 {
+        if r32(reg(CSTS)) & 2 != 0 { fail("controller fatal status") }
+        if sys.time_ns() - t0 > to_ns { fail("the controller did not become ready") }
+        sys.yield_now()
+    }
+    let mut adm = Q { sq: ASQ_OFF, cq: ACQ_OFF, qid: 0, tail: 0, head: 0, phase: 1, cid: 0 }
+    // 名前空間 1 の Identify：大きさ（LBA の数）と LBA の大きさ
+    if submit(&mut adm, ADM_IDENTIFY, 1, dma(IDENT_OFF), 0, [0, 0, 0, 0, 0, 0]) != 0 { fail("identify namespace failed") }
+    let nsze = r32(va(IDENT_OFF)) | (r32(va(IDENT_OFF + 4)) << 32)
+    let flbas = r32(va(IDENT_OFF + 24)) >> 16 & 0xF
+    let lbads = (r32(va(IDENT_OFF + 128 + flbas * 4)) >> 16) & 0xFF
+    if lbads < 9 || lbads > 12 { fail("unsupported LBA size") }
+    let spb = 4096 >> lbads
+    let blocks = nsze / spb
+    // I/O キュー 1：完了キュー（割込みあり、ベクタ 0）→ 送信キュー
+    if submit(&mut adm, ADM_CREATE_CQ, 0, dma(IOCQ_OFF), 0, [((QS - 1) << 16) | 1, 3, 0, 0, 0, 0]) != 0 { fail("create I/O completion queue failed") }
+    if submit(&mut adm, ADM_CREATE_SQ, 0, dma(IOSQ_OFF), 0, [((QS - 1) << 16) | 1, (1 << 16) | 1, 0, 0, 0, 0]) != 0 { fail("create I/O submission queue failed") }
+    let mut ioq = Q { sq: IOSQ_OFF, cq: IOCQ_OFF, qid: 1, tail: 0, head: 0, phase: 1, cid: 0 }
+    io.puts("nvme: NVMe ")
+    io.dec((r32(reg(0x08)) >> 16) & 0xFFFF)
+    io.puts(".")
+    io.dec((r32(reg(0x08)) >> 8) & 0xFF)
+    io.puts(" controller ready, ")
+    io.dec(blocks * 4 / 1024)
+    io.puts(" MiB (")
+    io.dec(blocks)
+    io.puts(" blocks of 4 KiB, LBA ")
+    io.dec(1u64 << lbads)
+    io.puts(" bytes), MSI-X vector ")
+    io.hex(inf.dev_vector)
+    io.puts("\n")
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        let label = r.label()
+        let out: [4]u64 = if label == kura_abi.BLK_INFO {
+            [kura_abi.OK, blocks, kura_abi.BLKDRV_MAX_BLOCKS, 1]
+        } else if label == kura_abi.BLK_READ || label == kura_abi.BLK_WRITE {
+            let b = r.mr(0)
+            let n = r.mr(1)
+            if n == 0 || n > kura_abi.BLKDRV_MAX_BLOCKS || b >= blocks || n > blocks - b { [kura_abi.E_RANGE, 0, 0, 0] } else {
+                let st = rw(&mut ioq, label == kura_abi.BLK_WRITE, b * spb, n * spb, n)
+                if st == 0 { [kura_abi.OK, n, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, st, 0, 0] }
+            }
+        } else if label == kura_abi.BLK_FLUSH {
+            let st = submit(&mut ioq, OP_FLUSH, 1, 0, 0, [0, 0, 0, 0, 0, 0])
+            if st == 0 { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, st, 0, 0] }
+        } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 4, out)
+    }
+}

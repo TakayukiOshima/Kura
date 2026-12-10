@@ -1,5 +1,6 @@
 //! virtio 1.0 の PCI デバイス（modern）の共通部分（FR-22）：ベンダ固有の capability の解析、初期化と機能の交渉、
-//! MSI-X、virtqueue（split ring）。ドライバ（servers/vnet・servers/vblk）が使う。
+//! MSI-X、virtqueue（split ring）。ドライバ（servers/vnet・servers/vblk・servers/vcon）が使う。
+//! MMIO の読み書き・BAR・MSI-X・DMA 用メモリの補助は virtio でない PCI のドライバ（servers/nvme・servers/e1000e）も使う。
 //! 構成空間は root task が渡した写し（ServerInfo.dev_cfg）から読み、BAR はマップ済みの範囲だけを使う。
 //! DMA 用メモリは ServerInfo.dma_pa（IOMMU があれば IOVA）で、デバイスに渡すアドレスは dma(off) で求める。
 
@@ -30,15 +31,15 @@ pub fn w32(a: u64, v: u64) { unsafe { std.intrinsics.volatile_store(a as *mut u3
 // SAFETY: 同上
 pub fn w64(a: u64, v: u64) { unsafe { std.intrinsics.volatile_store(a as *mut u64, v) } }
 
-fn cfg8(i: u64) -> u64 { server.info().dev_cfg[(i & 255) as usize] as u64 }
-fn cfg32(i: u64) -> u64 { cfg8(i) | (cfg8(i + 1) << 8) | (cfg8(i + 2) << 16) | (cfg8(i + 3) << 24) }
+pub fn cfg8(i: u64) -> u64 { server.info().dev_cfg[(i & 255) as usize] as u64 }
+pub fn cfg32(i: u64) -> u64 { cfg8(i) | (cfg8(i + 1) << 8) | (cfg8(i + 2) << 16) | (cfg8(i + 3) << 24) }
 
 /// DMA 用メモリの中の位置 off の、ドライバの仮想アドレスとデバイスから見たアドレス
 pub fn va(off: u64) -> u64 { server.DMA_VA + off }
 pub fn dma(off: u64) -> u64 { server.info().dma_pa[((off / 4096) % 64) as usize] + off % 4096 }
 
 /// BAR bar の中の [off, off + len) をドライバの仮想アドレスにする（範囲外なら 0）
-fn bar_addr(bar: u64, off: u64, len: u64) -> u64 {
+pub fn bar_addr(bar: u64, off: u64, len: u64) -> u64 {
     if bar >= 6 { return 0 }
     let i = server.info()
     let base = i.dev_bar_va[bar as usize]
@@ -109,19 +110,7 @@ pub fn begin(d: &Dev, want_lo: u64, need_lo: u64) -> Result[u64, &'static str] {
     w32(d.common + 0x0C, 1 | (hi & 2))
     w8(d.common + 0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK)
     if r8(d.common + 0x14) & ST_FEATURES_OK == 0 { return Err("features not accepted") }
-    // MSI-X の表の 0 番：このコアの Local APIC へ、root task が割り当てたベクタで届ける。構成の変化の割込みは使わない
-    // 割込みの再マップがあれば、root task が渡した再マップ形式のアドレス（カーネルの表の項目の番号だけを持つ）を書く
-    let inf = server.info()
-    if inf.dev_msi_addr != 0 {
-        w32(d.msix_table, inf.dev_msi_addr)
-        w32(d.msix_table + 4, 0)
-        w32(d.msix_table + 8, inf.dev_msi_data)
-    } else {
-        w32(d.msix_table, 0xFEE0_0000 | (sys.apic_id() << 12))
-        w32(d.msix_table + 4, 0)
-        w32(d.msix_table + 8, inf.dev_vector)
-    }
-    w32(d.msix_table + 12, 0)
+    msix_route(d.msix_table)
     w16(d.common + 0x10, 0xFFFF)
     Ok(acc)
 }
@@ -185,4 +174,36 @@ impl Vq {
         self.last_used = (self.last_used + 1) & 0xFFFF
         Some((id, len))
     }
+}
+
+/// MSI-X の表（構成空間の写しの capability 0x11 が指す BAR の中。項目 0 の 16 バイトがマップされていなければ 0）
+pub fn msix_find() -> u64 {
+    if server.info().dev_found == 0 { return 0 }
+    let mut p = cfg8(0x34) & 0xFC
+    let mut guard = 0
+    while p != 0 && p < 0xF0 && guard < 48 {
+        if cfg8(p) == 0x11 {
+            let t = cfg32(p + 4)
+            return bar_addr(t & 7, t & !7, 16)
+        }
+        p = cfg8(p + 1) & 0xFC
+        guard += 1
+    }
+    0
+}
+
+/// MSI-X の表の 0 番：このコアの Local APIC へ、root task が割り当てたベクタで届ける。
+/// 割込みの再マップがあれば、root task が渡した再マップ形式のアドレス（カーネルの表の項目の番号だけを持つ）を書く
+pub fn msix_route(table: u64) {
+    let inf = server.info()
+    if inf.dev_msi_addr != 0 {
+        w32(table, inf.dev_msi_addr)
+        w32(table + 4, 0)
+        w32(table + 8, inf.dev_msi_data)
+    } else {
+        w32(table, 0xFEE0_0000 | (sys.apic_id() << 12))
+        w32(table + 4, 0)
+        w32(table + 8, inf.dev_vector)
+    }
+    w32(table + 12, 0)
 }

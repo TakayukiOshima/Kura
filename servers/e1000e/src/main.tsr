@@ -1,0 +1,282 @@
+//! Intel 82574L（e1000e、QEMU の 8086:10d3）のドライバ（基本設計書 7.3、FR-22）。virtio-net ドライバ（servers/vnet）と同じく
+//! ネットワークサーバと abi の NETDRV_* でやり取りするので、ネットワークサーバは区別しない。policy の vnet の項目の
+//! alt_pci・alt_image で、virtio-net がなく e1000e があればこのドライバが同じ名前・同じ権限で動く。
+//! 非特権のサーバとして、root task から渡された BAR0（MMIO）・MSI-X のベクタ・DMA 用メモリ（IOMMU があればそのデバイス専用の
+//! IOSpace の中）だけを使う。記述子は従来の形（legacy、16 バイト）で、受信・送信とも 32 個。バッファは vnet と同じ位置
+//! （NETDRV_RX_BUF_OFF・NETDRV_TX_BUF_OFF、各 2 KiB）で、フレームは NETDRV_HDR バイト後ろから置く（ゼロコピー）。
+//! デバイスが書く値（受信の長さ・状態）は範囲を確かめてから使う。割込みは MSI-X（IVAR で受信・送信・その他をベクタ 0 に）で、
+//! 届かなくても 10 ms ごとに記述子を見る。
+
+use kura_libos.{io, sys, server, rt, inv, virtio}
+use kura_libos.virtio.{r32, w8, w32, va, dma}
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
+
+const NQ: u64 = 32
+const NET: u64 = server.S_POLICY_CAPS
+const S_IRQ_NTFN: u64 = 64
+/// 記述子の輪（DMA 用メモリのページ 0 が受信、ページ 2 が送信）
+const RXR_OFF: u64 = 0
+const TXR_OFF: u64 = 2 * 4096
+
+// レジスタ（BAR0）
+const CTRL: u64 = 0x0000
+const STATUS: u64 = 0x0008
+const ICR: u64 = 0x00C0
+const IMS: u64 = 0x00D0
+const IMC: u64 = 0x00D8
+const IVAR: u64 = 0x00E4
+const RCTL: u64 = 0x0100
+const TCTL: u64 = 0x0400
+const TIPG: u64 = 0x0410
+const RDBAL: u64 = 0x2800
+const RDBAH: u64 = 0x2804
+const RDLEN: u64 = 0x2808
+const RDH: u64 = 0x2810
+const RDT: u64 = 0x2818
+const TDBAL: u64 = 0x3800
+const TDBAH: u64 = 0x3804
+const TDLEN: u64 = 0x3808
+const TDH: u64 = 0x3810
+const TDT: u64 = 0x3818
+const MTA: u64 = 0x5200
+const RAL0: u64 = 0x5400
+const RAH0: u64 = 0x5404
+
+static mut REGS: u64 = 0
+
+fn reg(off: u64) -> u64 {
+    // SAFETY: ドライバは単一スレッド
+    unsafe { REGS + off }
+}
+
+fn hexd(v: u64) -> u8 { (if v < 10 { 48 + v } else { 87 + v }) as u8 }
+
+fn fail(what: &str) -> ! {
+    io.puts("e1000e: ")
+    io.puts(what)
+    io.puts("\n")
+    loop { sys.wait(server.S_NTFN) }
+}
+
+fn rx_desc(i: u64) -> u64 { va(RXR_OFF + i * 16) }
+fn tx_desc(i: u64) -> u64 { va(TXR_OFF + i * 16) }
+
+/// 受信の記述子 i を空にしてデバイスに渡せる形にする
+fn rx_arm(i: u64) {
+    let a = dma(kura_abi.NETDRV_RX_BUF_OFF + i * kura_abi.NETDRV_BUF_SIZE + kura_abi.NETDRV_HDR)
+    let d = rx_desc(i)
+    w32(d, a & 0xFFFF_FFFF)
+    w32(d + 4, a >> 32)
+    w32(d + 8, 0)
+    w32(d + 12, 0)
+}
+
+/// 送信の記述子 i：DMA のアドレス a から len バイト（EOP・IFCS・RS）
+fn tx_set(i: u64, a: u64, len: u64) {
+    let d = tx_desc(i)
+    w32(d, a & 0xFFFF_FFFF)
+    w32(d + 4, a >> 32)
+    w32(d + 8, len | ((1 | 2 | 8) << 24))
+    w32(d + 12, 0)
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let inf = server.info()
+    if inf.dev_found == 0 { fail("no e1000e device was granted") }
+    if inf.dma_pages < kura_abi.NETDRV_DMA_PAGES { fail("DMA memory is too small") }
+    let bar0 = virtio.bar_addr(0, 0, 0x6000)
+    if bar0 == 0 { fail("BAR0 is not mapped") }
+    // SAFETY: ドライバは単一スレッド
+    unsafe { REGS = bar0 }
+    let table = virtio.msix_find()
+    if table == 0 { fail("MSI-X table not found") }
+    // リセットして割込みを止める
+    w32(reg(IMC), 0xFFFF_FFFF)
+    w32(reg(CTRL), r32(reg(CTRL)) | (1 << 26))
+    let t0 = sys.time_ns()
+    while r32(reg(CTRL)) & (1 << 26) != 0 { if sys.time_ns() - t0 > 1_000_000_000 { fail("reset did not finish") }; sys.yield_now() }
+    w32(reg(IMC), 0xFFFF_FFFF)
+    r32(reg(ICR));
+    // リンクを上げる（SLU）、速度は自動（ASDE）
+    w32(reg(CTRL), r32(reg(CTRL)) | (1 << 6) | (1 << 5))
+    // MAC アドレス（EEPROM から読み込まれた受信アドレス 0）
+    let lo = r32(reg(RAL0))
+    let hi = r32(reg(RAH0))
+    let mac = lo | ((hi & 0xFFFF) << 32)
+    w32(reg(RAH0), (hi & 0xFFFF) | (1 << 31))
+    let mut k: u64 = 0
+    while k < 128 { w32(reg(MTA + k * 4), 0); k += 1 }
+    // 受信：記述子の輪とバッファ（2 KiB、ブロードキャストを受け、CRC は外す）
+    k = 0
+    while k < NQ { rx_arm(k); k += 1 }
+    w32(reg(RDBAL), dma(RXR_OFF) & 0xFFFF_FFFF)
+    w32(reg(RDBAH), dma(RXR_OFF) >> 32)
+    w32(reg(RDLEN), NQ * 16)
+    w32(reg(RDH), 0)
+    w32(reg(RDT), NQ - 1)
+    // EN・MPE（マルチキャストをすべて受ける：IPv6 の近隣探索・DHCPv6）・BAM・SECRC
+    w32(reg(RCTL), 2 | (1 << 4) | (1 << 15) | (1 << 26))
+    // 送信
+    k = 0
+    while k < NQ { tx_set(k, 0, 0); w32(tx_desc(k) + 12, 1); k += 1 }
+    w32(reg(TDBAL), dma(TXR_OFF) & 0xFFFF_FFFF)
+    w32(reg(TDBAH), dma(TXR_OFF) >> 32)
+    w32(reg(TDLEN), NQ * 16)
+    w32(reg(TDH), 0)
+    w32(reg(TDT), 0)
+    w32(reg(TIPG), 10 | (8 << 10) | (6 << 20))
+    w32(reg(TCTL), 2 | 8 | (0x10 << 4) | (0x40 << 12))
+    // 割込み：MSI-X の項目 0 に、受信（RxQ0）・送信（TxQ0）・その他を IVAR で向ける
+    virtio.msix_route(table)
+    if inv.mint(server.S_CNODE, S_IRQ_NTFN, server.S_CNODE, server.S_NTFN, kura_abi.R_ALL, 1) != kura_abi.OK { fail("mint irq notification") }
+    if inv.irq_set_notification(server.S_IRQ, S_IRQ_NTFN) != kura_abi.OK { fail("irq set notification") }
+    w32(reg(IVAR), 8 | (8 << 8) | (8 << 16) | (1 << 31))
+    // 受信（RXT0）・送信の完了（TXDW）・リンクの変化（LSC）・キューごとの原因（RxQ0・TxQ0・その他）
+    w32(reg(IMS), 0x80 | 0x1 | 0x4 | (1 << 20) | (1 << 22) | (1 << 24))
+    io.puts("e1000e: 82574L ready, MAC ")
+    k = 0
+    while k < 6 {
+        let b = (mac >> (8 * k)) & 0xFF
+        io.putc(hexd(b >> 4))
+        io.putc(hexd(b & 15))
+        if k < 5 { io.putc(58) }
+        k += 1
+    }
+    io.puts(if r32(reg(STATUS)) & 2 != 0 { ", link up" } else { ", link down (waiting)" })
+    io.puts(", MSI-X vector ")
+    io.hex(inf.dev_vector)
+    io.puts("\n")
+    let h = sys.call(NET, kura_abi.NETDRV_HELLO, 1, [mac, 0, 0, 0])
+    if h.err() != kura_abi.OK || h.mr(0) != kura_abi.OK { fail("network server refused the driver") }
+    // 受信：次に見る記述子。送信：次に使う記述子と、まだ完了していない最古の記述子
+    let mut rx_next: u64 = 0
+    let mut tx_tail: u64 = 0
+    let mut tx_clean: u64 = 0
+    let mut tx_busy: u64 = 0
+    let mut pending: u64 = 1
+    loop {
+        // 送信の完了を回収する（DD）
+        while tx_busy > 0 && (r32(tx_desc(tx_clean) + 12) & 1) != 0 {
+            tx_clean = (tx_clean + 1) % NQ
+            tx_busy -= 1
+        }
+        // 受信したフレームを渡し、記述子を戻す
+        let mut got = false
+        loop {
+            let d = rx_desc(rx_next)
+            let st = r32(d + 12) & 0xFF
+            if st & 1 == 0 { break }
+            let len = r32(d + 8) & 0xFFFF
+            // 1 つのバッファに収まった完全なフレーム（EOP）で、エラーのないものだけ
+            if st & 2 != 0 && (r32(d + 12) >> 8) & 0xFF == 0 && len >= 14 && len <= kura_abi.NETDRV_BUF_SIZE - kura_abi.NETDRV_HDR {
+                let r = sys.call(NET, kura_abi.NETDRV_RX, 2, [rx_next, len, 0, 0])
+                if r.err() == kura_abi.OK && r.mr(0) == kura_abi.OK { pending += r.mr(1) }
+                if r.err() == kura_abi.OK && r.mr(0) == kura_abi.E_ILLEGAL_OPERATION {
+                    // ネットワークサーバが再起動した：もう一度 Hello を送る
+                    sys.call(NET, kura_abi.NETDRV_HELLO, 1, [mac, 0, 0, 0]);
+                }
+            }
+            rx_arm(rx_next)
+            w32(reg(RDT), rx_next)
+            rx_next = (rx_next + 1) % NQ
+            got = true
+        }
+        // 送るフレームを引き取る（記述子 i はバッファ i を使う）
+        let mut sent = false
+        while pending > 0 && tx_busy < NQ - 1 {
+            let slot = tx_tail
+            let off = kura_abi.NETDRV_TX_BUF_OFF + slot * kura_abi.NETDRV_BUF_SIZE
+            let r = sys.call(NET, kura_abi.NETDRV_TX_PULL, 1, [slot, 0, 0, 0])
+            let len = r.mr(1)
+            if r.err() != kura_abi.OK || len == 0 || len > kura_abi.NETDRV_BUF_SIZE - kura_abi.NETDRV_HDR { pending = 0; break }
+            tx_set(slot, dma(off + kura_abi.NETDRV_HDR), len)
+            tx_tail = (tx_tail + 1) % NQ
+            tx_busy += 1
+            sent = true
+            pending = r.mr(2)
+        }
+        if sent { w32(reg(TDT), tx_tail) }
+        let _ = got
+        // 割込み（badge 1）か、ネットワークサーバからの送信の知らせ（badge 2）を待つ。割込みが来なくても 10 ms で見直す
+        let (_, bits) = sys.wait_timeout(server.S_NTFN, 10_000_000)
+        if bits & 1 != 0 { r32(reg(ICR)); }
+        if bits & 2 != 0 { pending = 1 }
+        if bits & 8 != 0 && tx_busy < NQ - 1 {
+            // 結合テスト（SR-03）：DMA 用メモリの外（IOVA 0x1000_0000）を読む送信をデバイスに渡す。IOMMU が読みを拒み、フォールトが記録される
+            tx_set(tx_tail, 0x1000_0000, 64)
+            tx_tail = (tx_tail + 1) % NQ
+            tx_busy += 1
+            w32(reg(TDT), tx_tail)
+            io.puts("e1000e: test: gave the device a DMA descriptor outside its IOSpace\n")
+        }
+        if bits & 16 != 0 {
+            // 結合テスト（SR-03 の割込みの再マップ）：vnet と同じく、MSI-X の表を書き換えて割込みを出させる
+            let (c0, t0) = msi_attempt(table, &mut tx_tail, &mut tx_clean, &mut tx_busy, 0xFEE0_0000 | (sys.apic_id() << 12), inf.dev_vector)
+            let own = (inf.dev_msi_addr >> 5) & 0x7FFF
+            let (c1, t1) = msi_attempt(table, &mut tx_tail, &mut tx_clean, &mut tx_busy, 0xFEE0_0000 | ((own ^ 1) << 5) | 0x10, 0)
+            let (c2, t2) = msi_attempt(table, &mut tx_tail, &mut tx_clean, &mut tx_busy, 0xFEE0_0000 | (255 << 5) | 0x10, 0)
+            virtio.msix_route(table)
+            io.puts("e1000e: test: forged MSIs: compatibility format ")
+            io.dec(c0)
+            io.puts(" delivered (sent ")
+            io.dec(t0)
+            io.puts("), another device's remapping entry ")
+            io.dec(c1)
+            io.puts(" delivered (sent ")
+            io.dec(t1)
+            io.puts("), missing entry ")
+            io.dec(c2)
+            io.puts(" delivered (sent ")
+            io.dec(t2)
+            io.puts(")\n")
+            pending = 1
+        }
+        if bits & 4 != 0 {
+            // 結合テスト（T-05）：異常終了して root task に再起動させる（policy で ktest だけが badge 4 で signal できる）
+            io.puts("e1000e: crashing on request (null pointer write)\n")
+            // SAFETY: 意図的に未マップのアドレスへ書き、ページフォールトを起こす
+            unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
+        }
+    }
+}
+
+/// 試験：MSI-X の表の 0 番を (addr, data) にして送信を 1 つ出し、完了（＝デバイスが割込みを出そうとした）を待つ間に
+/// 届いた割込みを数える。戻り値は（届いた数、完了した送信の数）
+fn msi_attempt(table: u64, tail: &mut u64, clean: &mut u64, busy: &mut u64, addr: u64, data: u64) -> (u64, u64) {
+    w32(table + 12, 1)
+    w32(table, addr)
+    w32(table + 4, 0)
+    w32(table + 8, data)
+    w32(table + 12, 0)
+    sys.nbrecv(server.S_NTFN, 0);
+    // 前の試み（届かなかった割込み）の原因を消す：残っていると、デバイスは次の割込みを出さない
+    r32(reg(ICR));
+    if *busy >= NQ - 1 { return (0, 0) }
+    let slot = *tail
+    let off = kura_abi.NETDRV_TX_BUF_OFF + slot * kura_abi.NETDRV_BUF_SIZE
+    let mut k: u64 = 0
+    // 宛先も送信元も 0 の 60 バイトのフレーム（どこにも届かない）
+    while k < kura_abi.NETDRV_HDR + 60 { w8(va(off + k), 0); k += 1 }
+    tx_set(slot, dma(off + kura_abi.NETDRV_HDR), 60)
+    *tail = (*tail + 1) % NQ
+    *busy += 1
+    w32(reg(TDT), *tail)
+    let mut irqs: u64 = 0
+    let mut done: u64 = 0
+    let t0 = sys.time_ns()
+    while sys.time_ns() - t0 < 300_000_000 {
+        let r = sys.nbrecv(server.S_NTFN, 0)
+        if r.err() == kura_abi.OK && r.badge() & 1 != 0 { irqs += 1; r32(reg(ICR)); }
+        while *busy > 0 && (r32(tx_desc(*clean) + 12) & 1) != 0 {
+            *clean = (*clean + 1) % NQ
+            *busy -= 1
+            done += 1
+        }
+        sys.yield_now()
+    }
+    (irqs, done)
+}

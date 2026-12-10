@@ -940,11 +940,26 @@ extern "C" fn _start(bootinfo: u64) -> ! {
         if sp.pci_vendor != 0 {
             // SAFETY: root task は単一スレッド
             let g = unsafe { &mut GRANTS[i as usize] }
-            if dev.grant(sp.pci_vendor, sp.pci_device, 0x40 + i, g) {
+            let mut found = dev.grant(sp.pci_vendor, sp.pci_device, 0x40 + i, g)
+            let mut ven = sp.pci_vendor
+            let mut did = sp.pci_device
+            if !found && sp.alt_vendor != 0 && dev.grant(sp.alt_vendor, sp.alt_device, 0x40 + i, g) {
+                // 代わりのデバイス（FR-22）：そのドライバを同じ名前・同じ権限で動かす（再起動でも同じプログラム）
+                found = true
+                ven = sp.alt_vendor
+                did = sp.alt_device
+                ps[i as usize].image = sp.alt_image
+                io.puts("root: ")
+                io.put_bytes(sp.name)
+                io.puts(": using the alternative driver ")
+                io.put_bytes(sp.alt_image)
+                io.puts("\n")
+            }
+            if found {
                 io.puts("root: PCI device ")
-                io.hex(sp.pci_vendor)
+                io.hex(ven)
                 io.puts(":")
-                io.hex(sp.pci_device)
+                io.hex(did)
                 io.puts(" -> ")
                 io.put_bytes(sp.name)
                 io.puts(" (MSI-X vector ")
@@ -1082,7 +1097,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             let mut ir: u64 = 0
             let mut q: usize = 0
             // SAFETY: root task は単一スレッド
-            while q < 12 { if unsafe { GRANTS[q].msi_addr } != 0 { ir = 2 }; q += 1 }
+            while q < 16 { if unsafe { GRANTS[q].msi_addr } != 0 { ir = 2 }; q += 1 }
             out = [kura_abi.OK, (if e == kura_abi.OK { 1 } else { 0 }) | ir | (info << 8), n2, addr]
         } else if label == kura_abi.ROOT_MEMORY {
             // PR-09：サーバごとのメモリ使用量（サーバの Untyped から作ったもの）

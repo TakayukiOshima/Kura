@@ -232,7 +232,8 @@ fn show_bdf(bus: u64, dev: u64, func: u64) {
 
 // ---------------- サーバへの割当て ----------------
 
-pub const MAX_DEV_PAGES: usize = 64
+/// 1 つのデバイスに渡す BAR のページの最大数（e1000e は BAR0・BAR1 が 128 KiB ずつと MSI-X の表）
+pub const MAX_DEV_PAGES: usize = 128
 /// サーバごとの割当て（root の起動時に一度だけ作り、サーバの再起動のたびに複製して渡す）
 @derive(Clone, Copy)
 pub struct Grant {
@@ -242,8 +243,8 @@ pub struct Grant {
     pub func: u64
     pub vector: u64
     pub npages: usize
-    pub page_slot: [64]u64
-    pub page_va: [64]u64
+    pub page_slot: [128]u64
+    pub page_va: [128]u64
     pub bar_va: [6]u64
     pub bar_size: [6]u64
     pub cfg: [256]u8
@@ -262,7 +263,7 @@ pub struct Grant {
 }
 
 pub fn empty_grant() -> Grant {
-    Grant { found: false, bus: 0, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 64], page_va: [0; 64], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], iommu: false, mmio: false, ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64], ios: 0, irq_slot: 0, msi_addr: 0, msi_data: 0 }
+    Grant { found: false, bus: 0, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 128], page_va: [0; 128], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], iommu: false, mmio: false, ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64], ios: 0, irq_slot: 0, msi_addr: 0, msi_data: 0 }
 }
 
 /// TPM の locality 0 のレジスタ（4 KiB）を切り出して g に記録する（SR-07）。locality 1〜4 は渡さない
