@@ -263,6 +263,16 @@ pub fn debug_stats(which: u64) -> (u64, u64, u64, u64) {
     (r.rdx, r.r8, r.r9, r.r10)
 }
 
+/// コア core のビッグカーネルロックの統計（PR-10、kura_abi.SYS_DEBUG_STATS の 6・7）：
+/// [取った回数, 待たされた回数, 待ったサイクル, 持っていたサイクル, 最大の待ち, ロックなしの syscall の数, コアの数]
+pub fn lock_stats(core: u64) -> [7]u64 {
+    let mut a = Regs.new(kura_abi.SYS_DEBUG_STATS, 6, core)
+    syscall(&mut a)
+    let mut b = Regs.new(kura_abi.SYS_DEBUG_STATS, 7, core)
+    syscall(&mut b)
+    [a.rdx, a.r8, a.r9, a.r10, b.rdx, b.r8, b.r9]
+}
+
 /// Untyped（cptr）とそこから作ったものの（大きさ、使っている量）（kura_abi.SYS_DEBUG_STATS の 3）
 pub fn debug_untyped_usage(cptr: u64) -> (u64, u64) {
     let mut r = Regs.new(kura_abi.SYS_DEBUG_STATS, 3, cptr)

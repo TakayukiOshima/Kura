@@ -34,6 +34,8 @@ pub fn this_core() -> u64 { smp.this_core() }
 
 /// コアごとに、IA32_FS_BASE に書いてある値（ユーザは FS ベースを変えられない：CR4.FSGSBASE は立てない。変えるのは L_TCB_SET_TLS だけ）
 static mut FS_LOADED: [64]u64 = [0; 64]
+/// ロックを取らずに処理した syscall から戻るところ（コアごと。kura_prepare_return が見て下ろす）
+static mut LOCKLESS_RET: [64]u64 = [0; 64]
 static mut FS_KNOWN: [64]bool = [false; 64]
 
 /// スレッドローカル記憶（FS ベース）を v にする。同じ値なら MSR を書かない
@@ -88,11 +90,38 @@ fn fastpath_target(ci: u64, tp: u64, ep: u64, now: u64) -> u64 {
     rp
 }
 
+/// ロックを取らない syscall（PR-10）：カーネルのオブジェクトに触れず、呼んだスレッドの context とこのコアの欄だけを使うもの。
+/// いまは時刻の読取り（SYS_DEBUG_TIME）だけ。処理したら true（ユーザへはそのまま同じスレッドで戻る）。
+///
+/// ロックなしで安全な理由：このコアの current は他のコアが書き換えても、その前に退避（REQ_EVICT）を送って
+/// このコアが処理し終えるのを待つ。syscall の間は割込みを止めているので、要求はユーザへ戻った直後に割込みの入口で処理され、
+/// それまで TCB は残る。ここで書くのは呼んだスレッド自身の context（ユーザのレジスタ）と syscall の回数だけ。
+/// 実時間の差（clock.OFFSET）はアトミックに読む
+fn fast_syscall(ci: u64) -> bool {
+    let tp = sched.core(ci).current
+    if tp == 0 || phys.va(tp) != gdt.percpu(ci).current_tcb { return false }
+    let t = tcb(tp)
+    if t.foreign_abi != 0 || t.ctx[ipc.RAX] != kura_abi.SYS_DEBUG_TIME { return false }
+    let now = cpu.rdtsc()
+    t.syscalls += 1
+    let ns = sched.ticks_to_ns(now)
+    t.ctx[ipc.RDX] = ns
+    t.ctx[ipc.R8] = now
+    t.ctx[ipc.R9] = kura_kernel.clock.realtime(ns)
+    t.ctx[ipc.R10] = kura_kernel.clock.source()
+    t.ctx[ipc.RAX] = kura_abi.OK
+    smp.count_lockless()
+    // SAFETY: このコアの欄
+    unsafe { LOCKLESS_RET[(ci & 63) as usize] = 1 }
+    true
+}
+
 /// syscall の処理（entry.S から呼ばれる。レジスタは現在の TCB に保存済み）
 @export
 pub extern "C" fn kura_syscall() {
     // IBRS をカーネルに入るたびに立てる CPU では、ここで立てる（間接分岐より前、Spectre v2）
     spec.enter_kernel()
+    if smp.active() && fast_syscall(this_core()) { return }
     // ビッグカーネルロック（kura_prepare_return がユーザへ戻る直前に放す）
     smp.lock()
     let ci = this_core()
@@ -213,7 +242,7 @@ pub extern "C" fn kura_syscall() {
             t.ctx[ipc.RAX] = kura_abi.OK
         }
         kura_abi.SYS_DEBUG_STATS => {
-            // 性能要件の測定値（デバッグ用）。RDI = 0：メモリ（PR-09）、1：割込みの遅延（PR-04、サイクル）、2：割込みの遅延の最大、3：Untyped の使用量、4・5：1・2 のうち待たされる理由がなかったもの
+            // 性能要件の測定値（デバッグ用）。RDI = 0：メモリ（PR-09）、1：割込みの遅延（PR-04、サイクル）、2：割込みの遅延の最大、3：Untyped の使用量、4・5：1・2 のうち待たされる理由がなかったもの、6・7：ロックの統計（PR-10）
             // SAFETY: 起動時に一度だけ書かれる
             if unsafe { DEBUG_SYSCALLS } {
                 let (a, b, c, d) = match t.ctx[ipc.RDI] {
@@ -222,6 +251,14 @@ pub extern "C" fn kura_syscall() {
                     2 => { let (n, _, _, _, mx) = stats.irq_latency(0); (n, mx, 0, 0) }
                     4 => { let (n, p50, p99, p999, _) = stats.irq_latency(1); (n, p50, p99, p999) }
                     5 => { let (n, _, _, _, mx) = stats.irq_latency(1); (n, mx, 0, 0) }
+                    // 6・7：コア RSI のビッグカーネルロックの統計（PR-10）。6：（取った回数, 待たされた回数, 待ったサイクル, 持っていたサイクル）、
+                    // 7：（最大の待ち, ロックを取らずに処理した syscall の数, 動いているコアの数, 0）
+                    6 => { let l = smp.lock_stats(t.ctx[ipc.RSI]); (l[0], l[1], l[2], l[4]) }
+                    7 => {
+                        let l = smp.lock_stats(t.ctx[ipc.RSI])
+                        // SAFETY: 起動時に書かれる
+                        (l[3], l[5], unsafe { smp.NCORES }, 0)
+                    }
                     // 3：RSI の Untyped（とそこから作ったもの）の（大きさ、使っている量）
                     3 => match cspace.lookup(&t.cspace_root.cap, t.ctx[ipc.RSI]) {
                         Ok(sl) => if cte(sl).cap.typ() == kura_abi.OBJ_UNTYPED && !untyped.is_device(&cte(sl).cap) {
@@ -459,6 +496,15 @@ fn save_fpu(ci: u64) {
 @export
 extern "C" fn kura_prepare_return() -> u64 {
     let ci = this_core()
+    // SAFETY: このコアの欄
+    if smp.active() && unsafe { LOCKLESS_RET[(ci & 63) as usize] } != 0 {
+        // ロックを取らずに処理した syscall：スレッド・アドレス空間・FPU・FS・CET はそのまま。ロックは持っていない
+        // SAFETY: 同上
+        unsafe { LOCKLESS_RET[(ci & 63) as usize] = 0 }
+        pcid.before_return(ci)
+        spec.leave_kernel()
+        return gdt.percpu(ci).current_tcb
+    }
     loop {
         let now = cpu.rdtsc()
         // SAFETY: ビッグカーネルロックの内側

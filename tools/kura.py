@@ -1024,7 +1024,7 @@ NON_ESSENTIAL = ("linux", "httpd", "drv", "drvdep", "ktest")
 
 
 def perf_report(out):
-    """性能要件（PR-01・02・03・04・08・09）の測定値を要件と並べる。時間の判定は KVM のときだけ（TCG の値はエミュレーションの速さ）。メモリ使用量はいつも判定する。
+    """性能要件（PR-01・02・03・04・08・09・10）の測定値を要件と並べる。時間の判定は KVM のときだけ（TCG の値はエミュレーションの速さ）。メモリ使用量はいつも判定する。
     GitHub Actions の KVM は入れ子の仮想化なので、VM exit を伴う操作は実機より大きく出る"""
     kvm = os.path.exists("/dev/kvm")
     lines = []
@@ -1075,6 +1075,15 @@ def perf_report(out):
              round((used - apps) / 1024, 1), "MiB", 64, timing=False)
     else:
         line("PR-09", "memory in use at idle", None, "MiB", 64, timing=False)
+    # PR-10：スケーラビリティ（目標値は Linux との比較が要るので未設定）。ロックを取らない syscall と取る syscall の、コアを増やしたときの伸び
+    for what, pat in (("time reads without the kernel lock", r"PR-10 time syscall \(no kernel lock\): 1 core (\d+)/s, (\d+) cores (\d+)/s"),
+                      ("yield under the big kernel lock", r"PR-10 yield \(big kernel lock\): 1 core (\d+)/s, (\d+) cores (\d+)/s")):
+        m = re.search(pat, out)
+        if m:
+            one, n, many = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            lines.append("PERF: PR-10 %s: 1 core %s/s, %d cores %s/s (x%.2f, ideal x%d; reference only)" % (what, "{:,}".format(one), n, "{:,}".format(many), many / one if one else 0, n))
+        else:
+            lines.append("PERF: PR-10 %s: not measured" % what)
     lines.append("PERF: measured %s" % ("under KVM" if kvm else "under TCG emulation (no /dev/kvm): the values are not comparable with the targets"))
     return lines
 

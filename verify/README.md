@@ -24,10 +24,12 @@ Tsurugi のコードから検証用の表現を出力する機能（LR-12）が�
 java -cp tla2tools.jar tlc2.TLC -workers 4 KuraCap
 ```
 
+（`KuraSmpSync` は `.cfg` の `SPECIFICATION FairSpec` で公平性付きの仕様を検査し、`PROPERTIES` の時相の性質も確かめる）
+
 | 仕様 | 性質 | 結果（TLC） |
 |---|---|---|
 | `tla/KuraCap.tla` | Mint・Delete・Revoke を任意の順で：権限が増えない、親は生きている、Revoke 後に子孫なし | 8,779 状態、違反なし |
-| `tla/KuraSmpSync.tla` | ビッグカーネルロックとスレッドの退避の要求：行き詰まらない、解放した TCB をどのコアも使わない、ロックは 1 コアだけ（3 コア・2 スレッド） | 728 状態、違反なし。要求元が待たずに解放する誤った版では NoUseAfterFree の違反を検出する |
+| `tla/KuraSmpSync.tla` | ビッグカーネルロック（チケットロック）・スレッドの退避の要求・ロックを取らない syscall（PR-10）：行き詰まらない、解放した TCB をどのコアも使わない（ロックなしの syscall が書く TCB も含む）、ロックは 1 コアだけ、待つコアの番号は重ならない、ロックを待つコアはいずれ取る（弱い公平性の下の NoStarvation、3 コア・2 スレッド） | 41,777 状態、違反なし。要求元が待たずに解放する誤った版では NoUseAfterFree の違反を、IPI が届いていてもロックなしの syscall を出し続けられる版では NoStarvation の違反を検出する |
 | `tla/KuraIpcTimeout.tla` | 期限切れのスレッドだけが Timeout で起き、待ち行列とタイムアウト待ちの両方から外れる | 2,474 状態、違反なし |
 
 ## 未着手
