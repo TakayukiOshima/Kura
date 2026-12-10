@@ -4,6 +4,8 @@
 //!   /data     virtio-blk のディスクの上の KuraFS（読み書き、servers/fs/src/kfs.tsr）
 //!   /data/audit 監査ログ（FR-27）。FS_DIR_AUDIT を持つ相手（監査サーバ）だけが使え、FS_DIR_DATA では触れない。
 //!             追記専用：書込みはファイルの末尾にだけ、切詰め・改名はできない（古いセグメントの削除だけは許す）
+//!   /tmp      メモリの上の KuraFS（読み書き、起動ごとに空。FS_DIR_TMP）
+//! /data と /tmp はシンボリックリンク・モード（rwx）・所有者を持つ（kfs.tsr、kura_abi の FS_SYMLINK などの説明）。
 //! どちらを使えるかは Endpoint の badge で決まる（下位 12 ビット：公開ディレクトリのビット、ビット 12：読取、ビット 13：書込、9.1）。
 //! パスを正規化した結果が許された公開ディレクトリの外に出れば PermissionDenied を返し、監査に記録する（T-07）。
 //! ハンドルは開いた相手（badge）に結び付き、他の相手は使えない。
@@ -22,6 +24,7 @@ const DATA: &str = "/data"
 const AUDIT: &str = "/data/audit"
 const ETC: &str = "/srv/etc"
 const ETC_PREFIX: &str = "etc/"
+const TMP: &str = "/tmp"
 
 /// システムのファイル（Linux の動的リンカ・共有ライブラリ・実行ファイル）：署名済み initrd の lib/・lib64/・bin/（読取専用）
 const LIB: &str = "/lib"
@@ -41,6 +44,8 @@ const H_ROFILE: u64 = 1
 const H_WWWDIR: u64 = 2
 const H_FILE: u64 = 3
 const H_DIR: u64 = 4
+/// シンボリックリンクそのもの（FS_O_NOFOLLOW で開いたもの。Stat・Fchown だけ使える）
+const H_LINK: u64 = 5
 const NH: usize = 64
 
 @derive(Clone, Copy)
@@ -51,14 +56,18 @@ struct Handle {
     off: u64
     len: u64
     ino: u64
+    /// ディスク：装置（kfs.DEV_DISK・DEV_TMP）
+    dev: u64
     write: bool
+    /// 読める（r の権限があった。FS_O_PATH で開いたものは読めない）
+    read: bool
     /// 監査ログの領域のファイル（追記専用）
     append: bool
 }
 
-fn free_h() -> Handle { Handle { kind: H_FREE, owner: 0, off: 0, len: 0, ino: 0, write: false, append: false } }
+fn free_h() -> Handle { Handle { kind: H_FREE, owner: 0, off: 0, len: 0, ino: 0, dev: 0, write: false, read: false, append: false } }
 
-static mut HS: [64]Handle = [Handle { kind: 0, owner: 0, off: 0, len: 0, ino: 0, write: false, append: false }; 64]
+static mut HS: [64]Handle = [Handle { kind: 0, owner: 0, off: 0, len: 0, ino: 0, dev: 0, write: false, read: false, append: false }; 64]
 
 fn h(i: u64) -> &'static mut Handle {
     // SAFETY: ファイルサーバは単一スレッド
@@ -122,16 +131,56 @@ const AREA_AUDIT: u64 = 4
 const AREA_LIB: u64 = 5
 const AREA_LIB64: u64 = 6
 const AREA_BIN: u64 = 7
+const AREA_TMP: u64 = 8
+
+/// KuraFS の領域か（シンボリックリンク・モードを持つ）。装置
+fn kfs_area(area: u64) -> bool { area == AREA_DATA || area == AREA_AUDIT || area == AREA_TMP }
+fn area_dev(area: u64) -> u64 { if area == AREA_TMP { kfs.DEV_TMP } else { kfs.DEV_DISK } }
+/// モード・所有者・リンクを変えてよい領域（監査ログの領域は除く）
+fn plain_area(area: u64) -> bool { area == AREA_DATA || area == AREA_TMP }
 
 /// 要求のパス（IPC バッファの from から n バイト）を正規化し、公開ディレクトリと相対パスに分ける。
 /// 許されていなければ PermissionDenied。戻り値は（エラー、領域、相対パスの開始、長さ）。正規化したパスは out
-fn resolve(badge: u64, from: u64, n: u64, write: bool, out: &mut [256]u8) -> (u64, u64, usize, usize) {
+/// シンボリックリンクは辿り（途中は常に、最後の名前は nofollow_last でなければ）、辿った先も最初から確かめ直す。
+/// KuraFS の領域なら、その装置を選んでおく
+fn resolve(badge: u64, from: u64, n: u64, write: bool, nofollow_last: bool, out: &mut [256]u8) -> (u64, u64, usize, usize) {
     // from・n はクライアントの値（改名では 2 つ目のパスの位置 = 1 つ目の長さ）：IPC バッファの外なら拒む（足し算の桁あふれも防ぐ）
     if from > sys.BYTES_MAX || n > sys.BYTES_MAX { return (kura_abi.E_INVALID_ARGUMENT, AREA_NONE, 0, 0) }
     let mut p: [256]u8 = [0; 256]
-    let mut i: u64 = 0
-    while i < n && i < 256 { p[i as usize] = sys.get_byte(from + i); i += 1 }
-    let k = match normalize(&p[0..i as usize], out) { Some(k) => k, None => return (kura_abi.E_PERMISSION_DENIED, AREA_NONE, 0, 0) }
+    let mut pn: usize = 0
+    while (pn as u64) < n && pn < 256 { p[pn] = sys.get_byte(from + pn as u64); pn += 1 }
+    let mut hops: u64 = 0
+    loop {
+        let (e, area, s, k) = resolve_bytes(badge, &p[0..pn], write, out)
+        if e != kura_abi.OK || !kfs_area(area) { return (e, area, s, k) }
+        kfs.select(area_dev(area))
+        let (li, ls, le) = kfs.link_at(&out[s..k], !nofollow_last)
+        if li == 0 { return (e, area, s, k) }
+        hops += 1
+        if hops > kura_abi.FS_SYMLINK_HOPS { return (kura_abi.E_TOO_MANY_LINKS, AREA_NONE, 0, 0) }
+        let mut t: [256]u8 = [0; 256]
+        let tl = match kfs.readlink(li, &mut t) { Some(x) => x, None => 0 }
+        if tl == 0 { return (kura_abi.E_FAILED_LOOKUP, AREA_NONE, 0, 0) }
+        // 新しいパス：行き先が絶対パスならそれ、相対パスならリンクのあるディレクトリ（"/data/a/"）の後ろに続ける。残りの名前を足す
+        let mut q: [256]u8 = [0; 256]
+        let mut qn: usize = 0
+        let dir_end = if t[0] == 47 { 0 } else { s + ls }
+        let rest = k - (s + le)
+        if dir_end + tl + rest > 256 { return (kura_abi.E_RANGE, AREA_NONE, 0, 0) }
+        let mut j: usize = 0
+        while j < dir_end { q[qn] = out[j]; qn += 1; j += 1 }
+        j = 0
+        while j < tl { q[qn] = t[j]; qn += 1; j += 1 }
+        j = s + le
+        while j < k { q[qn] = out[j]; qn += 1; j += 1 }
+        p = q
+        pn = qn
+    }
+}
+
+/// パス p を正規化し、公開ディレクトリと相対パスに分ける（resolve の 1 段）
+fn resolve_bytes(badge: u64, p: &[]u8, write: bool, out: &mut [256]u8) -> (u64, u64, usize, usize) {
+    let k = match normalize(p, out) { Some(k) => k, None => return (kura_abi.E_PERMISSION_DENIED, AREA_NONE, 0, 0) }
     if badge & kura_abi.FS_BADGE_READ == 0 { return (kura_abi.E_PERMISSION_DENIED, AREA_NONE, 0, 0) }
     if write && badge & kura_abi.FS_BADGE_WRITE == 0 { return (kura_abi.E_PERMISSION_DENIED, AREA_NONE, 0, 0) }
     let q = &out[0..k]
@@ -168,6 +217,12 @@ fn resolve(badge: u64, from: u64, n: u64, write: bool, out: &mut [256]u8) -> (u6
         }
         None => {}
     }
+    if badge & kura_abi.FS_DIR_TMP != 0 {
+        match under(q, TMP) {
+            Some(s) => return (kura_abi.OK, AREA_TMP, s, k),
+            None => {}
+        }
+    }
     if badge & kura_abi.FS_DIR_DATA != 0 {
         match under(q, DATA) {
             Some(s) => return (if kfs.mounted() { kura_abi.OK } else { kura_abi.E_FAILED_LOOKUP }, AREA_DATA, s, k),
@@ -200,24 +255,27 @@ fn new_handle(x: Handle) -> Option[u64] {
 fn owned(i: u64, badge: u64) -> bool { i > 0 && i < NH as u64 && h(i).kind != H_FREE && h(i).owner == badge }
 
 /// 消した inode を指しているハンドルを使えなくする
-fn forget_ino(ino: u64) {
+fn forget_ino(dev: u64, ino: u64) {
     let mut i: u64 = 1
     while i < NH as u64 {
-        if (h(i).kind == H_FILE || h(i).kind == H_DIR) && h(i).ino == ino { *h(i) = free_h() }
+        if (h(i).kind == H_FILE || h(i).kind == H_DIR || h(i).kind == H_LINK) && h(i).dev == dev && h(i).ino == ino { *h(i) = free_h() }
         i += 1
     }
 }
 
-fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
+/// ディスクのハンドルか（装置を選んで使う）
+fn disk_h(x: u64) -> bool { h(x).kind == H_FILE || h(x).kind == H_DIR || h(x).kind == H_LINK }
+
+fn open(badge: u64, n: u64, flags: u64, mode: u64, owner: u64) -> [4]u64 {
     let write = flags & (kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE | kura_abi.FS_O_TRUNC) != 0
     let mut norm: [256]u8 = [0; 256]
-    let (e, area, s, k) = resolve(badge, 0, n, write, &mut norm)
+    let (e, area, s, k) = resolve(badge, 0, n, write, flags & kura_abi.FS_O_NOFOLLOW != 0, &mut norm)
     if e != kura_abi.OK { return [e, 0, 0, 0] }
     let rel = &norm[s..k]
     if initrd_area(area) {
         if rel.len() == 0 {
             // ディレクトリのハンドルの off は領域（ReadDir で接頭辞を選ぶ）
-            return match new_handle(Handle { kind: H_WWWDIR, owner: badge, off: area, len: 0, ino: 0, write: false, append: false }) {
+            return match new_handle(Handle { kind: H_WWWDIR, owner: badge, off: area, len: 0, ino: 0, dev: 0, write: false, read: true, append: false }) {
                 Some(x) => [kura_abi.OK, x, 0, kfs.T_DIR]
                 None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
             }
@@ -233,33 +291,50 @@ fn open(badge: u64, n: u64, flags: u64) -> [4]u64 {
         // SAFETY: name[0..j] は ASCII（パスのバイト列）
         let nm = unsafe { std.intrinsics.str_from_utf8_unchecked(&name[0..j]) }
         let (off, len) = match boot.initrd_find(initrd(), nm) { Some(x) => x, None => return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
-        return match new_handle(Handle { kind: H_ROFILE, owner: badge, off: off as u64, len: len as u64, ino: 0, write: false, append: false }) {
+        return match new_handle(Handle { kind: H_ROFILE, owner: badge, off: off as u64, len: len as u64, ino: 0, dev: 0, write: false, read: true, append: false }) {
             Some(x) => [kura_abi.OK, x, len as u64, kfs.T_FILE]
             None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
         }
     }
-    // /data（/data/audit は追記専用：切詰めはできない）
+    // /data・/tmp（/data/audit は追記専用：切詰めはできない）
     if area == AREA_AUDIT && flags & kura_abi.FS_O_TRUNC != 0 { return [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
-    let mut ino = kfs.lookup(rel)
+    let (we, found) = kfs.walk(rel)
+    let mut ino = found
+    let mut created = false
     if ino == 0 {
-        if flags & kura_abi.FS_O_CREATE == 0 { return [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
-        let (ce, ci) = kfs.create(rel, kfs.T_FILE)
+        if we == kura_abi.E_PERMISSION_DENIED || flags & kura_abi.FS_O_CREATE == 0 { return [we, 0, 0, 0] }
+        let (ce, ci) = kfs.make(rel, kfs.T_FILE, if area == AREA_AUDIT { 0 } else { mode }, owner, &rel[0..0])
         if ce != kura_abi.OK { return [ce, 0, 0, 0] }
         ino = ci
+        created = true
     } else if flags & kura_abi.FS_O_CREATE != 0 && flags & kura_abi.FS_O_EXCL != 0 {
         return [kura_abi.E_DELETE_FIRST, 0, 0, 0]
     }
     let t = kfs.itype(ino)
+    let dev = area_dev(area)
+    let path_only = flags & kura_abi.FS_O_PATH != 0
+    if t == kfs.T_LINK {
+        // FS_O_NOFOLLOW で最後の名前がリンク：読取専用ならリンクそのもののハンドル
+        if write { return [kura_abi.E_TOO_MANY_LINKS, 0, 0, 0] }
+        return match new_handle(Handle { kind: H_LINK, owner: badge, off: 0, len: 0, ino: ino, dev: dev, write: false, read: false, append: false }) {
+            Some(x) => [kura_abi.OK, x, kfs.isize(ino), t]
+            None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
+        }
+    }
     if t == kfs.T_DIR {
         if write { return [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
     } else if flags & kura_abi.FS_O_DIR != 0 {
         return [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0]
     }
+    // パーミッション：書くには w、読むには r（FS_O_PATH は状態を見るだけなので要らない。作ったばかりのファイルは作った相手が書ける）
+    let can_read = kfs.may(ino, kfs.P_R)
+    if !created && write && !kfs.may(ino, kfs.P_W) { return [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+    if !write && !path_only && !can_read { return [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
     if t == kfs.T_FILE && flags & kura_abi.FS_O_TRUNC != 0 {
         kfs.truncate(ino, 0);
         kfs.sync();
     }
-    match new_handle(Handle { kind: if t == kfs.T_DIR { H_DIR } else { H_FILE }, owner: badge, off: 0, len: 0, ino: ino, write: write, append: area == AREA_AUDIT }) {
+    match new_handle(Handle { kind: if t == kfs.T_DIR { H_DIR } else { H_FILE }, owner: badge, off: 0, len: 0, ino: ino, dev: dev, write: write, read: can_read && !path_only, append: area == AREA_AUDIT }) {
         Some(x) => [kura_abi.OK, x, kfs.isize(ino), t]
         None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
     }
@@ -271,14 +346,20 @@ extern "C" fn _start(info: u64) -> ! {
     if server.info().policy_caps == 0 || server.info().shm_pages < kura_abi.BLKDRV_DMA_PAGES || !kfs.mount() {
         io.puts("fs: /data is not available (no block device)\n")
     }
+    kfs.mount_tmp()
     let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
     loop {
         let badge = r.badge()
         let label = r.label()
         let mut len: u64 = 4
+        // Stat の MR4〜6（モード、uid、gid）
+        let mut ext: [3]u64 = [0; 3]
+        // ハンドルを使う要求：そのハンドルの装置を選ぶ
+        let hx = if label == kura_abi.FS_READDIR { r.mr(1) } else { r.mr(0) }
+        if owned(hx, badge) && disk_h(hx) { kfs.select(h(hx).dev) }
         let mut out: [4]u64 = match label {
-            kura_abi.FS_OPEN => open(badge, r.mr(0), r.mr(1))
-            kura_abi.FS_OPENDIR => open(badge, r.mr(0), kura_abi.FS_O_DIR)
+            kura_abi.FS_OPEN => open(badge, r.mr(0), r.mr(1), r.mr(2), r.mr(3))
+            kura_abi.FS_OPENDIR => open(badge, r.mr(0), kura_abi.FS_O_DIR, 0, 0)
             kura_abi.FS_READ => {
                 let x = r.mr(0)
                 let pos = r.mr(1)
@@ -294,6 +375,8 @@ extern "C" fn _start(info: u64) -> ! {
                     sys.put_bytes(&img[start as usize..(start + n) as usize])
                     len = sys.words_for(n)
                     [kura_abi.OK, n, 0, 0]
+                } else if h(x).kind == H_FILE && !h(x).read {
+                    [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
                 } else if h(x).kind == H_FILE {
                     let mut buf: [928]u8 = [0; 928]
                     let n = kfs.read_at(h(x).ino, pos, want, &mut buf)
@@ -318,9 +401,13 @@ extern "C" fn _start(info: u64) -> ! {
                 let x = r.mr(0)
                 if !owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
                     let k = h(x).kind
-                    if k == H_ROFILE { [kura_abi.OK, h(x).len, 0, kfs.T_FILE] }
-                    else if k == H_WWWDIR { [kura_abi.OK, 0, 0, kfs.T_DIR] }
-                    else { [kura_abi.OK, kfs.isize(h(x).ino), kfs.imtime(h(x).ino), kfs.itype(h(x).ino)] }
+                    if k == H_ROFILE { ext[0] = 0o444; [kura_abi.OK, h(x).len, 0, kfs.T_FILE] }
+                    else if k == H_WWWDIR { ext[0] = 0o555; [kura_abi.OK, 0, 0, kfs.T_DIR] }
+                    else {
+                        let i = h(x).ino
+                        ext = [kfs.imode(i), kfs.iuid(i), kfs.igid(i)]
+                        [kura_abi.OK, kfs.isize(i), kfs.imtime(i), kfs.itype(i)]
+                    }
                 }
             }
             kura_abi.FS_CLOSE => {
@@ -359,6 +446,8 @@ extern "C" fn _start(info: u64) -> ! {
                         i += 1
                     }
                     res
+                } else if h(x).kind == H_DIR && !h(x).read {
+                    [kura_abi.E_PERMISSION_DENIED, 0, 0, 0]
                 } else if h(x).kind == H_DIR {
                     let mut name: [64]u8 = [0; 64]
                     match kfs.dir_entry(h(x).ino, idx, &mut name) {
@@ -382,16 +471,16 @@ extern "C" fn _start(info: u64) -> ! {
             }
             kura_abi.FS_UNLINK | kura_abi.FS_MKDIR => {
                 let mut norm: [256]u8 = [0; 256]
-                let (e, area, s, k) = resolve(badge, 0, r.mr(0), true, &mut norm)
-                if e != kura_abi.OK { [e, 0, 0, 0] } else if area != AREA_DATA && area != AREA_AUDIT { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                let (e, area, s, k) = resolve(badge, 0, r.mr(0), true, true, &mut norm)
+                if e != kura_abi.OK { [e, 0, 0, 0] } else if !kfs_area(area) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
                 // 監査ログで消せるのは古いセグメント（ファイル）だけ
                 else if area == AREA_AUDIT && label == kura_abi.FS_UNLINK && (r.mr(1) == 1 || k - s <= 5) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
                 else if label == kura_abi.FS_MKDIR {
-                    let (ce, _) = kfs.create(&norm[s..k], kfs.T_DIR)
+                    let (ce, _) = kfs.make(&norm[s..k], kfs.T_DIR, if area == AREA_AUDIT { 0 } else { r.mr(2) }, r.mr(3), &norm[0..0])
                     [ce, 0, 0, 0]
                 } else {
                     let (ue, ino) = kfs.remove(&norm[s..k], r.mr(1) == 1)
-                    if ue == kura_abi.OK { forget_ino(ino) }
+                    if ue == kura_abi.OK { forget_ino(area_dev(area), ino) }
                     [ue, 0, 0, 0]
                 }
             }
@@ -400,11 +489,15 @@ extern "C" fn _start(info: u64) -> ! {
                 let n2 = r.mr(1)
                 let mut a: [256]u8 = [0; 256]
                 let mut b: [256]u8 = [0; 256]
-                let (e1, ar1, s1, k1) = resolve(badge, 0, n1, true, &mut a)
-                let (e2, ar2, s2, k2) = resolve(badge, n1, n2, true, &mut b)
-                if e1 != kura_abi.OK { [e1, 0, 0, 0] } else if e2 != kura_abi.OK { [e2, 0, 0, 0] } else if ar1 != AREA_DATA || ar2 != AREA_DATA { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                let (e1, ar1, s1, k1) = resolve(badge, 0, n1, true, true, &mut a)
+                let (e2, ar2, s2, k2) = resolve(badge, n1, n2, true, true, &mut b)
+                if e1 != kura_abi.OK { [e1, 0, 0, 0] } else if e2 != kura_abi.OK { [e2, 0, 0, 0] }
+                else if !plain_area(ar1) || !plain_area(ar2) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                // /data と /tmp の間は動かせない（Linux の EXDEV）
+                else if ar1 != ar2 { [kura_abi.E_ALIGNMENT, 0, 0, 0] } else {
+                    kfs.select(area_dev(ar1))
                     let (re, gone) = kfs.rename(&a[s1..k1], &b[s2..k2])
-                    if gone != 0 { forget_ino(gone) }
+                    if gone != 0 { forget_ino(area_dev(ar1), gone) }
                     [re, 0, 0, 0]
                 }
             }
@@ -415,6 +508,64 @@ extern "C" fn _start(info: u64) -> ! {
                     [if ok { kura_abi.OK } else { kura_abi.E_ILLEGAL_OPERATION }, 0, 0, 0]
                 }
             }
+            kura_abi.FS_SYMLINK => {
+                let n1 = r.mr(0)
+                let n2 = r.mr(1)
+                let mut norm: [256]u8 = [0; 256]
+                if n2 == 0 || n2 > kura_abi.FS_LINK_MAX || n1 > sys.BYTES_MAX || n1 + n2 > sys.BYTES_MAX { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    let (e, area, s, k) = resolve(badge, 0, n1, true, true, &mut norm)
+                    if e != kura_abi.OK { [e, 0, 0, 0] } else if !plain_area(area) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                        let mut t: [256]u8 = [0; 256]
+                        let mut j: u64 = 0
+                        while j < n2 { t[j as usize] = sys.get_byte(n1 + j); j += 1 }
+                        let (ce, _) = kfs.make(&norm[s..k], kfs.T_LINK, r.mr(2), r.mr(3), &t[0..n2 as usize])
+                        [ce, 0, 0, 0]
+                    }
+                }
+            }
+            kura_abi.FS_READLINK => {
+                let mut norm: [256]u8 = [0; 256]
+                let (e, area, s, k) = resolve(badge, 0, r.mr(0), false, true, &mut norm)
+                if e != kura_abi.OK { [e, 0, 0, 0] } else if !kfs_area(area) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    let (we, ino) = kfs.walk(&norm[s..k])
+                    let mut t: [256]u8 = [0; 256]
+                    if ino == 0 { [we, 0, 0, 0] } else {
+                        match kfs.readlink(ino, &mut t) {
+                            Some(n) => {
+                                sys.put_bytes(&t[0..n])
+                                len = sys.words_for(n as u64)
+                                [kura_abi.OK, n as u64, 0, 0]
+                            }
+                            None => [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0]
+                        }
+                    }
+                }
+            }
+            kura_abi.FS_CHMOD | kura_abi.FS_CHOWN => {
+                let mut norm: [256]u8 = [0; 256]
+                let nofollow = label == kura_abi.FS_CHOWN && r.mr(3) == 1
+                let (e, area, s, k) = resolve(badge, 0, r.mr(0), true, nofollow, &mut norm)
+                // 公開ディレクトリそのもの（/data・/tmp）は変えられない
+                if e != kura_abi.OK { [e, 0, 0, 0] } else if !plain_area(area) || k == s { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                    let (we, ino) = kfs.walk(&norm[s..k])
+                    if ino == 0 { [we, 0, 0, 0] } else {
+                        if label == kura_abi.FS_CHMOD { kfs.set_mode(ino, r.mr(1)) } else { kfs.set_owner(ino, r.mr(1), r.mr(2)) }
+                        kfs.sync();
+                        [kura_abi.OK, 0, 0, 0]
+                    }
+                }
+            }
+            kura_abi.FS_FCHMOD | kura_abi.FS_FCHOWN => {
+                let x = r.mr(0)
+                if badge & kura_abi.FS_BADGE_WRITE == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                else if !owned(x, badge) || !disk_h(x) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+                // 監査ログの領域と、公開ディレクトリそのもの（ルートの inode）は変えられない
+                else if h(x).append || h(x).ino == kfs.ROOT { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                    if label == kura_abi.FS_FCHMOD { kfs.set_mode(h(x).ino, r.mr(1)) } else { kfs.set_owner(h(x).ino, r.mr(1), r.mr(2)) }
+                    kfs.sync();
+                    [kura_abi.OK, 0, 0, 0]
+                }
+            }
             _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
         }
         if out[0] == kura_abi.E_PERMISSION_DENIED { audit_denied(label, badge) }
@@ -423,6 +574,12 @@ extern "C" fn _start(info: u64) -> ! {
         if label == kura_abi.FS_OPEN && out[0] == kura_abi.OK && out[3] == kfs.T_FILE && h(out[1]).kind == H_ROFILE {
             sys.crate_ipcbuf_set(4, h(out[1]).off + 1)
             len = 5
+        }
+        if label == kura_abi.FS_STAT && out[0] == kura_abi.OK {
+            sys.crate_ipcbuf_set(4, ext[0])
+            sys.crate_ipcbuf_set(5, ext[1])
+            sys.crate_ipcbuf_set(6, ext[2])
+            len = 7
         }
         if out[0] == kura_abi.E_PERMISSION_DENIED && label == kura_abi.FS_WRITE { out[1] = 0 }
         r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)

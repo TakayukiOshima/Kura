@@ -3,12 +3,16 @@
 //!   ブロック 1..      ブロックの使用ビットマップ（全ブロック分。管理領域も使用中）
 //!   その後            inode 表（128 バイト × 32 個 / ブロック）。inode 1 が /data
 //!   その後            データ
-//! inode：0 種別（0 空き・1 ファイル・2 ディレクトリ）u32、4 リンク数 u32、8 大きさ u64、16 更新時刻（ns）u64、
+//! inode：0 種別（0 空き・1 ファイル・2 ディレクトリ・3 シンボリックリンク）u32、4 リンク数 u32、8 大きさ u64、16 更新時刻（ns）u64、
 //!        24 直接ブロック × 20（u32）、104 間接ブロック（u32、1024 個のブロック番号）、
 //!        108 二重間接ブロック（u32、1024 個の間接ブロックの番号。それぞれ 1024 個のブロック番号）。
 //!        ファイルは最大 (20 + 1024 + 1024 × 1024) × 4096 = 4,299,243,520 バイト（約 4 GiB）。
 //!        ディレクトリは直接と間接だけ（最大 4,276,224 バイト、66,816 項目）。
 //!        二重間接ブロックの欄は以前の版では常に 0 なので、以前の版のディスクはそのまま読み書きできる。
+//!        112 モード u32（ビット 31 が立っていれば下位 12 ビットが rwx などのモード。0 なら既定：ファイル 0644・ディレクトリ 0755・
+//!        リンク 0777。以前の版のディスクはこの欄が 0 なので既定になる）、116 uid u32、120 gid u32。
+//!        シンボリックリンクの行き先（最大 255 バイト）はファイルと同じくデータブロックに置き、大きさがその長さ。
+//! 同じ形を /tmp（メモリの上の装置、起動ごとに作る）にも使う：select で装置を切り替える（装置ごとの位置の表、キャッシュは共有）。
 //! ディレクトリの項目は 64 バイト：0 inode 番号 u32（0 は空き）、4 名前の長さ u8、5 種別 u8、8 名前（最大 56 バイト）。
 //! 書込みはライトスルー：操作ごとに、汚れたブロックを汚した順（データ → inode → ディレクトリ）にディスクへ書く。
 //! ジャーナルはない：途中で止まっても、使用中のブロックを二重に使うことはない（ビットマップを先に書く）が、
@@ -33,6 +37,16 @@ pub const NAME_MAX: u64 = 56
 pub const ROOT: u64 = 1
 pub const T_FILE: u64 = 1
 pub const T_DIR: u64 = 2
+pub const T_LINK: u64 = 3
+/// モード・uid・gid の欄（inode の中の位置）。モードのビット 31 は「モードを設定済み」
+const MODE_OFF: u64 = 112
+const UID_OFF: u64 = 116
+const GID_OFF: u64 = 120
+const MODE_SET: u64 = 1 << 31
+/// 装置：ブロックサーバの上の /data と、メモリの上の /tmp
+pub const DEV_DISK: u64 = 0
+pub const DEV_TMP: u64 = 1
+const TMP_BYTES: usize = 2097152
 /// 二重間接ブロックの欄（inode の中の位置）と、そこから先のファイルのブロックの番号の始まり
 const IND_OFF: u64 = 104
 const DIND_OFF: u64 = 108
@@ -58,6 +72,62 @@ pub fn mounted() -> bool {
     // SAFETY: ファイルサーバは単一スレッド（この module の static mut はすべて同じ）
     unsafe { MOUNTED }
 }
+
+// ---------------- 装置（/data と /tmp） ----------------
+
+/// 今の装置と、選んでいない装置の位置の表（装置ごとに MOUNTED・NBLOCKS・NINODES・BITMAP_START・BITMAP_BLOCKS・
+/// INODE_START・DATA_START・CAN_FLUSH の 8 個）
+static mut DEV: u64 = 0
+static mut GEO: [16]u64 = [0; 16]
+/// /tmp の中身（FS_TMP_BLOCKS ブロック）
+static mut RAM: [2097152]u8 = [0; 2097152]
+
+/// 装置を選ぶ。以後の操作（lookup・create・read_at など）はその装置に対して行う
+pub fn select(d: u64) {
+    // SAFETY: ファイルサーバは単一スレッド
+    unsafe {
+        if d == DEV || d > DEV_TMP { return }
+        let o = (DEV * 8) as usize
+        GEO[o] = if MOUNTED { 1 } else { 0 }
+        GEO[o + 1] = NBLOCKS
+        GEO[o + 2] = NINODES
+        GEO[o + 3] = BITMAP_START
+        GEO[o + 4] = BITMAP_BLOCKS
+        GEO[o + 5] = INODE_START
+        GEO[o + 6] = DATA_START
+        GEO[o + 7] = if CAN_FLUSH { 1 } else { 0 }
+        let n = (d * 8) as usize
+        MOUNTED = GEO[n] == 1
+        NBLOCKS = GEO[n + 1]
+        NINODES = GEO[n + 2]
+        BITMAP_START = GEO[n + 3]
+        BITMAP_BLOCKS = GEO[n + 4]
+        INODE_START = GEO[n + 5]
+        DATA_START = GEO[n + 6]
+        CAN_FLUSH = GEO[n + 7] == 1
+        DEV = d
+    }
+}
+
+/// /tmp を空の KuraFS として作る（起動ごと）
+pub fn mount_tmp() {
+    select(DEV_TMP)
+    mkfs(kura_abi.FS_TMP_BLOCKS)
+    // SAFETY: ファイルサーバは単一スレッド
+    unsafe { MOUNTED = true; CAN_FLUSH = false }
+    // /tmp は誰でも作れる（1777 の上の 12 ビット：sticky と rwxrwxrwx）
+    set_mode(ROOT, 0o1777)
+    sync();
+    select(DEV_DISK)
+}
+
+/// キャッシュの鍵：装置とブロック番号（+ 1。0 は空き）
+fn key(b: u64) -> u64 {
+    // SAFETY: ファイルサーバは単一スレッド
+    (unsafe { DEV } << 40 | b) + 1
+}
+fn tag_dev(t: u64) -> u64 { (t - 1) >> 40 }
+fn tag_blk(t: u64) -> u64 { (t - 1) & 0xFF_FFFF_FFFF }
 
 // ---------------- ブロックキャッシュ（64 ブロック、ライトスルー） ----------------
 
@@ -101,10 +171,21 @@ fn copy_in(slot: usize) {
 }
 
 fn write_slot(slot: usize) -> bool {
-    copy_out(slot)
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-    let b = unsafe { CTAG[slot] } - 1
-    let ok = dev(kura_abi.BLK_WRITE, b, 1)
+    let t = unsafe { CTAG[slot] }
+    let b = tag_blk(t)
+    let ok = if tag_dev(t) == DEV_TMP {
+        // SAFETY: 同上。/tmp のブロック番号は mkfs の大きさ（FS_TMP_BLOCKS）未満で、RAM に収まる
+        unsafe {
+            let mut k: usize = 0
+            let base = (b as usize) * 4096
+            while k < 4096 && base + k < TMP_BYTES { RAM[base + k] = CDATA[slot * 4096 + k]; k += 1 }
+        }
+        true
+    } else {
+        copy_out(slot)
+        dev(kura_abi.BLK_WRITE, b, 1)
+    }
     // 書けなかったブロック（ブロックサーバの再起動中など）は汚れたまま残し、次の sync で書き直す。
     // 以前はここで汚れを消していたため、再起動中に書いたビットマップが失われ、後で書けた inode が
     // ビットマップで空きのブロックを指すことがあった（test-persist の DISK-CHECK で見つけた）
@@ -118,8 +199,11 @@ pub fn sync() -> bool {
     let mut any = false
     let mut d: usize = 0
     // SAFETY: fs サーバは単一スレッド
-    while d < NC { unsafe { if CDIRTY[d] != 0 { any = true } }; d += 1 }
+    while d < NC { unsafe { if CDIRTY[d] != 0 && tag_dev(CTAG[d]) == DEV { any = true } }; d += 1 }
     if !any { return true }
+    // /tmp（メモリ）はトランザクションが要らない
+    // SAFETY: 同上
+    if unsafe { DEV } == DEV_TMP { let (ok, _) = sync_blocks(); return ok }
     let b = sys.call(BLK, kura_abi.BLK_TX_BEGIN, 0, [0; 4])
     let in_tx = b.err() == kura_abi.OK && b.mr(0) == kura_abi.OK
     let (ok, written) = sync_blocks()
@@ -152,8 +236,8 @@ fn sync_blocks() -> (bool, u64) {
         let mut best: usize = NC
         let mut i: usize = 0
         while i < NC {
-            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
-            unsafe { if CDIRTY[i] > last && (best == NC || CDIRTY[i] < CDIRTY[best]) { best = i } }
+            // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない（今の装置のブロックだけ書く）
+            unsafe { if CDIRTY[i] > last && tag_dev(CTAG[i]) == DEV && (best == NC || CDIRTY[i] < CDIRTY[best]) { best = i } }
             i += 1
         }
         if best == NC { break }
@@ -171,7 +255,7 @@ fn get(b: u64, load: bool) -> Option[usize] {
         CLOCK += 1
         let mut i: usize = 0
         while i < NC {
-            if CTAG[i] == b + 1 { CUSE[i] = CLOCK; return Some(i) }
+            if CTAG[i] == key(b) { CUSE[i] = CLOCK; return Some(i) }
             i += 1
         }
         // 追い出す：空き、なければきれいなブロックのうち最も古いもの。汚れたものしかなければ最も古いものを先に書く
@@ -190,10 +274,14 @@ fn get(b: u64, load: bool) -> Option[usize] {
             while j < NC { if CUSE[j] < CUSE[v] { v = j }; j += 1 }
             if !write_slot(v) { return None }
         }
-        CTAG[v] = b + 1
+        CTAG[v] = key(b)
         CUSE[v] = CLOCK
         CDIRTY[v] = 0
-        if load {
+        if load && DEV == DEV_TMP {
+            let base = (b as usize) * 4096
+            let mut k: usize = 0
+            while k < 4096 { CDATA[v * 4096 + k] = if base + k < TMP_BYTES { RAM[base + k] } else { 0 }; k += 1 }
+        } else if load {
             if !dev(kura_abi.BLK_READ, b, 1) { CTAG[v] = 0; return None }
             copy_in(v)
         } else {
@@ -255,7 +343,7 @@ pub fn drop_cache() {
     // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
         let mut i: usize = 0
-        while i < NC { CTAG[i] = 0; CDIRTY[i] = 0; i += 1 }
+        while i < NC { if CTAG[i] != 0 && tag_dev(CTAG[i]) == DEV { CTAG[i] = 0; CDIRTY[i] = 0 }; i += 1 }
     }
 }
 
@@ -424,6 +512,31 @@ pub fn isize(i: u64) -> u64 {
 /// MAX_DIR を超えて走査しない（covfuzz で見つけた：MAX_FILE（約 4 GiB）まで 6,700 万項目を走査して止まった）
 fn dsize(d: u64) -> u64 { let s = isize(d); if s > MAX_DIR { MAX_DIR } else { s } }
 pub fn imtime(i: u64) -> u64 { rd64(ino_blk(i), ino_off(i) + 16) }
+/// モード（下位 12 ビット）。設定されていなければ種別ごとの既定
+pub fn imode(i: u64) -> u64 {
+    let t = itype(i)
+    if t == 0 { return 0 }
+    let m = rd32(ino_blk(i), ino_off(i) + MODE_OFF)
+    if m & MODE_SET != 0 { return m & 0o7777 }
+    if t == T_DIR { 0o755 } else if t == T_LINK { 0o777 } else { 0o644 }
+}
+pub fn iuid(i: u64) -> u64 { if itype(i) == 0 { 0 } else { rd32(ino_blk(i), ino_off(i) + UID_OFF) } }
+pub fn igid(i: u64) -> u64 { if itype(i) == 0 { 0 } else { rd32(ino_blk(i), ino_off(i) + GID_OFF) } }
+pub fn set_mode(i: u64, m: u64) { if itype(i) != 0 { wr32(ino_blk(i), ino_off(i) + MODE_OFF, MODE_SET | (m & 0o7777)) } }
+/// 所有者を変える（kura_abi.FS_ID_KEEP の欄は変えない）
+pub fn set_owner(i: u64, uid: u64, gid: u64) {
+    if itype(i) == 0 { return }
+    if uid != kura_abi.FS_ID_KEEP { wr32(ino_blk(i), ino_off(i) + UID_OFF, uid & 0xFFFF_FFFF) }
+    if gid != kura_abi.FS_ID_KEEP { wr32(ino_blk(i), ino_off(i) + GID_OFF, gid & 0xFFFF_FFFF) }
+}
+
+/// パーミッションのビット（所有者の欄。ファイルサーバには利用者の区別がないので、すべての相手に効く）
+pub const P_R: u64 = 4
+pub const P_W: u64 = 2
+pub const P_X: u64 = 1
+/// inode i に bits の操作が許されているか（リンクそのものの権限は見ない）
+pub fn may(i: u64, bits: u64) -> bool { itype(i) == T_LINK || (imode(i) >> 6) & bits == bits }
+
 fn set_size(i: u64, s: u64) {
     wr64(ino_blk(i), ino_off(i) + 8, s)
     wr64(ino_blk(i), ino_off(i) + 16, now_ns())
@@ -699,43 +812,108 @@ pub fn dir_entry(d: u64, idx: u64, name: &mut [64]u8) -> Option[(u64, u64)] {
 
 // ---------------- パス ----------------
 
-/// /data からの相対パス（"a/b/c"、正規化済み）を辿る。戻り値は inode（なければ 0）
-pub fn lookup(rel: &[]u8) -> u64 {
+/// /data からの相対パス（"a/b/c"、正規化済み）を辿る：（エラー、inode）。途中のディレクトリには x の権限が要る
+/// （なければ PermissionDenied）。途中にシンボリックリンクがあれば辿らずに FailedLookup（リンクは link_at で先に解く）
+pub fn walk(rel: &[]u8) -> (u64, u64) {
     let mut cur = ROOT
     let mut i: usize = 0
     while i < rel.len() {
         let st = i
         while i < rel.len() && rel[i] != 47 { i += 1 }
         if i > st {
-            if itype(cur) != T_DIR { return 0 }
+            if itype(cur) != T_DIR { return (kura_abi.E_FAILED_LOOKUP, 0) }
+            if !may(cur, P_X) { return (kura_abi.E_PERMISSION_DENIED, 0) }
             let (ino, _, _) = dir_find(cur, &rel[st..i])
-            if ino == 0 { return 0 }
+            if ino == 0 { return (kura_abi.E_FAILED_LOOKUP, 0) }
             cur = ino
         }
         i += 1
     }
-    cur
+    (kura_abi.OK, cur)
 }
 
-/// 親ディレクトリと最後の名前に分ける：（親の inode、名前の開始位置）
-fn split(rel: &[]u8) -> (u64, usize) {
+/// 辿った inode（なければ 0）
+pub fn lookup(rel: &[]u8) -> u64 { let (_, i) = walk(rel); i }
+
+/// パスの中で最初に出会うシンボリックリンク：（リンクの inode、その名前の rel の中の開始と終わり）。なければ inode 0。
+/// 最後の名前は follow_last のときだけ見る
+pub fn link_at(rel: &[]u8, follow_last: bool) -> (u64, usize, usize) {
+    let mut cur = ROOT
+    let mut i: usize = 0
+    while i < rel.len() {
+        let st = i
+        while i < rel.len() && rel[i] != 47 { i += 1 }
+        if i > st {
+            if itype(cur) != T_DIR || !may(cur, P_X) { return (0, 0, 0) }
+            let (ino, _, _) = dir_find(cur, &rel[st..i])
+            if ino == 0 { return (0, 0, 0) }
+            if itype(ino) == T_LINK && (i < rel.len() || follow_last) { return (ino, st, i) }
+            cur = ino
+        }
+        i += 1
+    }
+    (0, 0, 0)
+}
+
+/// シンボリックリンクの行き先を out に読む。戻り値は長さ（リンクでなければ None）
+pub fn readlink(i: u64, out: &mut [256]u8) -> Option[usize] {
+    if itype(i) != T_LINK { return None }
+    let mut n = isize(i)
+    if n > kura_abi.FS_LINK_MAX { n = kura_abi.FS_LINK_MAX }
+    let x = bmap(i, 0, false)
+    let mut k: u64 = 0
+    while k < n { out[k as usize] = if x == 0 { 0 } else { rd8(x, k) as u8 }; k += 1 }
+    Some(n as usize)
+}
+
+/// 親ディレクトリと最後の名前に分ける：（エラー、親の inode、名前の開始位置）
+fn split(rel: &[]u8) -> (u64, u64, usize) {
     let mut last: usize = 0
     let mut i: usize = 0
     while i < rel.len() { if rel[i] == 47 { last = i + 1 }; i += 1 }
-    if last == 0 { return (ROOT, 0) }
-    (lookup(&rel[0..last - 1]), last)
+    if last == 0 { return (kura_abi.OK, ROOT, 0) }
+    let (e, p) = walk(&rel[0..last - 1])
+    (e, p, last)
+}
+
+/// 親ディレクトリの中を変えてよいか（ディレクトリで、w と x がある）：エラー
+fn parent_ok(e: u64, parent: u64) -> u64 {
+    if e != kura_abi.OK { return e }
+    if parent == 0 || itype(parent) != T_DIR { return kura_abi.E_FAILED_LOOKUP }
+    if !may(parent, P_W | P_X) { return kura_abi.E_PERMISSION_DENIED }
+    kura_abi.OK
 }
 
 /// ファイルかディレクトリを作る。戻り値は（エラー、inode）
-pub fn create(rel: &[]u8, t: u64) -> (u64, u64) {
-    let (parent, at) = split(rel)
+pub fn create(rel: &[]u8, t: u64) -> (u64, u64) { make(rel, t, 0, 0, &rel[0..0]) }
+
+/// ファイル・ディレクトリ・シンボリックリンク（data が行き先）を作る。mode に kura_abi.FS_MODE_GIVEN が立っていれば、
+/// 下位 12 ビットをモードに、owner（uid | gid << 32）を所有者にする。戻り値は（エラー、inode）
+pub fn make(rel: &[]u8, t: u64, mode: u64, owner: u64, data: &[]u8) -> (u64, u64) {
+    let (pe, parent, at) = split(rel)
+    if pe != kura_abi.OK { return (pe, 0) }
     if parent == 0 || itype(parent) != T_DIR { return (kura_abi.E_FAILED_LOOKUP, 0) }
     let name = &rel[at..]
     if name.len() == 0 { return (kura_abi.E_INVALID_ARGUMENT, 0) }
     let (ex, _, _) = dir_find(parent, name)
     if ex != 0 { return (kura_abi.E_DELETE_FIRST, ex) }
+    let pk = parent_ok(kura_abi.OK, parent)
+    if pk != kura_abi.OK { return (pk, 0) }
+    if data.len() as u64 > kura_abi.FS_LINK_MAX { return (kura_abi.E_RANGE, 0) }
     let ino = alloc_inode(t)
     if ino == 0 { return (kura_abi.E_NOT_ENOUGH_MEMORY, 0) }
+    if mode & kura_abi.FS_MODE_GIVEN != 0 {
+        set_mode(ino, mode)
+        set_owner(ino, owner & 0xFFFF_FFFF, owner >> 32)
+    }
+    // リンクの行き先は、名前を見えるようにする前に書く
+    if data.len() > 0 {
+        let x = bmap(ino, 0, true)
+        if x == 0 { free_inode(ino); sync(); return (kura_abi.E_NOT_ENOUGH_MEMORY, 0) }
+        let mut k: usize = 0
+        while k < data.len() { wr8(x, k as u64, data[k] as u64); k += 1 }
+        wr64(ino_blk(ino), ino_off(ino) + 8, data.len() as u64)
+    }
     let e = dir_add(parent, name, ino, t)
     if e != kura_abi.OK { free_inode(ino); sync(); return (e, 0) }
     sync();
@@ -745,10 +923,13 @@ pub fn create(rel: &[]u8, t: u64) -> (u64, u64) {
 /// 項目を消す（dir なら空のディレクトリだけ）。戻り値はエラーと消した inode
 pub fn remove(rel: &[]u8, want_dir: bool) -> (u64, u64) {
     if rel.len() == 0 { return (kura_abi.E_PERMISSION_DENIED, 0) }
-    let (parent, at) = split(rel)
-    if parent == 0 { return (kura_abi.E_FAILED_LOOKUP, 0) }
+    let (pe, parent, at) = split(rel)
+    if pe != kura_abi.OK { return (pe, 0) }
+    if parent == 0 || itype(parent) != T_DIR { return (kura_abi.E_FAILED_LOOKUP, 0) }
     let (ino, blk, off) = dir_find(parent, &rel[at..])
     if ino == 0 { return (kura_abi.E_FAILED_LOOKUP, 0) }
+    let pk = parent_ok(kura_abi.OK, parent)
+    if pk != kura_abi.OK { return (pk, 0) }
     let t = itype(ino)
     if want_dir && t != T_DIR { return (kura_abi.E_INVALID_ARGUMENT, 0) }
     if !want_dir && t == T_DIR { return (kura_abi.E_ILLEGAL_OPERATION, 0) }
@@ -772,11 +953,14 @@ pub fn rename(from: &[]u8, to: &[]u8) -> (u64, u64) {
         while k < from.len() { if to[k] != from[k] { same = false }; k += 1 }
         if same { return (kura_abi.E_INVALID_ARGUMENT, 0) }
     }
-    let (fp, fat) = split(from)
-    let (tp, tat) = split(to)
-    if fp == 0 || tp == 0 || itype(tp) != T_DIR { return (kura_abi.E_FAILED_LOOKUP, 0) }
+    let (fe, fp, fat) = split(from)
+    let (te, tp, tat) = split(to)
+    if fe != kura_abi.OK { return (fe, 0) }
+    if te != kura_abi.OK { return (te, 0) }
+    if fp == 0 || tp == 0 || itype(fp) != T_DIR || itype(tp) != T_DIR { return (kura_abi.E_FAILED_LOOKUP, 0) }
     let (ino, fblk, foff) = dir_find(fp, &from[fat..])
     if ino == 0 { return (kura_abi.E_FAILED_LOOKUP, 0) }
+    if parent_ok(kura_abi.OK, fp) != kura_abi.OK || parent_ok(kura_abi.OK, tp) != kura_abi.OK { return (kura_abi.E_PERMISSION_DENIED, 0) }
     let t = itype(ino)
     let (old, oblk, ooff) = dir_find(tp, &to[tat..])
     let mut gone: u64 = 0

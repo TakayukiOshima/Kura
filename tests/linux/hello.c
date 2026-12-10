@@ -35,6 +35,7 @@ enum {
     SYS_pwrite64 = 18, SYS_fsync = 74, SYS_ftruncate = 77, SYS_rename = 82, SYS_mkdir = 83, SYS_rmdir = 84, SYS_unlink = 87,
     SYS_vfork = 58, SYS_execve = 59, SYS_wait4 = 61, SYS_getppid = 110,
     SYS_dup = 32, SYS_sendmsg = 46, SYS_recvmsg = 47, SYS_getrlimit = 97,
+    SYS_stat = 4, SYS_lstat = 6, SYS_access = 21, SYS_symlink = 88, SYS_readlink = 89, SYS_chmod = 90, SYS_chown = 92,
 };
 #define AT_FDCWD (-100)
 #define EAGAIN 11
@@ -46,6 +47,8 @@ enum {
 #define ENOENT 2
 #define EEXIST 17
 #define EINTR 4
+#define ELOOP 40
+#define EXDEV 18
 
 static void out(const char *s) { u64 n = 0; while (s[n]) n++; SC(SYS_write, 1, s, n); }
 static void outn(i64 v) {
@@ -344,6 +347,42 @@ void _start_c(void) {
         /* 署名済みの /srv/www には書けない */
         i64 ro = SC(SYS_openat, AT_FDCWD, "/srv/www/index.html", 1 /* WRONLY */);
         result("disk: /srv/www stays read-only", ro == -EROFS, 0);
+        /* シンボリックリンク・モード・所有者（KuraFS）と /tmp（メモリの上の KuraFS） */
+        i64 lf = SC(SYS_openat, AT_FDCWD, "/data/lk.txt", 0x41 | 0x200, 0640);
+        SC(SYS_write, lf, "linked\n", 7);
+        SC(SYS_close, lf);
+        i64 sl = SC(SYS_symlink, "lk.txt", "/data/lk");
+        char lb[32]; memset_(lb, 0, sizeof lb);
+        i64 rl = SC(SYS_readlink, "/data/lk", lb, sizeof lb);
+        struct stat ls1, ls2; memset_(&ls1, 0, sizeof ls1); memset_(&ls2, 0, sizeof ls2);
+        i64 lst = SC(SYS_lstat, "/data/lk", &ls1);
+        i64 sst = SC(SYS_stat, "/data/lk", &ls2);
+        i64 nof = SC(SYS_openat, AT_FDCWD, "/data/lk", 0x20000 /* O_NOFOLLOW */);
+        result("disk: symlink+readlink+lstat+stat+O_NOFOLLOW", sl == 0 && rl == 6 && contains(lb, 6, "lk.txt") && lst == 0 && (ls1.mode & 0170000) == 0120000 &&
+               sst == 0 && ls2.mode == 0100640 && ls2.size == 7 && ls2.uid == 1000 && nof == -ELOOP, 0);
+        i64 cm = SC(SYS_chmod, "/data/lk", 0444);
+        i64 wro = SC(SYS_openat, AT_FDCWD, "/data/lk.txt", 1);
+        i64 ac = SC(SYS_access, "/data/lk.txt", 2 /* W_OK */);
+        i64 ar = SC(SYS_access, "/data/lk.txt", 4 /* R_OK */);
+        struct stat ms; SC(SYS_stat, "/data/lk.txt", &ms);
+        i64 co = SC(SYS_chown, "/data/lk.txt", 0, 0);
+        i64 co2 = SC(SYS_chown, "/data/lk.txt", 1000, -1);
+        SC(SYS_chmod, "/data/lk.txt", 0644);
+        i64 wok = SC(SYS_openat, AT_FDCWD, "/data/lk.txt", 1);
+        SC(SYS_close, wok);
+        SC(SYS_unlink, "/data/lk");
+        SC(SYS_unlink, "/data/lk.txt");
+        result("disk: chmod+access+chown (EACCES, not EROFS)", cm == 0 && wro == -EACCES && ac == -EACCES && ar == 0 && ms.mode == 0100444 &&
+               co == -EPERM && co2 == 0 && wok >= 0, 0);
+        i64 tf = SC(SYS_openat, AT_FDCWD, "/tmp/hello.tmp", 0x42 | 0x200, 0600);
+        i64 tw = SC(SYS_write, tf, "temporary\n", 10);
+        char tb[16]; i64 tr2 = SC(SYS_pread64, tf, tb, sizeof tb, 0);
+        SC(SYS_close, tf);
+        struct stat ts; SC(SYS_stat, "/tmp/hello.tmp", &ts);
+        i64 xd = SC(SYS_rename, "/tmp/hello.tmp", "/data/hello.tmp");
+        i64 tu = SC(SYS_unlink, "/tmp/hello.tmp");
+        result("tmpfs: /tmp create+write+read+stat+EXDEV+unlink", tf >= 0 && tw == 10 && tr2 == 10 && contains(tb, 10, "temporary") && ts.mode == 0100600 &&
+               xd == -EXDEV && tu == 0, 0);
         /* 残しておくファイル（QEMU の終了後にホストがディスクの中身を確かめる） */
         i64 kf = SC(SYS_openat, AT_FDCWD, "/data/linux.txt", 0x41 | 0x200, 0644);
         SC(SYS_write, kf, "written by a static Linux binary on Kura\n", 41);
