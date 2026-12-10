@@ -69,6 +69,11 @@ pub fn io_assign(control: u64, iospace: u64, sid: u64) -> u64 {
 pub fn io_map(iospace: u64, frame: u64, iova: u64, rw: u64) -> u64 {
     sys.call_caps(iospace, kura_abi.L_IO_MAP_DMA, 2, [iova, rw, 0, 0], &[frame]).err()
 }
+/// スレッドの様子（FR-21）→（エラー, 状態 TS_*, これまでの syscall の回数）
+pub fn tcb_read_state(tcb: u64) -> (u64, u64, u64) {
+    let r = sys.call(tcb, kura_abi.L_TCB_READ_STATE, 0, [0, 0, 0, 0])
+    (r.err(), r.mr(0), r.mr(1))
+}
 pub fn io_faults(control: u64) -> (u64, u64, u64, u64) {
     let r = sys.call(control, kura_abi.L_IO_FAULTS, 0, [0, 0, 0, 0])
     (r.err(), r.mr(0), r.mr(1), r.mr(2))

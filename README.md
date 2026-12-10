@@ -211,6 +211,16 @@ Linux 互換レイヤに SIGTERM を頼み（`LINUX_SIGNAL`、master に届く�
 `index.html`・256 KiB の `big.bin`・4 本の同時要求・存在しないファイルを要求して内容を確かめる（`HOST-HTTP: PASS`）。
 ポリシーの、デバイスに関わるキー：`pci = "1af4:1041"`（そのサーバに PCI デバイスを渡す）、`dma_kib`（DMA 用メモリ。IOMMU があれば root task がそのデバイス専用の IOSpace にマップし、デバイスから見たアドレス（IOVA）を ServerInfo で渡す）、
 caps の `kind = "notification"`（相手のサーバの Notification への signal 権、badge 付き）と `kind = "shared"`（相手のサーバの DMA 用メモリを自分の空間にもマップする）。
+
+ポリシーの、再起動に関わるキー（FR-21）：
+- `restart = "always"`：異常終了（フォールト）したら root task が再起動する。
+- `watchdog_ms`：ウォッチドッグ。実行可能（計算中）なまま syscall を一度もせずにこの時間が過ぎたら、止まった（無限ループ）とみなして再起動する。
+  - root task は TCB の読取権で、カーネルが数える syscall の回数と状態を読む（`L_TCB_READ_STATE`）。見る間隔は最小の時間の 1/4。
+  - 受信・Call の返事・通知を待つ間は止まっているとみなさない。ネットワークの応答を待つ NTP や証明のエージェントでも誤って止めない。
+  - 試験用のドライバは 300 ms、他の常駐サーバは 10 秒。アプリ（linux・httpd）と ktest は見ない。
+- `restart_with = "drv"`：頼るサーバ（カンマ区切り、ポリシーで前に書いたものだけ）が再起動したら、続けて再起動する。後ろから止め、依存順に起動し直す。
+- `state_kib`：再起動をまたいで残す状態のページ（最大 64 KiB）。root task が持ち続け、再起動のたびに同じページを `STATE_VA` にマップする。
+  - 再起動の回数と直前の理由（異常終了・ウォッチドッグ・連鎖）は ServerInfo で渡す。
 ゲストからの外向きの試験の相手として、`tools/kura.py` はホストの 17007 番（TCP）・17008 番（UDP）でエコーサーバを動かす。
 
 QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`python3 tools/kura.py test-numa` は 4 コア・2 NUMA ノード（各 512 MiB）で起動して T-13 を確かめる。サーバを動かすコアは `policy.toml` の `core` で指定する。
@@ -385,6 +395,9 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | T-03 | 同じ Frame を RW と RX でマップ | 合格（2 回目 IllegalOperation。W+X の値は存在せず InvalidArgument） |
 | T-04 | 子を持つ Untyped の revoke と再 retype | 合格（Delete は RevokeFirst、再 retype した Frame はすべて 0） |
 | T-05 | ドライバの強制終了 | 合格（試験用ドライバ：root task が 約 7 ms で再起動、通信再開まで 約 18 ms。virtio-net ドライバ（N-7）：約 15〜23 ms で再起動し、TCP の通信が 約 1.1 秒で再開（再送タイマの初期値 1 秒、RFC 6298）。再起動は NR-01 の 1 秒以内） |
+| W-1 | ウォッチドッグ（FR-21）：試験用ドライバを syscall をしない無限ループに入らせる | 合格（`watchdog_ms = 300` で、約 0.4 秒で見つけて再起動し、応答が戻る。止まった Call は InvalidCapability で終わる） |
+| W-2 | 再起動をまたぐ状態（FR-21） | 合格（`state_kib = 4` のページの数が再起動の後も続き、サーバは再起動の回数と理由（ウォッチドッグ）を ServerInfo で知る） |
+| W-3 | 頼るサーバに続く再起動（FR-21） | 合格（`restart_with = "drv"` の試験用のサーバ drvdep が、drv の再起動（異常終了・ウォッチドッグとも）の後に続けて再起動し、応答する） |
 | T-06 | badge 443 で 80 番ポートを待受 | 合格（PermissionDenied、443 は可） |
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは数 ms まで。計測の間だけ ktest を優先度 150（同じコアの httpd・nginx の 100 より上、無限ループの 200 より下）に上げ、同じ優先度のサーバとの順番の待ちを除く） |
@@ -497,7 +510,7 @@ SMP の試験（FR-10）：
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
 | FR-10 | ○ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA：SRAT を読み、各コアのカーネルデータ（スケジューラの状態・コアごとの領域・スタック）をそのコアのノードに置き、Untyped をノードの境界で分けてノード番号付きで渡す。root task はサーバのメモリをそのサーバのコアのノードから取る |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
-| FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
+| FR-21 | ○ | ELF のロード、フォールトの検知と再起動。ウォッチドッグ（`watchdog_ms`：計算したまま syscall をしない時間で止まったとみなす）、頼るサーバに続く再起動（`restart_with`）、再起動をまたぐ状態のページ（`state_kib`）（W-1〜W-3） |
 | FR-22 | △ | virtio-net（`servers/vnet`）と virtio-blk（`servers/vblk`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。virtio-console・NVMe・実機 NIC はない |
 | FR-23 | ○ | TCP/IP スタック（`servers/net`、Tsurugi で新規に実装）：Ethernet・ARP・IPv4・IPv6（近隣探索・SLAAC・拡張ヘッダ・重複アドレス検出（DAD、RFC 4862。nonce 付き、RFC 7527）：どのアドレスも DAD が済むまで使わない。リンクローカルが重複なら IPv6 を止め、SLAAC のアドレスが重複ならインタフェース ID を RFC 7217 の方式で作り直して 3 回まで試す）・DHCPv6 のクライアント（RFC 8415：ルータ広告の M フラグで Solicit・Request・Renew・Rebind により IA_NA のアドレスを得て、DAD で重複なら Decline。O フラグだけなら Information-Request。DNS サーバも得る。MLD の参加報告は送らない）・ICMP・ICMPv6・UDP・TCP・DHCP・IP の断片化と組立て（IPv4・IPv6、16 KiB まで、重なる断片は捨てる）。TCP はウィンドウスケール・タイムスタンプ・SACK（送受信）・順序の乱れたデータの保持・NewReno の輻輳制御（スロースタート・高速再送と高速回復）・RFC 6298 の RTT 推定と再送タイマ・ゼロウィンドウの探査。自分のアドレス宛ては IP 層で折り返す。ソケットは badge に結び付け、待受ポート・外への接続・UDP はポリシーで許可したものだけ。パケットフィルタは既定で全拒否。Linux 互換レイヤは AF_INET6 を扱う。NIC のマルチキュー（RSS）は試験の環境（QEMU の slirp）で使えないため未実装。ゼロコピーはドライバとスタックの間が共有 DMA メモリ、アプリとスタックの間が共有リング（ポリシーの `kind = "ring"`、1 つ 68 KiB：制御ページと受信・送信の 32 KiB ずつ。TCP のソケットの送受信バッファそのものとして使い、IPC は知らせるだけ。UDP のソケットではデータグラムの記録の列） |
 | FR-24 | △ | 改ざん検知付きの読取専用 FS（/srv/www と /srv/etc（アプリの設定、公開しない）、署名済み initrd）と、書き込める FS（/data、KuraFS：ファイル・ディレクトリ・作成・書込み・切り詰め・名前の変更・削除・fsync）。/data はブロックサーバが暗号化・改ざん検知し、操作ごとにジャーナルで原子的に書く。どのディレクトリに触れるか・書けるかは badge で決まる。tmpfs、パーミッション・所有者・ハードリンク・シンボリックリンクはない。ファイルは最大 約 4 GiB（4,299,243,520 バイト：直接 20 ＋ 間接 1,024 ＋ 二重間接 1,024 × 1,024 ブロック、穴あきファイル可）。ディレクトリは直接と間接まで（66,816 項目）。以前の版のディスクはそのまま使える |

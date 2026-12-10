@@ -133,6 +133,19 @@ fn core_of(p: &Server) -> u64 { if p.core < bi().core_count as u64 { p.core } el
 
 /// サーバのメモリを置いたノード
 static mut MEM_NODE: [16]u64 = [0; 16]
+/// サーバの TCB（root の CNode のスロット、0 = 動いていない）。ウォッチドッグが様子を読む（FR-21）
+static mut TCB_SLOT: [16]u64 = [0; 16]
+/// 再起動をまたいで残す状態のページ（policy の state_kib、FR-21）：サーバ i の k ページ目の Frame は STATE_SLOT[i * 16 + k]
+static mut STATE_SLOT: [256]u64 = [0; 256]
+static mut NSTATE: [16]u64 = [0; 16]
+/// 再起動の回数（全部・ウォッチドッグ・頼るサーバに続けて）と直前の理由（kura_abi.RESTART_*）
+static mut RESTARTS: [16]u64 = [0; 16]
+static mut HANGS: [16]u64 = [0; 16]
+static mut CHAINS: [16]u64 = [0; 16]
+static mut REASON: [16]u64 = [0; 16]
+/// ウォッチドッグ：前に見た syscall の回数と、実行可能なまま回数が増えなくなった時刻（ns、0 = 止まっていない）
+static mut WD_SYS: [16]u64 = [0; 16]
+static mut WD_SINCE: [16]u64 = [0; 16]
 
 /// サーバ i に鍵用の Untyped（slot_key(i)）を作れたか
 static mut KEY_OK: [16]bool = [false; 16]
@@ -390,6 +403,8 @@ fn spawn(ps: &[16]Server, n: usize, i: u64) {
     check(inv.mint(ROOT_CN, cn_g, ROOT_CN, cn, kura_abi.R_ALL, ((64 - cbits) << 58)), "mint cnode guard")
     b.vs = b.make(kura_abi.OBJ_VSPACE, 0)
     let tcb = b.make(kura_abi.OBJ_TCB, 0)
+    // SAFETY: root task は単一スレッド
+    unsafe { TCB_SLOT[i as usize] = tcb; WD_SINCE[i as usize] = 0; WD_SYS[i as usize] = 0 }
     let ipcbuf = b.make(kura_abi.OBJ_FRAME, 12)
     let infof = b.make(kura_abi.OBJ_FRAME, 12)
     let reply = b.make(kura_abi.OBJ_REPLY, 0)
@@ -492,6 +507,12 @@ fn spawn(ps: &[16]Server, n: usize, i: u64) {
     info.tpm = bi().tpm
     info.tpm_regs = if p.tpm && g.mmio { g.bar_va[0] } else { 0 }
     info.tcg_log_len = if p.tpm { bi().tcg_log_len } else { 0 }
+    // SAFETY: root task は単一スレッド
+    unsafe {
+        info.restarts = RESTARTS[i as usize]
+        info.restart_reason = REASON[i as usize]
+        info.state_pages = NSTATE[i as usize]
+    }
     let mut q = 0
     while q < p.ncaps {
         if eq(p.caps[q].kind, "shared") {
@@ -566,6 +587,17 @@ fn spawn(ps: &[16]Server, n: usize, i: u64) {
         check(inv.copy(ROOT_CN, d, ROOT_CN, g.dma_slot[k3 as usize], kura_abi.R_READ | kura_abi.R_WRITE), "copy dma frame")
         b.map(d, server.DMA_VA + k3 * 4096, kura_abi.MAP_RW)
         k3 += 1
+    }
+    // 再起動をまたいで残す状態のページ（FR-21）：root が持ち続け、再起動のたびに同じページを渡す
+    // SAFETY: root task は単一スレッド
+    let ns = unsafe { NSTATE[i as usize] }
+    let mut k4: u64 = 0
+    while k4 < ns {
+        let d = b.take()
+        // SAFETY: 同上
+        check(inv.copy(ROOT_CN, d, ROOT_CN, unsafe { STATE_SLOT[(i * 16 + k4) as usize] }, kura_abi.R_READ | kura_abi.R_WRITE), "copy state frame")
+        b.map(d, server.STATE_VA + k4 * 4096, kura_abi.MAP_RW)
+        k4 += 1
     }
     ring_map(&mut b, i)
     // 実時間の時計を合わせる権限（FR-26）：root は元を持ち続け、clock = true のサーバに複製を渡す
@@ -658,6 +690,8 @@ fn spawn(ps: &[16]Server, n: usize, i: u64) {
 
 /// サーバ i を止めて、そのオブジェクトをすべて消す（Untyped の revoke でメモリも戻る）
 fn destroy(i: u64) {
+    // SAFETY: root task は単一スレッド
+    unsafe { TCB_SLOT[i as usize] = 0 }
     // デバイスの DMA を止めてからメモリを戻す（IOMMU がないため、SR-03 の代わり）
     // SAFETY: root task は単一スレッド
     dev.bus_master(unsafe { &GRANTS[i as usize] }, false)
@@ -675,6 +709,124 @@ fn destroy(i: u64) {
     while s < slot_end(i) {
         inv.delete(ROOT_CN, s)
         s += 1
+    }
+}
+
+/// サーバ id を再起動する（reason は kura_abi.RESTART_*）。restart_with で id（と、続けて再起動するもの）を挙げたサーバも、
+/// 後ろから止めてから、ポリシーの順（依存順）に起動し直す（FR-21）。restart = "never" のサーバは止めるだけ
+fn restart(ps: &[16]Server, n: usize, id: u64, reason: u64) {
+    let t0 = sys.time_ns()
+    let mut set: u64 = 1u64 << id
+    if ps[id as usize].restart_always {
+        loop {
+            let mut grew = false
+            let mut j: u64 = 0
+            while j < n as u64 {
+                if set & (1u64 << j) == 0 && ps[j as usize].restart_with.len() > 0 {
+                    let mut k: u64 = 0
+                    while k < n as u64 {
+                        if set & (1u64 << k) != 0 && policy.listed(ps[j as usize].restart_with, ps[k as usize].name) { set |= 1u64 << j; grew = true; break }
+                        k += 1
+                    }
+                }
+                j += 1
+            }
+            if !grew { break }
+        }
+    }
+    let mut j = n as u64
+    while j > 0 {
+        j -= 1
+        if set & (1u64 << j) != 0 { destroy(j) }
+    }
+    if !ps[id as usize].restart_always { return }
+    j = 0
+    while j < n as u64 {
+        if set & (1u64 << j) != 0 {
+            // SAFETY: root task は単一スレッド
+            unsafe {
+                RESTARTS[j as usize] += 1
+                if j == id {
+                    REASON[j as usize] = reason
+                    if reason == kura_abi.RESTART_WATCHDOG { HANGS[j as usize] += 1 }
+                } else {
+                    REASON[j as usize] = kura_abi.RESTART_CHAIN
+                    CHAINS[j as usize] += 1
+                }
+            }
+            spawn(ps, n, j)
+            io.puts("root: restarted ")
+            io.put_bytes(ps[j as usize].name)
+            if j != id {
+                io.puts(" (it depends on ")
+                io.put_bytes(ps[id as usize].name)
+                io.puts(")")
+            }
+            io.puts(" in ")
+            io.dec((sys.time_ns() - t0) / 1000)
+            io.puts(" us\n")
+        }
+        j += 1
+    }
+}
+
+/// ウォッチドッグ（FR-21）：watchdog_ms のサーバが、実行可能なまま（計算中）syscall を一度もせずに watchdog_ms を越えたら、
+/// 止まった（無限ループ）とみなして再起動する。受信・Call の返事・通知を待っている間は止まっているとはみなさない
+fn watchdog(ps: &[16]Server, n: usize, now: u64) {
+    let mut i: u64 = 0
+    while i < n as u64 {
+        let wd = ps[i as usize].watchdog_ms
+        // SAFETY: root task は単一スレッド
+        let tcb = unsafe { TCB_SLOT[i as usize] }
+        if wd > 0 && tcb != 0 {
+            let (e, st, calls) = inv.tcb_read_state(tcb)
+            let busy = e == kura_abi.OK && (st == kura_abi.TS_READY as u64 || st == kura_abi.TS_RUNNING as u64)
+            // SAFETY: 同上
+            let hung = unsafe {
+                if !busy || calls != WD_SYS[i as usize] || WD_SINCE[i as usize] == 0 {
+                    WD_SYS[i as usize] = calls
+                    WD_SINCE[i as usize] = if busy { now } else { 0 }
+                    false
+                } else {
+                    now - WD_SINCE[i as usize] > wd * 1_000_000
+                }
+            }
+            if hung {
+                io.puts("root: watchdog: ")
+                io.put_bytes(ps[i as usize].name)
+                io.puts(" has been running for more than ")
+                io.dec(wd)
+                io.puts(" ms without a system call (hung); restarting it\n")
+                restart(ps, n, i, kura_abi.RESTART_WATCHDOG)
+            }
+        }
+        i += 1
+    }
+}
+
+/// restart_with の名前が、どれもポリシーで前に書いたサーバか（依存順に起動するため）。違えば起動を中止する
+fn check_restart_with(ps: &[16]Server, n: usize) {
+    let mut i: usize = 0
+    while i < n {
+        let l = ps[i].restart_with
+        let mut a: usize = 0
+        while a < l.len() {
+            let mut b = a
+            while b < l.len() && l[b] != 44 { b += 1 }
+            let mut s = a
+            let mut e = b
+            while s < e && l[s] == 32 { s += 1 }
+            while e > s && l[e - 1] == 32 { e -= 1 }
+            let ok = match find_server(ps, n, &l[s..e]) { Some(j) => (j as usize) < i, None => false }
+            if !ok {
+                io.puts("root: policy.toml: restart_with of ")
+                io.put_bytes(ps[i].name)
+                io.puts(" names a server that is not listed before it; refusing to start\n")
+                sys.halt(4)
+            }
+            a = b + 1
+        }
+        i += 1
     }
 }
 
@@ -737,11 +889,11 @@ extern "C" fn _start(bootinfo: u64) -> ! {
         }
     }
     set_slot_ranges(&ps, n)
+    check_restart_with(&ps, n)
     if slot_base(n as u64) > dev.SLOT_START { panic("too many servers (or too large an initrd) for the root CNode") }
     make_rings(&ps, n)
     check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, SLOT_ROOT_EP), "root endpoint")
     check(alloc_general(kura_abi.OBJ_REPLY, 0, SLOT_ROOT_REPLY), "root reply")
-    let mut restarts: [16]u64 = [0; 16]
     let mut i: u64 = 0
     while i < n as u64 {
         check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, slot_service(i)), "service endpoint")
@@ -758,6 +910,18 @@ extern "C" fn _start(bootinfo: u64) -> ! {
                 g.dma_slot[g.ndma as usize] = s
                 g.dma_pa[g.ndma as usize] = inv.frame_address(s)
                 g.ndma += 1
+            }
+        }
+        if sp.state_kib > 0 {
+            // 再起動をまたいで残す状態のページ（FR-21）。最初は 0（retype が埋める）
+            let mut k: u64 = 0
+            while k < (sp.state_kib + 3) / 4 {
+                let s = dev.take()
+                let (e, _) = alloc_on_node(kura_abi.OBJ_FRAME, 12, s, b.core_node[core_of(&sp) as usize] as u64)
+                check(e, "state frame")
+                // SAFETY: root task は単一スレッド
+                unsafe { STATE_SLOT[(i * 16 + k) as usize] = s; NSTATE[i as usize] = k + 1 }
+                k += 1
             }
         }
         if sp.tpm {
@@ -867,9 +1031,27 @@ extern "C" fn _start(bootinfo: u64) -> ! {
         io.puts("\n")
         i += 1
     }
-    // 監視：フォールトを受けたら再起動する。サーバからの要求（状態の問い合わせ・終了の通知）にも答える
-    let mut r = sys.recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY)
+    // 監視：フォールトを受けたら再起動する。ウォッチドッグのあるサーバがあれば、その時間の 1/4 ごと（10 ms 以上）に様子を見る（FR-21）。
+    // サーバからの要求（状態の問い合わせ・終了の通知）にも答える
+    let mut tick: u64 = 0
+    i = 0
+    while i < n as u64 {
+        let w = ps[i as usize].watchdog_ms * 1_000_000 / 4
+        if w > 0 && (tick == 0 || w < tick) { tick = w }
+        i += 1
+    }
+    if tick != 0 && tick < 10_000_000 { tick = 10_000_000 }
+    let mut last = sys.time_ns()
+    let mut r = if tick != 0 { sys.recv_timeout(SLOT_ROOT_EP, SLOT_ROOT_REPLY, tick) } else { sys.recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY) }
     loop {
+        if tick != 0 {
+            let now = sys.time_ns()
+            if now - last >= tick { watchdog(&ps, n, now); last = now }
+            if r.err() == kura_abi.E_TIMEOUT {
+                r = sys.recv_timeout(SLOT_ROOT_EP, SLOT_ROOT_REPLY, tick)
+                continue
+            }
+        }
         let badge = r.badge()
         let label = r.label()
         // フォールトの送り先はサーバごとに FAULT_BADGE + 番号（ポリシーのサーバは最大 16）
@@ -885,26 +1067,15 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             io.puts(", rip ")
             io.hex(r.mr(2))
             io.puts(")\n")
-            if p.restart_always {
-                let t0 = sys.time_ns()
-                destroy(id)
-                spawn(&ps, n, id)
-                restarts[id as usize] += 1
-                io.puts("root: restarted ")
-                io.put_bytes(p.name)
-                io.puts(" in ")
-                io.dec((sys.time_ns() - t0) / 1000)
-                io.puts(" us\n")
-            } else {
-                destroy(id)
-            }
-            r = sys.recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY)
+            restart(&ps, n, id, kura_abi.RESTART_FAULT)
+            r = if tick != 0 { sys.recv_timeout(SLOT_ROOT_EP, SLOT_ROOT_REPLY, tick) } else { sys.recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY) }
             continue
         }
         let mut out: [4]u64 = [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
         if label == kura_abi.ROOT_STATUS {
             let id = r.mr(0)
-            if id >= 1 && id <= n as u64 { out = [kura_abi.OK, restarts[(id - 1) as usize], 0, 0] }
+            // SAFETY: root task は単一スレッド
+            if id >= 1 && id <= n as u64 { out = unsafe { [kura_abi.OK, RESTARTS[(id - 1) as usize], HANGS[(id - 1) as usize], CHAINS[(id - 1) as usize]] } }
         } else if label == kura_abi.ROOT_IOMMU_STATUS {
             let (e, n2, info, addr) = inv.io_faults(kura_abi.SLOT_IO_SPACE)
             // MR1：bit 0 IOMMU、bit 1 割込みの再マップ（どれかのデバイスの MSI を表に結び付けた）、63:8 最後のフォールトの情報
@@ -931,6 +1102,11 @@ extern "C" fn _start(bootinfo: u64) -> ! {
         } else if label == kura_abi.ROOT_EXIT {
             out = [kura_abi.OK, 0, 0, 0]
         }
-        r = sys.reply_recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY, 0, 4, out)
+        if tick != 0 {
+            sys.reply(SLOT_ROOT_REPLY, 0, 4, out)
+            r = sys.recv_timeout(SLOT_ROOT_EP, SLOT_ROOT_REPLY, tick)
+        } else {
+            r = sys.reply_recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY, 0, 4, out)
+        }
     }
 }

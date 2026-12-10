@@ -45,6 +45,12 @@ pub struct Server {
     pub tpm: bool
     /// 実時間の時計を合わせる権限（ClockControl、FR-26）を渡す（NTP サーバだけ）
     pub clock: bool
+    /// ウォッチドッグ（FR-21）：実行可能なまま syscall をしない時間がこれ（ms）を越えたら止まったとみなして再起動する。0 なら見ない
+    pub watchdog_ms: u64
+    /// 再起動をまたいで残す状態のページ（FR-21）：KiB（最大 64）。STATE_VA に読み書きでマップし、再起動のたびに同じページを渡す
+    pub state_kib: u64
+    /// このサーバが頼るサーバの名前（カンマ区切り、FR-21）。どれかが再起動したら、このサーバも続けて再起動する。前に書いたサーバだけ
+    pub restart_with: &'static []u8
     pub caps: [MAX_CAPS]CapSpec
     pub ncaps: usize
     /// 必須キーが揃っているかの印（ビット）
@@ -57,6 +63,7 @@ pub fn empty_server() -> Server {
     Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, core: 0,
         passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(), pci_vendor: 0, pci_device: 0, dma_kib: 0, machine_key: false, key_kib: 0, tpm: false, clock: false,
+        watchdog_ms: 0, state_kib: 0, restart_with: "".as_bytes(),
         caps: [empty_cap(); 24], ncaps: 0, seen: 0,
     }
 }
@@ -70,6 +77,28 @@ pub fn eq(a: &[]u8, b: &str) -> bool {
         i += 1
     }
     true
+}
+
+/// カンマ区切りの名前の並び list に name があるか（restart_with）
+pub fn listed(list: &[]u8, name: &[]u8) -> bool {
+    let mut i: usize = 0
+    while i <= list.len() {
+        let mut j = i
+        while j < list.len() && list[j] != 44 { j += 1 }
+        // 前後の空白は除く
+        let mut a = i
+        let mut b = j
+        while a < b && list[a] == 32 { a += 1 }
+        while b > a && list[b - 1] == 32 { b -= 1 }
+        if b > a && b - a == name.len() {
+            let mut same = true
+            let mut k: usize = 0
+            while k < name.len() { if list[a + k] != name[k] { same = false }; k += 1 }
+            if same { return true }
+        }
+        i = j + 1
+    }
+    false
 }
 
 /// 読込み器（入力全体と現在位置）
@@ -230,6 +259,7 @@ pub fn parse(src: &'static []u8, out: &mut [16]Server) -> Result[usize, u64] {
                 else if eq(k, "restart") {
                     if eq(x, "always") { s.restart_always = true } else if !eq(x, "never") { return Err(p.line) }
                 } else if eq(k, "linux_app") { s.linux_app = x }
+                else if eq(k, "restart_with") { s.restart_with = x }
                 else if eq(k, "pci") {
                     // "1af4:1000" の形だけを受け付ける
                     if x.len() != 9 || x[4] != 58 { return Err(p.line) }
@@ -248,6 +278,8 @@ pub fn parse(src: &'static []u8, out: &mut [16]Server) -> Result[usize, u64] {
                 else if eq(k, "core") { s.core = x }
                 else if eq(k, "dma_kib") { if x > 256 { return Err(p.line) }; s.dma_kib = x }
                 else if eq(k, "key_kib") { if x > 256 { return Err(p.line) }; s.key_kib = x }
+                else if eq(k, "watchdog_ms") { if x > 600_000 { return Err(p.line) }; s.watchdog_ms = x }
+                else if eq(k, "state_kib") { if x > 64 { return Err(p.line) }; s.state_kib = x }
                 else { return Err(p.line) }
             }
             Val.Bool(x) => {

@@ -1,4 +1,5 @@
-//! 試験用ドライバ（結合テスト T-05）：応答し、要求されると異常終了する。root task が再起動する（NR-01）
+//! 試験用ドライバ（結合テスト T-05・FR-21）：応答し、要求されると異常終了する・止まる。root task が再起動する（NR-01）。
+//! 再起動をまたぐ状態のページ（policy の state_kib）に数を数える
 
 use kura_libos.{io, sys, server, rt}
 use kura_abi
@@ -8,17 +9,39 @@ fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 
 @export
 extern "C" fn _start(info: u64) -> ! {
-    io.puts("drv: started (generation ")
-    io.dec(sys.time_ns() / 1000)
+    let inf = server.info()
+    let mut nl: usize = 0
+    while nl < 32 && inf.name[nl] != 0 { nl += 1 }
+    io.put_bytes(&inf.name[0..nl])
+    io.puts(": started (restarts ")
+    io.dec(inf.restarts)
+    io.puts(", reason ")
+    io.dec(inf.restart_reason)
     io.puts(")\n")
     let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
     loop {
-        if r.label() == kura_abi.DRV_CRASH {
+        let label = r.label()
+        if label == kura_abi.DRV_CRASH {
             io.puts("drv: crashing on request (null pointer write)\n")
             // SAFETY: 意図的に未マップのアドレスへ書き、ページフォールトを起こす
             unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
         }
-        let out: [4]u64 = if r.label() == kura_abi.DRV_PING { [kura_abi.OK, server.info().id, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
-        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 2, out)
+        if label == kura_abi.DRV_HANG {
+            io.puts("drv: hanging on request (busy loop without system calls)\n")
+            let mut x: u64 = 0
+            // SAFETY: 自分のスタックの変数を volatile に読み書きするだけ（最適化で消させない）
+            loop { unsafe { std.intrinsics.volatile_store(&mut x as *mut u64, std.intrinsics.volatile_load(&x as *const u64) + 1) } }
+        }
+        let out: [4]u64 = if label == kura_abi.DRV_PING { [kura_abi.OK, inf.id, 0, 0] }
+            else if label == kura_abi.DRV_COUNT && inf.state_pages > 0 {
+                let p = server.STATE_VA as *mut u64
+                // SAFETY: STATE_VA には root が state_pages ページを読み書きでマップしている（再起動をまたいで同じページ）
+                let v = unsafe { *p + 1 }
+                // SAFETY: 同上
+                unsafe { *p = v }
+                [kura_abi.OK, v, inf.restarts, inf.restart_reason]
+            }
+            else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 4, out)
     }
 }

@@ -52,6 +52,8 @@ const CAP_NTP: u64 = server.S_POLICY_CAPS + 18
 /// TPM サーバの遠隔証明の操作（TPM_BADGE_ATTEST）と、証明のエージェント（servers/attest）
 const CAP_TPM_ATTEST: u64 = server.S_POLICY_CAPS + 19
 const CAP_ATTEST: u64 = server.S_POLICY_CAPS + 20
+/// drv に頼る試験用のサーバ（restart_with = "drv"、FR-21）
+const CAP_DRVDEP: u64 = server.S_POLICY_CAPS + 21
 /// root task から見たブロックサーバの番号（policy.toml の順）
 const BLK_ID: u64 = 7
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
@@ -72,6 +74,75 @@ fn slot() -> u64 {
         NEXT += 1
         NEXT - 1
     }
+}
+
+/// FR-21：ウォッチドッグ（W-1）・再起動をまたぐ状態（W-2）・頼るサーバに続く再起動（W-3）
+fn fr21(drv_id: u64) {
+    let dep_id = sys.call(CAP_DRVDEP, kura_abi.DRV_PING, 1, [0; 4]).mr(1)
+    // 状態のページに数を数える（再起動をまたいで残る）
+    let mut c = sys.call(CAP_DRV, kura_abi.DRV_COUNT, 1, [0; 4])
+    c = sys.call(CAP_DRV, kura_abi.DRV_COUNT, 1, [0; 4])
+    let before = c.mr(1)
+    let s0 = sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [drv_id, 0, 0, 0])
+    let d0 = sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [dep_id, 0, 0, 0])
+    // syscall をしない無限ループに入らせる：返事は来ず、ウォッチドッグ（300 ms）が見つけて再起動すると Call が終わる
+    let t0 = sys.time_ns()
+    let h = sys.call_timeout(CAP_DRV, kura_abi.DRV_HANG, 1, [0; 4], 5_000_000_000)
+    let mut ok = false
+    let mut tries = 0
+    while tries < 300 {
+        let q = sys.call_timeout(CAP_DRV, kura_abi.DRV_PING, 1, [0; 4], 20_000_000)
+        if q.err() == kura_abi.OK && q.mr(0) == kura_abi.OK { ok = true; break }
+        tries += 1
+    }
+    let dt = sys.time_ns() - t0
+    let s1 = sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [drv_id, 0, 0, 0])
+    io.puts("KTEST: W-1 hang call returned ")
+    io.puts(kura_abi.error_name(h.err()))
+    io.puts(", recovered in ")
+    io.dec(dt / 1000)
+    io.puts(" us, restarts ")
+    io.dec(s0.mr(1))
+    io.puts(" -> ")
+    io.dec(s1.mr(1))
+    io.puts(", by the watchdog ")
+    io.dec(s0.mr(2))
+    io.puts(" -> ")
+    io.dec(s1.mr(2))
+    io.puts("\n")
+    result("W-1", ok && dt < 3_000_000_000 && s1.mr(1) == s0.mr(1) + 1 && s1.mr(2) == s0.mr(2) + 1,
+           "a server stuck in a loop without system calls is found by the watchdog (300 ms) and restarted")
+    let a = sys.call(CAP_DRV, kura_abi.DRV_COUNT, 1, [0; 4])
+    io.puts("KTEST: W-2 state page count ")
+    io.dec(before)
+    io.puts(" -> ")
+    io.dec(a.mr(1))
+    io.puts(" after the restart (restarts seen by the server ")
+    io.dec(a.mr(2))
+    io.puts(", reason ")
+    io.dec(a.mr(3))
+    io.puts(")\n")
+    result("W-2", a.mr(0) == kura_abi.OK && a.mr(1) == before + 1 && a.mr(2) == s1.mr(1) && a.mr(3) == kura_abi.RESTART_WATCHDOG,
+           "the state pages (state_kib) are handed to the restarted server unchanged")
+    let d1 = sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [dep_id, 0, 0, 0])
+    let mut dok = false
+    tries = 0
+    while tries < 100 {
+        let q = sys.call_timeout(CAP_DRVDEP, kura_abi.DRV_PING, 1, [0; 4], 20_000_000)
+        if q.err() == kura_abi.OK && q.mr(0) == kura_abi.OK { dok = true; break }
+        tries += 1
+    }
+    io.puts("KTEST: W-3 dependent server restarts ")
+    io.dec(d0.mr(1))
+    io.puts(" -> ")
+    io.dec(d1.mr(1))
+    io.puts(" (following its dependency ")
+    io.dec(d0.mr(3))
+    io.puts(" -> ")
+    io.dec(d1.mr(3))
+    io.puts(")\n")
+    result("W-3", dok && d1.mr(1) == d0.mr(1) + 1 && d1.mr(3) == d0.mr(3) + 1 && d1.mr(2) == d0.mr(2),
+           "a server with restart_with = \"drv\" is restarted after drv and answers again")
 }
 
 fn result(id: &str, ok: bool, detail: &str) {
@@ -412,6 +483,7 @@ extern "C" fn _start(info: u64) -> ! {
     io.dec(st1)
     io.puts("\n")
     result("T-05", ok && dt < 1_000_000_000 && st1 == st0 + 1, "driver restarted by root task")
+    fr21(drv_id)
 
     // T-06：badge 443 の権限で 80 番ポートを待受 → PermissionDenied（443 は可）
     let l80 = sys.call(CAP_NET, kura_abi.NET_LISTEN, 1, [80, 0, 0, 0]).mr(0)
