@@ -1003,8 +1003,12 @@ def ntp_loop():
         s.sendto(ntp_reply(d, time.time()), a)
 
 
+# PR-09 の「必須のサービス」に入れないもの：アプリ（Linux 互換レイヤ・httpd）と試験用のサーバ（drv は T-05 の再起動の見本、ktest）
+NON_ESSENTIAL = ("linux", "httpd", "drv", "ktest")
+
+
 def perf_report(out):
-    """性能要件（PR-01・02・03・08）の測定値を要件と並べる。判定するのは KVM のときだけ（TCG の値はエミュレーションの速さ）。
+    """性能要件（PR-01・02・03・04・08・09）の測定値を要件と並べる。時間の判定は KVM のときだけ（TCG の値はエミュレーションの速さ）。メモリ使用量はいつも判定する。
     GitHub Actions の KVM は入れ子の仮想化なので、VM exit を伴う操作は実機より大きく出る"""
     kvm = os.path.exists("/dev/kvm")
     lines = []
@@ -1013,11 +1017,11 @@ def perf_report(out):
         m = re.search(pat, out)
         return int(m.group(1)) if m else None
 
-    def line(req, what, val, unit, limit):
+    def line(req, what, val, unit, limit, timing=True):
         if val is None:
             lines.append("PERF: %s %s: not measured" % (req, what))
             return
-        verdict = ("meets" if val <= limit else "misses") if kvm else "TCG, reference only"
+        verdict = ("meets" if val <= limit else "misses") if kvm or not timing else "TCG, reference only"
         lines.append("PERF: %s %s: %s %s (target %s %s or less; %s)" % (req, what, "{:,}".format(val), unit, "{:,}".format(limit), unit, verdict))
 
     line("PR-01", "IPC round trip, same core, 64-byte message", num(r"PR-01 IPC round trip.*64-byte message (\d+) cycles"), "cycles", 1000)
@@ -1027,6 +1031,28 @@ def perf_report(out):
     a = num(r"boot loader started at (\d+) ms")
     b = num(r"PR-08 ktest started at (\d+) ms")
     line("PR-08", "boot time (boot loader start to ktest start)", b - a if a is not None and b is not None else None, "ms", 1000)
+    # PR-04：割込みの遅延の p99.9（サイクルを TSC の周波数で µs に。ハードウェアが割込みを出してから CPU が受けるまでは含まない）
+    mhz = num(r"TSC (\d+) MHz")
+    m = re.search(r"PR-04 interrupt latency .*?: (\d+) interrupts, median (\d+) cycles, p99 (\d+), p99\.9 (\d+), max (\d+)", out)
+    if m and mhz:
+        n, p50, p99, p999, mx = (int(x) for x in m.groups())
+        line("PR-04", "interrupt latency p99.9 over %d device interrupts (median %.1f, p99 %.1f, max %.1f us)" % (n, p50 / mhz, p99 / mhz, mx / mhz),
+             round(p999 / mhz, 1), "us", 10)
+    else:
+        line("PR-04", "interrupt latency p99.9", None, "us", 10)
+    # PR-09：アイドル時のメモリ使用量（カーネルと必須のサービス）。全体の使用量から、アプリと試験用のサーバ
+    # （root task が出すサーバごとの使用量）を引く
+    m = re.search(r"PR-09 memory in use at ktest start: (\d+) KiB of (\d+) KiB RAM \(boot loader data incl\. kernel image and page tables (\d+) KiB, of which initrd (\d+) KiB\)", out)
+    per = {k: int(v) for k, v in re.findall(r"root: memory used by (\w+): (\d+) KiB", out)}
+    if m and per:
+        used, ram, loader, initrd = (int(x) for x in m.groups())
+        apps = sum(per.get(k, 0) for k in NON_ESSENTIAL)
+        ess = sum(v for k, v in per.items() if k not in NON_ESSENTIAL)
+        line("PR-09", "memory in use at idle by the kernel and the essential services (loader data incl. kernel and initrd %.1f MiB, essential services %.1f MiB, root task and shared memory %.1f MiB; the whole system with %s %.1f MiB, of %d MiB RAM)"
+             % (loader / 1024, ess / 1024, (used - loader - apps - ess) / 1024, "/".join(NON_ESSENTIAL), used / 1024, ram // 1024),
+             round((used - apps) / 1024, 1), "MiB", 64, timing=False)
+    else:
+        line("PR-09", "memory in use at idle", None, "MiB", 64, timing=False)
     lines.append("PERF: measured %s" % ("under KVM" if kvm else "under TCG emulation (no /dev/kvm): the values are not comparable with the targets"))
     return lines
 

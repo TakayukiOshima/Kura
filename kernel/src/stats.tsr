@@ -1,0 +1,128 @@
+//! 性能要件の測定用の集計（デバッグ用の SYS_DEBUG_STATS で読む）
+//! - PR-04：デバイス割込みの遅延。カーネルが割込みを受けた時刻（TSC）から、その割込みで起きたドライバのスレッドへ戻る直前まで
+//! - PR-09：メモリ使用量。RAM のうち、空いている Untyped の領域を除いたもの（カーネル・ローダのデータ・initrd・作ったオブジェクト）
+
+use kura_kernel.object.types.{cte}
+use kura_kernel.object.untyped
+use kura_kernel.object.cdt
+
+/// 割込みの遅延のヒストグラム：幅 BUCKET サイクルの区間 NBUCKETS 個（それを超えたものは最後の区間）
+const BUCKET: u64 = 32
+const NBUCKETS: usize = 8192
+static mut LAT: [8192]u32 = [0; 8192]
+static mut LAT_COUNT: u64 = 0
+static mut LAT_MAX: u64 = 0
+
+/// 割込みの遅延を 1 つ記録する（ビッグカーネルロックの内側）
+pub fn record_irq_latency(cycles: u64) {
+    let mut i = cycles / BUCKET
+    if i >= NBUCKETS as u64 { i = NBUCKETS as u64 - 1 }
+    // SAFETY: ビッグカーネルロックの内側でだけ読み書きする
+    unsafe {
+        LAT[i as usize] += 1
+        LAT_COUNT += 1
+        if cycles > LAT_MAX { LAT_MAX = cycles }
+    }
+}
+
+/// 遅延の分位点（p は 1/10000 単位：5000 = 中央値、9900 = p99、9990 = p99.9）。区間の上端（サイクル）を返す
+fn percentile(p: u64) -> u64 {
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        if LAT_COUNT == 0 { return 0 }
+        // 順位 ceil(count * p / 10000)
+        let rank = (LAT_COUNT * p + 9999) / 10000
+        let mut acc: u64 = 0
+        let mut i: usize = 0
+        while i < NBUCKETS {
+            acc += LAT[i] as u64
+            if acc >= rank {
+                let top = (i as u64 + 1) * BUCKET
+                return if top < LAT_MAX { top } else { LAT_MAX }
+            }
+            i += 1
+        }
+        LAT_MAX
+    }
+}
+
+/// （標本の数、中央値、p99、p99.9、最大）
+pub fn irq_latency() -> (u64, u64, u64, u64, u64) {
+    // SAFETY: ビッグカーネルロックの内側
+    let (n, mx) = unsafe { (LAT_COUNT, LAT_MAX) }
+    (n, percentile(5000), percentile(9900), percentile(9990), mx)
+}
+
+/// 起動時に決まる値：RAM の合計（使えるメモリとローダのデータ）、うちローダのデータ、initrd の大きさ、
+/// root task に渡した最初の Untyped のスロット（CTE の物理アドレスと数）
+static mut RAM_TOTAL: u64 = 0
+static mut RAM_LOADER: u64 = 0
+static mut INITRD_BYTES: u64 = 0
+static mut UT_FIRST: u64 = 0
+static mut UT_COUNT: u64 = 0
+
+pub fn set_boot_memory(total: u64, loader: u64, initrd: u64, ut_first: u64, ut_count: u64) {
+    // SAFETY: 起動時に一度だけ（他のコアが動く前）書く
+    unsafe {
+        RAM_TOTAL = total
+        RAM_LOADER = loader
+        INITRD_BYTES = initrd
+        UT_FIRST = ut_first
+        UT_COUNT = ut_count
+    }
+}
+
+/// Untyped（CTE root）とそこから作った Untyped（CDT の子孫）の空き：「大きさ − 使った位置」の合計。
+/// 子の Untyped の領域は親の使った位置の内側なので、二重には数えない。複製（親と同じ領域を指す子）は数えない
+pub fn subtree_free(root: u64) -> u64 {
+    let mut free: u64 = 0
+    // 深さごとの祖先の（領域、大きさ）。64 段より深いところは 63 段目として扱う
+    let mut anc_obj: [64]u64 = [0; 64]
+    let mut anc_bits: [64]u64 = [0; 64]
+    let d0 = cdt.depth(cte(root))
+    let mut n = root
+    loop {
+        let c = &cte(n).cap
+        let d = cdt.depth(cte(n)) - d0
+        let di = if d < 64 { d as usize } else { 63 }
+        if c.typ() == kura_abi.OBJ_UNTYPED && !untyped.is_device(c) {
+            let bits = c.size_bits()
+            let copy = d > 0 && d < 64 && anc_obj[di - 1] == c.obj() && anc_bits[di - 1] == bits
+            if !copy {
+                let size = 1u64 << bits
+                let wm = untyped.watermark(c)
+                if wm < size { free += size - wm }
+            }
+            anc_obj[di] = c.obj()
+            anc_bits[di] = bits
+        } else {
+            anc_obj[di] = 0
+            anc_bits[di] = 0
+        }
+        let nx = cdt.next_of(cte(n))
+        if nx == 0 || cdt.depth(cte(nx)) <= d0 { break }
+        n = nx
+    }
+    free
+}
+
+/// 空いている Untyped の領域の合計（root task に渡した最初の Untyped のすべて）
+fn free_untyped_bytes() -> u64 {
+    let mut free: u64 = 0
+    let mut k: u64 = 0
+    // SAFETY: 起動時に書いた値
+    let (first, count) = unsafe { (UT_FIRST, UT_COUNT) }
+    while k < count {
+        free += subtree_free(first + k * 32)
+        k += 1
+    }
+    free
+}
+
+/// （RAM の合計、使っている量、うちローダのデータ（カーネルの像・ページテーブルなど）、うち initrd）
+pub fn memory() -> (u64, u64, u64, u64) {
+    // SAFETY: 起動時に書いた値
+    let (total, loader, initrd) = unsafe { (RAM_TOTAL, RAM_LOADER, INITRD_BYTES) }
+    let free = free_untyped_bytes()
+    (total, if total > free { total - free } else { 0 }, loader, initrd)
+}

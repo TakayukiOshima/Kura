@@ -15,6 +15,7 @@ use kura_kernel.ipc.ipc
 use kura_kernel.audit
 use kura_kernel.mm.numa
 use kura_kernel.console
+use kura_kernel.stats
 use kura_abi
 use kura_kernel.mm.keymem
 use kura_abi.{BootInfo, UntypedDesc}
@@ -426,6 +427,17 @@ pub fn init(h: &Handoff) {
     console.hex(1u64 << pbits)
     console.puts(", TPM 0xfed40000-0xfed45000\n")
     bi.untyped_end = cx.next
+    // メモリ使用量の測定（PR-09）用：RAM の合計（使えるメモリとローダのデータ）と、渡した Untyped のスロット
+    let mut ram: u64 = 0
+    let mut loader: u64 = 0
+    i = 0
+    while i < h.mem_count as usize {
+        let r = h.mem[i]
+        if r.kind == boot.MEM_USABLE { ram += r.len }
+        if r.kind == boot.MEM_LOADER { ram += r.len; loader += r.len }
+        i += 1
+    }
+    stats.set_boot_memory(ram, loader, h.initrd_len, cx.slot(bi.untyped_start), bi.untyped_end - bi.untyped_start)
     bi.empty_start = cx.next
     bi.empty_end = 1u64 << ROOT_CNODE_BITS
 

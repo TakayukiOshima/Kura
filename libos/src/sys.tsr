@@ -247,6 +247,20 @@ pub fn puts_ipcbuf(n: u64) {
     syscall(&mut r)
 }
 
+/// 性能要件の測定値（kura_abi.SYS_DEBUG_STATS）。戻り値は RDX・R8・R9・R10
+pub fn debug_stats(which: u64) -> (u64, u64, u64, u64) {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_STATS, which, 0)
+    syscall(&mut r)
+    (r.rdx, r.r8, r.r9, r.r10)
+}
+
+/// Untyped（cptr）とそこから作ったものの（大きさ、使っている量）（kura_abi.SYS_DEBUG_STATS の 3）
+pub fn debug_untyped_usage(cptr: u64) -> (u64, u64) {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_STATS, 3, cptr)
+    syscall(&mut r)
+    (r.rdx, r.r8)
+}
+
 /// 起動からの時刻（ナノ秒）
 pub fn time_ns() -> u64 {
     let mut r = Regs.new(kura_abi.SYS_DEBUG_TIME, 0, 0)

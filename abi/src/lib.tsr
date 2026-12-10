@@ -22,6 +22,8 @@ pub const SYS_DEBUG_TIME: u64 = 0xFF01
 pub const SYS_DEBUG_HALT: u64 = 0xFF02
 /// デバッグ出力（1 行をまとめて）：IPC バッファの 0x20 から RDI バイト（最大 928）を出す。複数のコアの出力が混ざらない
 pub const SYS_DEBUG_PUTS: u64 = 0xFF03
+/// デバッグ用：性能要件の測定値（RDI = 0：メモリ使用量、1：割込みの遅延の分位点、2：その最大、3：RSI の Untyped の大きさと使用量。RDX・R8・R9・R10 に返す）
+pub const SYS_DEBUG_STATS: u64 = 0xFF04
 
 // ---------------- エラーコード（2.3） ----------------
 pub const OK: u64 = 0
@@ -611,6 +613,8 @@ pub const ROOT_EXIT: u64 = 0x600
 pub const ROOT_STATUS: u64 = 0x601
 /// root task への問い合わせ：IOMMU の状態 → MR1 有効なら 1、MR2 DMA のフォールトの数、MR3 最後のフォールトのアドレス
 pub const ROOT_IOMMU_STATUS: u64 = 0x602
+/// 試験用（PR-09）：root task がサーバごとのメモリ使用量（サーバの Untyped から作ったもの）をシリアルに出す
+pub const ROOT_MEMORY: u64 = 0x603
 
 /// 監査イベント種別
 pub const AUD_PERMISSION_DENIED: u64 = 1
