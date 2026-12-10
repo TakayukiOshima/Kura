@@ -78,6 +78,11 @@ pub fn io_faults(control: u64) -> (u64, u64, u64, u64) {
     let r = sys.call(control, kura_abi.L_IO_FAULTS, 0, [0, 0, 0, 0])
     (r.err(), r.mr(0), r.mr(1), r.mr(2))
 }
+/// IOMMU の種類（IOMMU_KIND_*）
+pub fn io_kind(control: u64) -> u64 {
+    let r = sys.call(control, kura_abi.L_IO_FAULTS, 0, [0, 0, 0, 0])
+    if r.err() == kura_abi.OK { r.mr(3) } else { 0 }
+}
 /// 実時間の時計を合わせる（ClockControl、FR-26）：at_ns（起動からの時間）に実時間が unix_ns だった → （エラー, 前後の差 ns）
 pub fn clock_set(clock: u64, unix_ns: u64, at_ns: u64) -> (u64, i64) {
     let r = sys.call(clock, kura_abi.L_CLOCK_SET, 2, [unix_ns, at_ns, 0, 0])

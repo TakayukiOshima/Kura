@@ -169,10 +169,16 @@ pub const L_IO_UNMAP_DMA: u64 = 0x61
 /// IOSpace の割当て（制御用の IOSpace、root task の SLOT_IO_SPACE だけが持つ）：caps0 未割当ての IOSpace、MR0 デバイスの送信元の番号
 /// （バス << 8 | デバイス << 3 | 機能。コンテキスト表を持てるバスは 16 本まで）
 pub const L_IO_ASSIGN: u64 = 0x62
-/// DMA のフォールト（制御用の IOSpace）→ MR0 数、MR1 最後の情報（下位 16 ビット 送信元、23:16 理由、bit 24 読込み）、MR2 最後のアドレス
+/// DMA のフォールト（制御用の IOSpace）→ MR0 数、MR1 最後の情報（下位 16 ビット 送信元、23:16 理由（VT-d はフォールトの理由、
+/// AMD-Vi はイベントの種類）、bit 24 読込み）、MR2 最後のアドレス、MR3 装置の種類（IOMMU_KIND_*）
 pub const L_IO_FAULTS: u64 = 0x63
+/// L_IO_FAULTS の MR3：AMD-Vi（なければ VT-d）、割込み再マップ表が x2APIC の形（32 ビットの届け先）、Local APIC が x2APIC モード
+pub const IOMMU_KIND_AMD: u64 = 1
+pub const IOMMU_KIND_EIM: u64 = 2
+pub const IOMMU_KIND_X2APIC: u64 = 4
 /// デバイスの MSI を割込み再マップ表に結び付ける（割当て済みの IOSpace、SR-03）：caps0 IRQHandler、MR0 届け先のコアの番号
-/// → MR0 デバイスの MSI-X の表に書くアドレス（再マップ形式）、MR1 データ（0）。再マップがなければ IllegalOperation
+/// → MR0 デバイスの MSI-X の表に書くアドレス、MR1 データ（VT-d：再マップ形式のアドレスに項目の番号、データは 0。
+/// AMD-Vi：アドレスは 0xFEE0_0000、データの下位 11 ビットが項目の番号）。再マップがなければ IllegalOperation
 pub const L_IO_BIND_MSI: u64 = 0x64
 /// 実時間の時計を合わせる（ClockControl、FR-26）：MR0 実時間（UNIX 時刻の ns）、MR1 それが測られたときの起動からの時間（ns）
 /// → MR0 合わせる前後の差（符号付きの ns、初めてなら 0）。CLOCK_FLOOR_SEC より前・CLOCK_CEIL_SEC より後は Range、
@@ -674,7 +680,8 @@ pub const RESTART_NONE: u64 = 0
 pub const RESTART_FAULT: u64 = 1
 pub const RESTART_WATCHDOG: u64 = 2
 pub const RESTART_CHAIN: u64 = 3
-/// root task への問い合わせ：IOMMU の状態 → MR1 有効なら 1、MR2 DMA のフォールトの数、MR3 最後のフォールトのアドレス
+/// root task への問い合わせ：IOMMU の状態 → MR1 bit 0 有効、bit 1 割込みの再マップ、bit 2〜4 装置の種類（IOMMU_KIND_* << 2）、
+/// 63:8 最後のフォールトの情報、MR2 DMA のフォールトの数、MR3 最後のフォールトのアドレス
 pub const ROOT_IOMMU_STATUS: u64 = 0x602
 /// 試験用（PR-09）：root task がサーバごとのメモリ使用量（サーバの Untyped から作ったもの）をシリアルに出す
 pub const ROOT_MEMORY: u64 = 0x603

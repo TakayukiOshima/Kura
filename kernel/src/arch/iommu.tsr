@@ -1,5 +1,6 @@
-//! IOMMU（Intel VT-d）の DMA の再マップ（SR-03、詳細設計書 3.1 の IOSpace）。
-//! 起動時に ACPI の DMAR から再マップ装置を見つけ、空のルート表を作って変換を有効にする。
+//! IOMMU（Intel VT-d と AMD-Vi）の DMA の再マップ（SR-03、詳細設計書 3.1 の IOSpace）。
+//! 起動時に ACPI の DMAR（VT-d）か IVRS（AMD-Vi）から再マップ装置を見つけ、空の表を作って変換を有効にする。
+//! 以下は VT-d の説明。AMD-Vi の違いは下の「AMD-Vi」の節を参照。
 //! この時点ではどのデバイスにもコンテキストがないので、すべてのデバイスの DMA は拒否される（既定で全拒否）。
 //! IOSpace をデバイス（送信元の番号 = バス・デバイス・機能番号の 16 ビット）に割り当てると、そのバスのコンテキスト表
 //! （初めてならカーネルの表の置き場から 1 枚取ってルート表につなぐ）のそのデバイスの項目が IOSpace の第 2 段の
@@ -17,9 +18,30 @@
 //! clflush でメモリへ書き戻し、mfence で終わるのを待ってから装置に知らせる（無効化）。そうしないと装置はメモリに残った
 //! 古い内容（外したはずのマップ、Untyped を作り直す前の中身など）で DMA を変換してしまう。IOSpace の表は割り当てるときに
 //! 16 KiB 全体を書き戻す（retype で 0 にした内容がメモリに届いていないことがあるため）
+//!
+//! x2APIC：Local APIC が x2APIC モードで、装置が拡張割込みモード（ECAP.EIM）に対応していれば、IRT を x2APIC の形
+//! （IRTA.EIME = 1、届け先は 32 ビットの APIC ID）にする。EIM がなければ xAPIC の形（届け先は 8 ビット）のままで、
+//! APIC ID が 255 を超えるコアには割込みを向けられない（irte_bind が断る）。
+//!
+//! AMD-Vi：
+//! - デバイス表（デバイスの番号 65536 個 × 32 バイト = 2 MiB）は起動の初め（reserve、Untyped を作る前）にメモリから切り出す。
+//!   すべての項目を「有効・変換あり・モード 0（変換しない）・読み書きの許可なし」にして DMA を拒み、割込みも IV = 1・IntCtl = 0
+//!   で拒む（項目が無効（V = 0）だと DMA は素通りになるため、空けておかない）。
+//! - IOSpace を割り当てると、そのデバイスの項目が 3 段のページテーブル（モード 3、39 ビット、表は VT-d と同じ 4 枚の置き方）と
+//!   ドメイン番号（IOSpace の番号 + 1）を指す。ページテーブルの項目は AMD の形（PR、次の段、IR・IW）で書く。
+//! - 割込みの再マップの表はデバイスごと（IntTabLen = 2048 項目、送信元はデバイス表の項目で決まる）。MSI のデータの下位 11 ビットが
+//!   表の番号。番号は全デバイスで重ならないように 0〜255 から配り（VT-d の表と同じ考え方）、デバイスの表にはそのデバイスに
+//!   配った番号の項目だけを書く。ドライバが他のデバイスの番号や作られていない番号で割込みを出させても、自分の表の空の項目に
+//!   当たって拒否される。表は 2048 項目分（8 KiB）を取る（実機は IntTabLen を超える番号を拒否するが、QEMU は確かめずに読むため）。
+//!   項目は 32 ビットの形で、届け先は 8 ビットの APIC ID（APIC ID が 255 を超えるコアは断る）。
+//! - 表の無効化はコマンドバッファ（INVALIDATE_DEVTAB_ENTRY・INVALIDATE_IOMMU_PAGES・INVALIDATE_INTERRUPT_TABLE と
+//!   COMPLETION_WAIT）、フォールトはイベントログ（IO_PAGE_FAULT など）から数える。
+//! - 割込みの再マップが使えるのは、IVRS の IVHD に IOAPIC の特別な項目（種別 0x48）があるとき（Linux と同じ判断）。
 
 use kura_kernel.mm.phys
+use kura_kernel.mm.numa
 use kura_kernel.arch.acpi
+use kura_kernel.arch.apic
 use kura_kernel.arch.cpu
 use kura_kernel.console
 use kura_abi.boot.Handoff
@@ -88,10 +110,59 @@ static mut IQ_STATUS: [16]u32 = [0; 16]
 static mut IQ_TAIL: u64 = 0
 static mut QI_ON: bool = false
 static mut IR_ON: bool = false
+/// VT-d の IRT が x2APIC の形（EIME = 1、届け先は 32 ビット）か
+static mut EIM_ON: bool = false
 
-/// 割り当て済みの IOSpace（物理アドレス、0 なら空き）と世代（Frame のマップ情報が古くないかを確かめる）
+/// AMD-Vi の装置か（false なら VT-d）
+static mut AMD: bool = false
+/// AMD-Vi：デバイス表（2 MiB、起動の初めに切り出す。物理アドレス）
+static mut AMD_DEVTAB: u64 = 0
+/// IOMMU 自身の PCI の番号（IVHD の DeviceID：バス・デバイス・機能）
+static mut AMD_BDF: u64 = 0
+const AMD_DEVTAB_SIZE: u64 = 65536 * 32
+/// AMD-Vi：コマンドバッファ（256 項目 × 16 バイト）と、COMPLETION_WAIT が書く語
+@align(4096)
+static mut AMD_CMD: [512]u64 = [0; 512]
+static mut AMD_CMD_TAIL: u64 = 0
+@align(64)
+static mut AMD_WAIT: [8]u64 = [0; 8]
+/// AMD-Vi：イベントログ（2^10 項目 × 16 バイト）
+const AMD_EVT_LEN: u64 = 10
+@align(4096)
+static mut AMD_EVT: [2048]u64 = [0; 2048]
+/// AMD-Vi：IOSpace ごとの割込み再マップ表（2048 項目 × 4 バイト）。項目の番号の持ち主（送信元 + 1、0 なら空き）とベクタ
+const AMD_IRT_ENTRIES: u64 = 2048
+@align(4096)
+static mut AMD_IRT: [32768]u32 = [0; 32768]
+static mut AMD_IRT_SID: [256]u64 = [0; 256]
+/// AMD-Vi のレジスタ
+const A_DEVTAB: u64 = 0x00
+const A_CMDBASE: u64 = 0x08
+const A_EVTBASE: u64 = 0x10
+const A_CONTROL: u64 = 0x18
+const A_EFR: u64 = 0x30
+const A_CMDHEAD: u64 = 0x2000
+const A_CMDTAIL: u64 = 0x2008
+const A_EVTHEAD: u64 = 0x2010
+const A_EVTTAIL: u64 = 0x2018
+const A_STATUS: u64 = 0x2020
+/// CONTROL：IOMMUEn、EventLogEn、CmdBufEn
+const A_CTL_EN: u64 = 1
+const A_CTL_EVT: u64 = 1 << 2
+const A_CTL_CMD: u64 = 1 << 12
+/// デバイス表の項目の 1 語目：V、TV、IR、IW
+const DTE_V: u64 = 1
+const DTE_TV: u64 = 2
+const DTE_IR: u64 = 1u64 << 61
+const DTE_IW: u64 = 1u64 << 62
+/// ページテーブルの空きの項目：PR = 0（実機はほかのビットを見ない）で、次の段 = 1。QEMU の amd-iommu は中身が 0 の項目に
+/// 当たったとき DMA を拒否してもイベントログに記録しないため、0 でない「無い」項目にしてフォールトを記録させる
+const AMD_HOLE: u64 = 1 << 9
+
+/// 割り当て済みの IOSpace（物理アドレス、0 なら空き）と世代（Frame のマップ情報が古くないかを確かめる）、割り当てたデバイスの番号
 static mut SPACE_PA: [16]u64 = [0; 16]
 static mut SPACE_GEN: [16]u64 = [0; 16]
+static mut SPACE_SID: [16]u64 = [0; 16]
 
 /// 記録した DMA のフォールト（数、最後のアドレス、最後の情報：下位 16 ビット 送信元、23:16 理由、bit 24 読込み）
 pub static mut FAULTS: u64 = 0
@@ -102,6 +173,23 @@ pub static mut LAST_FAULT_INFO: u64 = 0
 pub fn ir_on() -> bool {
     // SAFETY: 起動時に一度だけ書かれ、以後はビッグカーネルロックの内側で読む
     unsafe { IR_ON }
+}
+
+/// AMD-Vi の装置か
+pub fn amd() -> bool {
+    // SAFETY: 起動時に一度だけ書かれ、以後は読むだけ
+    unsafe { AMD }
+}
+
+/// 割込みの再マップの表が x2APIC の届け先（32 ビットの APIC ID）を持てるか
+pub fn eim_on() -> bool {
+    // SAFETY: 起動時に一度だけ書かれ、以後は読むだけ
+    unsafe { EIM_ON }
+}
+
+/// L_IO_FAULTS で root task に知らせる装置の種類：bit 0 AMD-Vi、bit 1 IRT が x2APIC の形、bit 2 Local APIC が x2APIC モード
+pub fn kind_flags() -> u64 {
+    (if amd() { 1 } else { 0 }) | (if eim_on() { 2 } else { 0 }) | (if apic.x2apic() { 4 } else { 0 })
 }
 
 pub fn on() -> bool {
@@ -236,7 +324,7 @@ fn invalidate_all() {
 /// DMAR を読んで再マップ装置を有効にする。装置がなければ false（DMA は制限されない）
 pub fn init(h: &Handoff) -> bool {
     let t = acpi.find(h.rsdp_phys, "DMAR")
-    if t == 0 { return false }
+    if t == 0 { return init_amd(h) }
     let len = acpi.rd32(t + 4)
     let mut off: u64 = 48
     let mut base: u64 = 0
@@ -278,7 +366,10 @@ pub fn init(h: &Handoff) -> bool {
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     console.dec(unsafe { LEVELS })
     console.puts("-level tables, all devices blocked until assigned")
-    if ir { console.puts("; interrupt remapping on (256 entries, source-id checked, compatibility-format interrupts blocked)") } else { console.puts("; no interrupt remapping (device MSIs are not confined)") }
+    if ir {
+        console.puts("; interrupt remapping on (256 entries, source-id checked, compatibility-format interrupts blocked, ")
+        console.puts(if eim_on() { "x2APIC destinations (EIM))" } else if apic.x2apic() { "xAPIC-format destinations: the IOMMU has no EIM, so only APIC IDs up to 255)" } else { "xAPIC destinations)" })
+    } else { console.puts("; no interrupt remapping (device MSIs are not confined)") }
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     if unsafe { ECAPV } & 1 == 0 { console.puts("; non-coherent table walks: every table update is written back with clflush before the invalidation") }
     console.puts("\n")
@@ -298,8 +389,10 @@ fn init_ir() -> bool {
         w64(R_IQA, kpa(&IQ as *const [512]u64 as u64))
         if !command(GCMD_QIE) { return false }
         QI_ON = true
-        // 再マップ表：256 項目（S = 7 で 2^(S+1)）、xAPIC の形（EIME = 0）
-        w64(R_IRTA, kpa(&IRT as *const [512]u64 as u64) | 7)
+        // 再マップ表：256 項目（S = 7 で 2^(S+1)）。Local APIC が x2APIC モードで装置が EIM（ECAP bit 4）に対応していれば
+        // x2APIC の形（EIME、bit 11）、そうでなければ xAPIC の形
+        EIM_ON = apic.x2apic() && ECAPV & (1 << 4) != 0
+        w64(R_IRTA, kpa(&IRT as *const [512]u64 as u64) | 7 | if EIM_ON { 1u64 << 11 } else { 0 })
         if !command(GCMD_SIRTP) { return false }
         iec_flush()
         invalidate_all()
@@ -314,7 +407,10 @@ fn init_ir() -> bool {
 /// 割込み再マップ表の項目を作る：送信元 sid（バス << 8 | デバイス << 3 | 機能）のデバイスだけが、ベクタ vector を
 /// APIC ID apic のコアに届けられる。同じ送信元・ベクタの項目があればそれを使い直す。戻り値は項目の番号
 pub fn irte_bind(sid: u64, vector: u64, apic: u64) -> Option[u64] {
-    if !ir_on() || vector < 0x30 || vector > 0xEF || sid > 0xFFFF || apic > 0xFF { return None }
+    if !ir_on() || vector < 0x30 || vector > 0xEF || sid > 0xFFFF { return None }
+    // 届け先：x2APIC の形なら 32 ビット、そうでなければ 8 ビット（AMD-Vi の 32 ビットの項目も 8 ビット）
+    if apic > (if eim_on() { 0xFFFF_FFFF } else { 0xFF }) { return None }
+    if amd() { return amd_irte_bind(sid, vector, apic) }
     // SAFETY: ビッグカーネルロックの内側
     unsafe {
         let mut idx: u64 = IRT_N
@@ -327,13 +423,14 @@ pub fn irte_bind(sid: u64, vector: u64, apic: u64) -> Option[u64] {
             k += 1
         }
         if idx == IRT_N { return None }
-        // 下位：P（bit 0）、届け先は物理モード（DM = 0）・固定（DLM = 0）・エッジ、ベクタ 23:16、届け先の APIC ID 47:40
+        // 下位：P（bit 0）、届け先は物理モード（DM = 0）・固定（DLM = 0）・エッジ、ベクタ 23:16、
+        // 届け先の APIC ID（xAPIC の形は 47:40、x2APIC の形は 63:32）
         // 上位：送信元 15:0、SQ = 0（16 ビットすべてを比べる）、SVT = 1（送信元の番号で確かめる）
         IRT[(idx * 2) as usize] = 0
         flush_u64(&IRT[(idx * 2) as usize] as *const u64, 2)
         iec_flush()
         IRT[(idx * 2 + 1) as usize] = sid | (1u64 << 18)
-        IRT[(idx * 2) as usize] = 1 | (vector << 16) | (apic << 40)
+        IRT[(idx * 2) as usize] = 1 | (vector << 16) | if EIM_ON { apic << 32 } else { apic << 40 }
         flush_u64(&IRT[(idx * 2) as usize] as *const u64, 2)
         iec_flush()
         Some(idx)
@@ -343,6 +440,7 @@ pub fn irte_bind(sid: u64, vector: u64, apic: u64) -> Option[u64] {
 /// 送信元 sid の項目をすべて消す（IOSpace の割当てを外したとき）
 pub fn irte_clear(sid: u64) {
     if !ir_on() { return }
+    if amd() { amd_irte_clear(sid); return }
     // SAFETY: ビッグカーネルロックの内側
     unsafe {
         let mut k: u64 = 0
@@ -359,7 +457,14 @@ pub fn irte_clear(sid: u64) {
 }
 
 /// 項目 idx を指す再マップ形式の MSI のアドレス：0xFEE が 31:20、handle[14:0] が 19:5、形式の印（bit 4）、SHV = 0、handle[15] が bit 2
-pub fn msi_addr(idx: u64) -> u64 { 0xFEE0_0000 | ((idx & 0x7FFF) << 5) | (1 << 4) | (((idx >> 15) & 1) << 2) }
+/// AMD-Vi では、アドレスは割込みの範囲（0xFEE0_0000）で、表の番号はデータの方に入れる
+pub fn msi_addr(idx: u64) -> u64 {
+    if amd() { return 0xFEE0_0000 }
+    0xFEE0_0000 | ((idx & 0x7FFF) << 5) | (1 << 4) | (((idx >> 15) & 1) << 2)
+}
+
+/// 項目 idx を指す MSI のデータ：VT-d は 0（SHV = 0 なので使わない）、AMD-Vi は表の番号（下位 11 ビット。256 未満なので配送の種類 10:8 は固定）
+pub fn msi_data(idx: u64) -> u64 { if amd() { idx & 0x7FF } else { 0 } }
 
 /// バス bus のコンテキスト表の、表の置き場の中の番号（なければ、create なら空きの表を 0 で埋めてルート表につなぐ）
 fn ctx_table(bus: u64, create: bool) -> Option[usize] {
@@ -395,6 +500,7 @@ pub fn assign(sp: u64, sid: u64) -> Option[u64] {
         let mut idx: usize = 0
         while idx < MAX_SPACES && SPACE_PA[idx] != 0 { idx += 1 }
         if idx == MAX_SPACES { return None }
+        if AMD { return amd_assign(idx, sp, sid) }
         match ctx_table(sid >> 8, false) { Some(k) => if CTX[k * 512 + (devfn * 2) as usize] & 1 != 0 { return None }, None => {} }
         let t = match ctx_table(sid >> 8, true) { Some(k) => k * 512, None => return None }
         // 表をつなぐ：4 段なら 0 → 1 → 2 → 3、3 段なら 1 → 2 → 3。窓は先頭 2 MiB（表 3 の 512 項目）
@@ -405,6 +511,7 @@ pub fn assign(sp: u64, sid: u64) -> Option[u64] {
         // 4 枚の表（retype で 0 にした最後の段を含む）がメモリに届いてから、コンテキストで指す
         flush_pa(sp, 16384)
         SPACE_PA[idx] = sp
+        SPACE_SID[idx] = sid
         // コンテキスト：上位 64 ビットに番地幅（1 = 39 ビット、2 = 48 ビット）とドメイン番号（idx + 1）、下位に表と有効の印
         let aw: u64 = if LEVELS == 4 { 2 } else { 1 }
         CTX[t + (devfn * 2 + 1) as usize] = aw | (((idx as u64) + 1) << 8)
@@ -419,6 +526,7 @@ pub fn assign(sp: u64, sid: u64) -> Option[u64] {
 pub fn unassign(idx: u64, sid: u64) {
     if !on() || idx as usize >= MAX_SPACES { return }
     irte_clear(sid)
+    if amd() { amd_unassign(idx, sid); return }
     // SAFETY: ビッグカーネルロックの内側
     unsafe {
         // コンテキスト表はバスにつないだまま残す（項目を消せば、そのデバイスの DMA は拒否される）
@@ -518,6 +626,13 @@ pub fn map(idx: u64, page: u64, pa: u64, write: bool) -> u64 {
     if sp == 0 { return kura_abi.E_INVALID_CAPABILITY }
     if page >= WINDOW_PAGES { return kura_abi.E_RANGE }
     let e = sp + 12288 + page * 8
+    if amd() {
+        // AMD の最後の段の項目：PR（bit 0）、次の段 0（4 KiB のページ）、IR（bit 61）、IW（bit 62）
+        if phys.rd64(e) & 1 != 0 { return kura_abi.E_DELETE_FIRST }
+        phys.wr64(e, pa | 1 | DTE_IR | if write { DTE_IW } else { 0 })
+        amd_inval_space(idx)
+        return kura_abi.OK
+    }
     if phys.rd64(e) & 3 != 0 { return kura_abi.E_DELETE_FIRST }
     phys.wr64(e, pa | 1 | if write { 2 } else { 0 })
     flush_pa(e, 8)
@@ -534,6 +649,11 @@ pub fn unmap(idx: u64, g: u64, page: u64, pa: u64) {
     if sp == 0 || unsafe { SPACE_GEN[i] } != g || page >= WINDOW_PAGES { return }
     let e = sp + 12288 + page * 8
     if phys.rd64(e) & 0x000F_FFFF_FFFF_F000 == pa {
+        if amd() {
+            phys.wr64(e, AMD_HOLE)
+            amd_inval_space(idx)
+            return
+        }
         phys.wr64(e, 0)
         flush_pa(e, 8)
         invalidate_all()
@@ -543,6 +663,7 @@ pub fn unmap(idx: u64, g: u64, page: u64, pa: u64) {
 /// フォールト記録レジスタを読んで数え、消す
 pub fn collect_faults() {
     if !on() { return }
+    if amd() { amd_collect_faults(); return }
     // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
     unsafe {
         let fro = ((CAPV >> 24) & 0x3FF) * 16
@@ -561,6 +682,371 @@ pub fn collect_faults() {
         }
         // 主フォールトのあふれ（PFO）を消す
         w32(R_FSTS, r32(R_FSTS) & 1)
+    }
+}
+
+// ---- AMD-Vi ----
+
+fn rd16(pa: u64) -> u64 { (phys.rd8(pa) as u64) | ((phys.rd8(pa + 1) as u64) << 8) }
+
+/// IVRS の最初の IVHD（種別 0x10・0x11・0x40）の位置（なければ 0）
+fn ivhd(h: &Handoff) -> u64 {
+    let t = acpi.find(h.rsdp_phys, "IVRS")
+    if t == 0 { return 0 }
+    let len = acpi.rd32(t + 4)
+    // 表の頭（36 バイト）・IVinfo（4 バイト）・予約（8 バイト）の後に IVHD・IVMD が並ぶ
+    let mut off: u64 = 48
+    while off + 24 <= len {
+        let typ = phys.rd8(t + off) as u64
+        let l = rd16(t + off + 2)
+        if l < 8 { break }
+        if typ == 0x10 || typ == 0x11 || typ == 0x40 { return t + off }
+        off += l
+    }
+    0
+}
+
+/// 起動の初め（Untyped を作る前）：DMAR がなく IVRS に AMD-Vi の装置があれば、デバイス表（2 MiB）をメモリから切り出す
+pub fn reserve(h: &Handoff) {
+    if acpi.find(h.rsdp_phys, "DMAR") != 0 || ivhd(h) == 0 { return }
+    match numa.alloc_aligned(h, numa.ANY, AMD_DEVTAB_SIZE, 4096) {
+        // SAFETY: 起動処理（単一コア）で一度だけ書く
+        Some(p) => unsafe { AMD_DEVTAB = p },
+        None => console.puts("kura: AMD-Vi: no memory for the device table; the IOMMU stays off\n")
+    }
+}
+
+/// IVHD の項目に IOAPIC の特別な項目（種別 0x48、種類 1）があるか（割込みの再マップの対応の印）
+fn ivhd_has_ioapic(hd: u64) -> bool {
+    let typ = phys.rd8(hd) as u64
+    let len = rd16(hd + 2)
+    // 項目は IVHD の頭（種別 0x10 は 24 バイト、0x11・0x40 は 40 バイト）の後
+    let mut off: u64 = if typ == 0x10 { 24 } else { 40 }
+    while off + 4 <= len {
+        let e = phys.rd8(hd + off) as u64
+        if e == 0x48 && phys.rd8(hd + off + 7) == 1 { return true }
+        // 4 バイトの項目（0〜0x3F）、8 バイトの項目（0x40〜0x7F）、ACPI の HID の項目（0xF0、22 バイト + UID の長さ）
+        off += if e < 0x40 { 4 } else if e < 0x80 { 8 } else if e == 0xF0 { 22 + phys.rd8(hd + off + 21) as u64 } else { 8 }
+    }
+    false
+}
+
+/// デバイスの番号 sid の項目の物理アドレス
+// SAFETY: AMD_DEVTAB は起動時に一度だけ書かれる
+fn dte(sid: u64) -> u64 { unsafe { AMD_DEVTAB } + (sid & 0xFFFF) * 32 }
+
+/// 割り当てのないデバイスの項目：DMA は読み書きとも拒否（V・TV、モード 0、IR・IW なし）。
+/// 割込みの再マップがあれば割込みも拒否（IV、IntCtl = 0）
+fn dte_block(sid: u64) {
+    let e = dte(sid)
+    phys.wr64(e, DTE_V | DTE_TV)
+    phys.wr64(e + 8, 0)
+    phys.wr64(e + 16, if ir_on() { 1 } else { 0 })
+    phys.wr64(e + 24, 0)
+}
+
+/// コマンドを 1 つ積む（lo・hi）。COMPLETION_WAIT を積んで待つまでは処理を待たない
+fn amd_cmd(lo: u64, hi: u64) {
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
+        let t = AMD_CMD_TAIL
+        AMD_CMD[(t * 2) as usize] = lo
+        AMD_CMD[(t * 2 + 1) as usize] = hi
+        AMD_CMD_TAIL = (t + 1) % 256
+        w64(A_CMDTAIL, AMD_CMD_TAIL << 4)
+    }
+}
+
+/// COMPLETION_WAIT：それまでのコマンドが終わったら装置が語に 1 を書く。それを待つ
+fn amd_sync() -> bool {
+    // SAFETY: 単体テストの設定でだけ書かれる
+    if unsafe { SIMULATED } { return true }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）。AMD_WAIT は装置が DMA で書く
+    unsafe {
+        std.intrinsics.volatile_store(&mut AMD_WAIT[0] as *mut u64, 0)
+        let a = kpa(&AMD_WAIT as *const [8]u64 as u64)
+        amd_cmd(a | 1 | (0x1u64 << 60), 1)
+        let mut i = 0
+        while i < 10_000_000 {
+            if std.intrinsics.volatile_load(&AMD_WAIT[0] as *const u64) == 1 { return true }
+            cpu.pause()
+            i += 1
+        }
+        false
+    }
+}
+
+/// デバイス sid の項目と割込みの表のキャッシュを無効にする
+fn amd_inval_dev(sid: u64) {
+    // SAFETY: 単体テストの設定でだけ書かれる
+    if unsafe { SIMULATED } { return }
+    amd_cmd((sid & 0xFFFF) | (0x2u64 << 60), 0)
+    if ir_on() { amd_cmd((sid & 0xFFFF) | (0x5u64 << 60), 0) }
+    amd_sync();
+}
+
+/// IOSpace idx（ドメイン idx + 1）の IOTLB をすべて無効にする（INVALIDATE_IOMMU_PAGES、S = 1・PDE = 1 で全アドレス）
+fn amd_inval_space(idx: u64) {
+    // SAFETY: 単体テストの設定でだけ書かれる
+    if unsafe { SIMULATED } { return }
+    amd_cmd(((idx + 1) << 32) | (0x3u64 << 60), 0x7FFF_FFFF_FFFF_F000 | 3)
+    amd_sync();
+}
+
+fn init_amd(h: &Handoff) -> bool {
+    let hd = ivhd(h)
+    // SAFETY: 起動時に一度だけ書かれる
+    if hd == 0 || unsafe { AMD_DEVTAB } == 0 { return false }
+    let base = acpi.rd64(hd + 8)
+    if base == 0 { return false }
+    let ir = ivhd_has_ioapic(hd)
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
+        REG = base
+        AMD_BDF = rd16(hd + 4)
+        KPHYS = h.kernel_phys
+        KVIRT = h.kernel_virt
+        AMD = true
+        LEVELS = 3
+        IR_ON = ir
+        ECAPV = r64(A_EFR)
+    }
+    // すべてのデバイスを拒否する項目で埋める
+    let mut d: u64 = 0
+    while d < 65536 { dte_block(d); d += 1 }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe {
+        // デバイス表：大きさは 4 KiB 単位の数 - 1（511 = 2 MiB）
+        w64(A_DEVTAB, AMD_DEVTAB | 511)
+        // コマンドバッファ：256 項目（ComLen = 8）、イベントログ：2^AMD_EVT_LEN 項目
+        AMD_CMD_TAIL = 0
+        w64(A_CMDBASE, kpa(&AMD_CMD as *const [512]u64 as u64) | (8u64 << 56))
+        w64(A_CMDHEAD, 0)
+        w64(A_CMDTAIL, 0)
+        w64(A_EVTBASE, kpa(&AMD_EVT as *const [2048]u64 as u64) | (AMD_EVT_LEN << 56))
+        w64(A_EVTHEAD, 0)
+        w64(A_EVTTAIL, 0)
+    }
+    w64(A_CONTROL, r64(A_CONTROL) | A_CTL_EN | A_CTL_EVT | A_CTL_CMD)
+    // コマンドが処理されることを確かめる（装置が古いデバイス表の内容を持っていれば捨てさせる）
+    amd_cmd(0x8u64 << 60, 0)
+    if !amd_sync() {
+        console.puts("kura: AMD-Vi: the command buffer does not complete; the IOMMU is left on with all devices blocked\n")
+    }
+    // SAFETY: ビッグカーネルロックの内側（起動時は BSP だけ）
+    unsafe { ON = true }
+    console.puts("kura: IOMMU (AMD-Vi) at ")
+    console.hex(base)
+    console.puts(": DMA remapping on, 3-level tables, all devices blocked until assigned")
+    if ir {
+        console.puts("; interrupt remapping on (per-device tables, 256 entries, ")
+        console.puts(if apic.x2apic() { "xAPIC-format destinations with the local APIC in x2APIC mode: only APIC IDs up to 255)" } else { "xAPIC destinations)" })
+    } else {
+        console.puts("; no interrupt remapping (no IOAPIC entry in IVRS; device MSIs are not confined)")
+    }
+    console.puts("\n")
+    true
+}
+
+/// IOSpace idx（物理アドレス sp）をデバイス sid に割り当てる（AMD-Vi）
+fn amd_assign(idx: usize, sp: u64, sid: u64) -> Option[u64] {
+    let e = dte(sid)
+    // 既に割り当て済み（モードが 0 でない）
+    if (phys.rd64(e) >> 9) & 7 != 0 { return None }
+    // 表をつなぐ（3 段：sp + 4 KiB が最上位）。途中の項目も PR・次の段・IR・IW を持つ（IOMMU は各段で許可を確かめる）
+    // 空きの項目は AMD_HOLE（窓の外：最上位の 1〜511 番と 2 段目の 1〜511 番、窓の中：最後の段の全部）
+    let mut k: u64 = 0
+    while k < 512 {
+        phys.wr64(sp + 4096 + k * 8, AMD_HOLE)
+        phys.wr64(sp + 8192 + k * 8, AMD_HOLE)
+        phys.wr64(sp + 12288 + k * 8, AMD_HOLE)
+        k += 1
+    }
+    phys.wr64(sp + 4096, (sp + 8192) | 1 | (2 << 9) | DTE_IR | DTE_IW)
+    phys.wr64(sp + 8192, (sp + 12288) | 1 | (1 << 9) | DTE_IR | DTE_IW)
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        SPACE_PA[idx] = sp
+        SPACE_SID[idx] = sid
+        // このデバイスの割込みの表を空にする
+        let mut k: usize = 0
+        while k < AMD_IRT_ENTRIES as usize { AMD_IRT[idx * AMD_IRT_ENTRIES as usize + k] = 0; k += 1 }
+    }
+    // 割込み（2 語目の 3 語目）を先に書き、DMA の変換（1 語目）を最後に書く
+    phys.wr64(e + 8, (idx as u64) + 1)
+    if ir_on() {
+        // IV、IntTabLen = 11（2048 項目）、表の物理アドレス、IntCtl = 2（表で再マップ）
+        // SAFETY: 表はカーネルイメージの中の静的な領域
+        let t = kpa(unsafe { &AMD_IRT[idx * AMD_IRT_ENTRIES as usize] } as *const u32 as u64)
+        phys.wr64(e + 16, 1 | (11 << 1) | t | (2u64 << 60))
+    }
+    phys.wr64(e, DTE_V | DTE_TV | (3 << 9) | (sp + 4096) | DTE_IR | DTE_IW)
+    amd_inval_dev(sid)
+    amd_inval_space(idx as u64)
+    Some(idx as u64)
+}
+
+fn amd_unassign(idx: u64, sid: u64) {
+    dte_block(sid)
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        SPACE_PA[idx as usize] = 0
+        SPACE_SID[idx as usize] = 0
+        SPACE_GEN[idx as usize] = (SPACE_GEN[idx as usize] + 1) & 0x7FF_FFFF
+    }
+    amd_inval_dev(sid)
+    amd_inval_space(idx)
+}
+
+/// 送信元 sid に割り当てた IOSpace の番号（なければ MAX_SPACES）
+fn space_of(sid: u64) -> usize {
+    let mut k: usize = 0
+    // SAFETY: ビッグカーネルロックの内側
+    while k < MAX_SPACES && unsafe { SPACE_PA[k] == 0 || SPACE_SID[k] != sid } { k += 1 }
+    k
+}
+
+/// 割込みの項目を作る（AMD-Vi）：番号は全デバイスで重ならないように 0〜255 から配り、デバイス sid の表のその番号に書く
+fn amd_irte_bind(sid: u64, vector: u64, apic: u64) -> Option[u64] {
+    let sp = space_of(sid)
+    if sp == MAX_SPACES { return None }
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        let base = sp * AMD_IRT_ENTRIES as usize
+        let mut idx: u64 = IRT_N
+        let mut k: u64 = 0
+        while k < IRT_N {
+            let v = AMD_IRT[base + k as usize]
+            if AMD_IRT_SID[k as usize] == sid + 1 && v & 1 != 0 && ((v >> 16) & 0xFF) as u64 == vector { idx = k; break }
+            if AMD_IRT_SID[k as usize] == 0 && idx == IRT_N { idx = k }
+            k += 1
+        }
+        if idx == IRT_N { return None }
+        AMD_IRT_SID[idx as usize] = sid + 1
+        // RemapEn（bit 0）、IntType = 固定（4:2 = 0）、DM = 0（物理）、届け先 15:8、ベクタ 23:16
+        AMD_IRT[base + idx as usize] = (1 | ((apic & 0xFF) << 8) | (vector << 16)) as u32
+        amd_inval_dev(sid)
+        Some(idx)
+    }
+}
+
+fn amd_irte_clear(sid: u64) {
+    let sp = space_of(sid)
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        let mut k: usize = 0
+        while k < IRT_N as usize {
+            if AMD_IRT_SID[k] == sid + 1 {
+                AMD_IRT_SID[k] = 0
+                if sp < MAX_SPACES { AMD_IRT[sp * AMD_IRT_ENTRIES as usize + k] = 0 }
+            }
+            k += 1
+        }
+    }
+    amd_inval_dev(sid)
+}
+
+/// イベントログを読んで数え、読んだ記録は 0 で消す。末尾のレジスタまで読み、その先も 0 でない記録があれば読む
+/// （QEMU の amd-iommu は記録を書いても末尾のレジスタを進めないため）。読んだら記録を止めて先頭と末尾を 0 に戻す
+/// （QEMU は末尾を折り返さず、あふれの印も消せないため。実機では記録を止めている間だけ末尾を書ける）
+/// IOMMU 自身の PCI の状態レジスタの Signaled Target Abort（bit 11）が立っていれば消して true（構成空間は 0xCF8・0xCFC で読む）
+fn amd_target_abort() -> bool {
+    // SAFETY: 起動時に一度だけ書かれる
+    let a = (0x8000_0000u64 | (unsafe { AMD_BDF } << 8) | 4) as u32
+    cpu.outl(0xCF8, a)
+    let v = cpu.inl(0xCFC) as u64
+    if (v >> 16) & 0x0800 == 0 { return false }
+    // 状態の側は 1 を書いた印だけが消える（ほかの印は 0 を書くので残る）。命令の側（下位 16 ビット）は元の値を書き戻す
+    cpu.outl(0xCF8, a)
+    cpu.outl(0xCFC, ((v & 0xFFFF) | (0x0800u64 << 16)) as u32)
+    true
+}
+
+fn amd_collect_faults() {
+    // SAFETY: 単体テストの設定でだけ書かれる
+    if unsafe { SIMULATED } { return }
+    let size: u64 = 16 << AMD_EVT_LEN
+    let mut head = r64(A_EVTHEAD) & 0x7FFF0
+    let tail = r64(A_EVTTAIL) & 0x7FFF0
+    let mut n: u64 = 0
+    let mut found = false
+    while n < (1 << AMD_EVT_LEN) {
+        // SAFETY: 装置が DMA で書いた記録を読み、消す（ビッグカーネルロックの内側）
+        unsafe {
+            let p = (head / 8) as usize
+            let lo = std.intrinsics.volatile_load(&AMD_EVT[p] as *const u64)
+            let hi = std.intrinsics.volatile_load(&AMD_EVT[p + 1] as *const u64)
+            // 1 語目：15:0 デバイスの番号、63:60 種類（2 = IO_PAGE_FAULT）、53 書込み。2 語目：アドレス。種類 0 は記録なし
+            let typ = (lo >> 60) & 0xF
+            if head == tail && typ == 0 { break }
+            if typ != 0 {
+                found = true
+                FAULTS += 1
+                LAST_FAULT_ADDR = hi & !0xFFF
+                LAST_FAULT_INFO = (lo & 0xFFFF) | (typ << 16) | (if typ == 2 && (lo >> 53) & 1 == 0 { 1u64 << 24 } else { 0 })
+            }
+            std.intrinsics.volatile_store(&mut AMD_EVT[p] as *mut u64, 0)
+            std.intrinsics.volatile_store(&mut AMD_EVT[p + 1] as *mut u64, 0)
+        }
+        head = (head + 16) % size
+        n += 1
+    }
+    // QEMU 8.2 の amd-iommu はイベントログに書かない（書くのを止める条件の検査が常に真になる不具合）。ページのフォールトでは
+    // IOMMU 自身の PCI の状態（Signaled Target Abort）だけを立てるので、ログに何もなければそれを数える（アドレス・デバイスは不明）
+    if !found && amd_target_abort() {
+        // SAFETY: ビッグカーネルロックの内側
+        unsafe {
+            FAULTS += 1
+            LAST_FAULT_ADDR = 0
+            LAST_FAULT_INFO = 2u64 << 16
+        }
+    }
+    if n == 0 && r64(A_STATUS) & 1 == 0 { return }
+    let ctl = r64(A_CONTROL)
+    w64(A_CONTROL, ctl & !A_CTL_EVT)
+    w64(A_EVTHEAD, 0)
+    w64(A_EVTTAIL, 0)
+    // あふれの印（EventOverflow、bit 0）は 1 を書いて消す
+    w64(A_STATUS, 1)
+    w64(A_CONTROL, ctl | A_CTL_EVT)
+}
+
+/// 単体テスト用：装置なしで AMD-Vi として有効にする（デバイス表は呼び出し側が用意した 2 MiB）
+pub fn enable_amd_for_test(devtab: u64, ir: bool) {
+    // SAFETY: テストは 1 件ずつ別プロセスで動く
+    unsafe {
+        ON = true
+        SIMULATED = true
+        AMD = true
+        LEVELS = 3
+        IR_ON = ir
+        AMD_DEVTAB = devtab
+    }
+    let mut d: u64 = 0
+    while d < 65536 { dte_block(d); d += 1 }
+}
+
+/// 単体テスト・診断用：デバイス sid の項目の w 語目（AMD-Vi）
+pub fn dte_word(sid: u64, w: u64) -> u64 { phys.rd64(dte(sid) + (w & 3) * 8) }
+
+/// 単体テスト用：デバイス sid の割込みの表の idx 番目（AMD-Vi）
+pub fn amd_irte(sid: u64, idx: u64) -> u64 {
+    let sp = space_of(sid)
+    if sp == MAX_SPACES || idx >= AMD_IRT_ENTRIES { return 0 }
+    // SAFETY: 単体テストの中だけで読む
+    unsafe { AMD_IRT[sp * AMD_IRT_ENTRIES as usize + idx as usize] as u64 }
+}
+
+/// 単体テスト用：VT-d の割込み再マップ表の項目 idx の下位 64 ビット（x2APIC の形の確認）と、x2APIC の形にする
+pub fn irte_lo(idx: u64) -> u64 {
+    // SAFETY: 単体テストの中だけで読む
+    unsafe { IRT[((idx % IRT_N) * 2) as usize] }
+}
+pub fn ir_for_test(eim: bool) {
+    // SAFETY: テストは 1 件ずつ別プロセスで動く
+    unsafe {
+        IR_ON = true
+        EIM_ON = eim
     }
 }
 

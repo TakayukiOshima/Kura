@@ -216,9 +216,10 @@ extern "C" fn _start(info: u64) -> ! {
         if bits & 16 != 0 {
             // 結合テスト（SR-03 の割込みの再マップ）：vnet と同じく、MSI-X の表を書き換えて割込みを出させる
             let (c0, t0) = msi_attempt(table, &mut tx_tail, &mut tx_clean, &mut tx_busy, 0xFEE0_0000 | (sys.apic_id() << 12), inf.dev_vector)
-            let own = (inf.dev_msi_addr >> 5) & 0x7FFF
-            let (c1, t1) = msi_attempt(table, &mut tx_tail, &mut tx_clean, &mut tx_busy, 0xFEE0_0000 | ((own ^ 1) << 5) | 0x10, 0)
-            let (c2, t2) = msi_attempt(table, &mut tx_tail, &mut tx_clean, &mut tx_busy, 0xFEE0_0000 | (255 << 5) | 0x10, 0)
+            let (a1, v1) = virtio.forged_msi(1)
+            let (c1, t1) = msi_attempt(table, &mut tx_tail, &mut tx_clean, &mut tx_busy, a1, v1)
+            let (a2, v2) = virtio.forged_msi(2)
+            let (c2, t2) = msi_attempt(table, &mut tx_tail, &mut tx_clean, &mut tx_busy, a2, v2)
             virtio.msix_route(table)
             io.puts("e1000e: test: forged MSIs: compatibility format ")
             io.dec(c0)

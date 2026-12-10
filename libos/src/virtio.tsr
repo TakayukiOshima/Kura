@@ -207,3 +207,16 @@ pub fn msix_route(table: u64) {
     }
     w32(table + 12, 0)
 }
+
+/// 試験（SR-03）：割込みの再マップを試す偽の MSI の (アドレス, データ)。k = 1 なら他のデバイスの項目の番号（自分の番号 ^ 1）、
+/// k = 2 なら作られていない項目（255 番）。VT-d は再マップ形式のアドレス（bit 4）に番号を入れ、
+/// AMD-Vi（アドレスは 0xFEE0_0000 のまま）はデータの下位 11 ビットに番号を入れる
+pub fn forged_msi(k: u64) -> (u64, u64) {
+    let inf = server.info()
+    if inf.dev_msi_addr & 0x10 == 0 {
+        let own = inf.dev_msi_data & 0x7FF
+        return (inf.dev_msi_addr, if k == 1 { own ^ 1 } else { 255 })
+    }
+    let own = (inf.dev_msi_addr >> 5) & 0x7FFF
+    (0xFEE0_0000 | ((if k == 1 { own ^ 1 } else { 255 }) << 5) | 0x10, 0)
+}
