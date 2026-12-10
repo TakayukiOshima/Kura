@@ -1,4 +1,4 @@
-//! Ed25519 署名の検証（RFC 8032）。TweetNaCl の crypto_sign_open を、値渡し（別名を作らない）の形に書き直したもの。
+//! Ed25519 の署名と検証（RFC 8032）。TweetNaCl の crypto_sign・crypto_sign_open を、値渡し（別名を作らない）の形に書き直したもの。
 //! 体の元は 16 個の 16 ビット肢（i64）で表す。
 
 use kura_crypto.sha512
@@ -338,4 +338,67 @@ fn scalar_lt_l(s: &[32]u8) -> bool {
         i -= 1
     }
     false
+}
+
+/// 秘密鍵（32 バイトの種）を SHA-512 で伸ばし、前半を整えたスカラーと、後半（署名の乱数の元）を返す（RFC 8032 5.1.5）
+fn expand(seed: &[32]u8) -> ([32]u8, [32]u8) {
+    let d = sha512.hash(seed)
+    let mut a: [32]u8 = [0; 32]
+    let mut pre: [32]u8 = [0; 32]
+    let mut i = 0
+    while i < 32 {
+        a[i] = d[i]
+        pre[i] = d[32 + i]
+        i += 1
+    }
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    (a, pre)
+}
+
+/// 種 seed の公開鍵（32 バイト）
+pub fn public_key(seed: &[32]u8) -> [32]u8 {
+    let (a, _) = expand(seed)
+    pack(scalarbase(&a))
+}
+
+/// 種 seed（公開鍵 pk は public_key(seed) と同じもの）でメッセージ msg に署名する（64 バイト：R ‖ S、RFC 8032 5.1.6）。
+/// 乱数を使わない（同じ鍵・メッセージなら同じ署名）。秘密に依る分岐・添字はない（scalarmult は cswap）
+pub fn sign(seed: &[32]u8, pk: &[32]u8, msg: &[]u8) -> [64]u8 {
+    let (a, pre) = expand(seed)
+    let mut h = sha512.Sha512.new()
+    h.update(&pre)
+    h.update(msg)
+    let rd = h.finish()
+    let r = reduce(&rd)
+    let rp = pack(scalarbase(&r))
+    let mut h2 = sha512.Sha512.new()
+    h2.update(&rp)
+    h2.update(pk)
+    h2.update(msg)
+    let kd = h2.finish()
+    let k = reduce(&kd)
+    // S = r + k・a (mod L)
+    let mut x: [64]i64 = [0; 64]
+    let mut i = 0
+    while i < 32 { x[i] = r[i] as i64; i += 1 }
+    i = 0
+    while i < 32 {
+        let mut j = 0
+        while j < 32 {
+            x[i + j] += (k[i] as i64) * (a[j] as i64)
+            j += 1
+        }
+        i += 1
+    }
+    let s = mod_l(x)
+    let mut sig: [64]u8 = [0; 64]
+    i = 0
+    while i < 32 {
+        sig[i] = rp[i]
+        sig[32 + i] = s[i]
+        i += 1
+    }
+    sig
 }
