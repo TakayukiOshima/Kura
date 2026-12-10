@@ -24,7 +24,7 @@ QEMU のコア数は環境変数 KURA_SMP（既定 4）で変えられる。
 UEFI Secure Boot の鍵（PK・KEK・db、開発用）は keys/secureboot/ に作り、ブートローダを db の鍵で署名して、OVMF の変数ストアに
 登録する。KURA_SECUREBOOT=0 で Secure Boot なし（署名のないブートローダ・通常の OVMF）で起動する。
 """
-import datetime, hashlib, os, re, struct, subprocess, sys, shutil, time
+import datetime, hashlib, hmac, os, re, struct, subprocess, sys, shutil, time
 
 KURA = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(KURA)
@@ -1364,6 +1364,34 @@ def qmp_pmemsave(sock, path, size):
     c.close()
 
 
+def sign_check(out):
+    """鍵管理サーバの Ed25519 の署名（KEYS-SIGN）を、ホストの cryptography で独立に検証する。機械の秘密から鍵を導いたなら、
+    公開鍵が機械の秘密から計算したもの（HMAC-SHA256(機械の秘密, "kura signing key v1" + 鍵の番号)、ktest の badge 1）と一致するかも見る"""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.exceptions import InvalidSignature
+    m = re.search(r'KTEST: KEYS-SIGN pk ([0-9a-f]{64}) sig ([0-9a-f]{128}) msg "([^"]*)"', out)
+    if m is None:
+        print("SIGN-CHECK: FAIL no signature from ktest")
+        return False
+    pk, sig, msg = bytes.fromhex(m.group(1)), bytes.fromhex(m.group(2)), m.group(3).encode()
+    try:
+        Ed25519PublicKey.from_public_bytes(pk).verify(sig, msg)
+        valid = True
+    except InvalidSignature:
+        valid = False
+    derived = "signing keys and the storage key derived from the machine key" in out
+    want = None
+    if derived:
+        seed = hmac.new(machine_key(), b"kura signing key v11", hashlib.sha256).digest()
+        want = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ok = valid and (want is None or want == pk)
+    print("SIGN-CHECK:", "PASS" if ok else "FAIL", "Ed25519 signature %s by the host; public key %s" % (
+        "verified" if valid else "REJECTED",
+        "matches the one derived from the machine key" if want == pk else ("does NOT match the machine key" if derived else "random (no machine key)")))
+    return ok
+
+
 def key_check(out):
     """SR-10：鍵用のメモリがあり（カーネルの自己検査・root の割当て・keys サーバ）、ゲストの物理メモリの中で機械の秘密が
     鍵用の領域（カーネルが表示した 2 MiB）の外に残っていないか（ブートローダ・ファームウェアのバッファ・Handoff のコピーを含む）"""
@@ -1973,7 +2001,7 @@ def main():
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
               and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and attest_ok(out) and ring_check(out, "httpd-linux") and udp_ring_check(out, "hello-linux") and msi_check(out)
-              and key_check(out) and "AUDIT-CHECK: PASS" in dc and clock_check(out)
+              and key_check(out) and sign_check(out) and "AUDIT-CHECK: PASS" in dc and clock_check(out)
               and (not use_secureboot() or ("KURA-BOOT: UEFI Secure Boot: enabled" in out and "KTEST: SB-1 PASS" in out)))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)

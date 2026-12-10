@@ -6,6 +6,7 @@ use kura_libos.netring.Ring
 use kura_abi
 use kura_abi.boot
 use kura_crypto.sha256
+use kura_crypto.ed25519
 use std.intrinsics
 
 @panic_handler
@@ -143,6 +144,51 @@ fn fr21(drv_id: u64) {
     io.puts(")\n")
     result("W-3", dok && d1.mr(1) == d0.mr(1) + 1 && d1.mr(3) == d0.mr(3) + 1 && d1.mr(2) == d0.mr(2),
            "a server with restart_with = \"drv\" is restarted after drv and answers again")
+}
+
+/// 鍵管理サーバ：Ed25519 の署名（KEYS-SIGN）・HMAC・乱数（KEYS）
+fn keys_test() {
+    let msg = "Kura key server signature test".as_bytes()
+    let n = sys.put_bytes(msg)
+    let sg = sys.call(CAP_KEYS, kura_abi.KEYS_SIGN, sys.words_for(n), [0, n, 0, 0])
+    let mut sig: [64]u8 = [0; 64]
+    let mut i: u64 = 0
+    while i < 64 { sig[i as usize] = sys.get_byte(i); i += 1 }
+    // 同じメッセージの署名は同じ（乱数を使わない）
+    sys.put_bytes(msg)
+    let sg2 = sys.call(CAP_KEYS, kura_abi.KEYS_SIGN, sys.words_for(n), [0, n, 0, 0])
+    let mut same = true
+    i = 0
+    while i < 64 { if sys.get_byte(i) != sig[i as usize] { same = false }; i += 1 }
+    let pk_r = sys.call(CAP_KEYS, kura_abi.KEYS_PUBLIC_KEY, 1, [0; 4])
+    let mut pk: [32]u8 = [0; 32]
+    i = 0
+    while i < 32 { pk[i as usize] = sys.get_byte(i); i += 1 }
+    let good = ed25519.verify(&pk, msg, &sig)
+    // 1 バイト変えたメッセージ・署名は検証に通らない
+    let mut m2: [30]u8 = [0; 30]
+    i = 0
+    while i < 30 { m2[i as usize] = msg[i as usize]; i += 1 }
+    m2[0] ^= 1
+    let mut s2 = sig
+    s2[40] ^= 1
+    let bad = ed25519.verify(&pk, &m2, &sig) || ed25519.verify(&pk, msg, &s2)
+    // 長すぎるメッセージは断る
+    let big = sys.call(CAP_KEYS, kura_abi.KEYS_SIGN, 1, [0, 513, 0, 0])
+    io.puts("KTEST: KEYS-SIGN pk ")
+    io.hex_bytes(&pk)
+    io.puts(" sig ")
+    io.hex_bytes(&sig)
+    io.puts(" msg \"")
+    io.put_bytes(msg)
+    io.puts("\"\n")
+    result("KEYS-SIGN", sg.mr(0) == kura_abi.OK && sg.mr(1) == 64 && sg2.mr(0) == kura_abi.OK && same && pk_r.mr(0) == kura_abi.OK && pk_r.mr(1) == 32
+           && good && !bad && big.mr(0) == kura_abi.E_RANGE,
+           "Ed25519 signature by the key server verifies with its public key; altered message or signature is rejected")
+    sys.put_bytes(msg)
+    let mc = sys.call(CAP_KEYS, kura_abi.KEYS_MAC, sys.words_for(n), [0, n, 0, 0])
+    let rn = sys.call(CAP_KEYS, kura_abi.KEYS_RANDOM, 1, [16, 0, 0, 0])
+    result("KEYS", mc.mr(0) == kura_abi.OK && mc.mr(1) == 32 && rn.mr(0) == kura_abi.OK, "HMAC by key server, RDRAND")
 }
 
 fn result(id: &str, ok: bool, detail: &str) {
@@ -503,10 +549,7 @@ extern "C" fn _start(info: u64) -> ! {
     result("T-07", eb == kura_abi.E_PERMISSION_DENIED && eb2 == kura_abi.E_PERMISSION_DENIED && eo == kura_abi.OK && got, kura_abi.error_name(eb))
 
     // 鍵管理：鍵を外に出さずに処理だけを代行する
-    let n = sys.put_bytes("hello".as_bytes())
-    let sg = sys.call(CAP_KEYS, kura_abi.KEYS_SIGN, sys.words_for(n), [0, n, 0, 0])
-    let rn = sys.call(CAP_KEYS, kura_abi.KEYS_RANDOM, 1, [16, 0, 0, 0])
-    result("KEYS", sg.mr(0) == kura_abi.OK && sg.mr(1) == 32 && rn.mr(0) == kura_abi.OK, "HMAC by key server, RDRAND")
+    keys_test()
 
     // T-11：送信者のいない Endpoint に 10 ms のタイムアウトで Recv → 約 10 ms 後に Timeout
     let ep2 = new_obj(kura_abi.OBJ_ENDPOINT, 0)
@@ -2172,6 +2215,32 @@ fn net_ip_tests() {
     sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [a.mr(1), 0, 0, 0]);
     sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [b.mr(1), 0, 0, 0]);
     let (ra3, _, fo3) = tcp_stats(3)
+    let ok13 = sent13 && got13 == 6000 && same13 && sp13 == a.mr(2) && fo3 - fo2 >= 5 && ra3 > ra2
+    if !ok13 {
+        // まれに失敗する（GitHub の NUMA の起動で 2 回）ため、どの段階かを残す
+        io.puts("KTEST: N-13 detail: IPv6 address ")
+        io.puts(if have6 { "yes" } else { "no" })
+        io.puts(", bind ")
+        io.puts(kura_abi.error_name(a.mr(0)))
+        io.puts("/")
+        io.puts(kura_abi.error_name(b.mr(0)))
+        io.puts(" ports ")
+        io.dec(a.mr(2))
+        io.puts("->")
+        io.dec(b.mr(2))
+        io.puts(", sent ")
+        io.puts(if sent13 { "yes" } else { "no" })
+        io.puts(", received ")
+        io.dec(got13)
+        io.puts(" bytes from port ")
+        io.dec(sp13)
+        io.puts(if same13 { " (contents match)" } else { " (contents DIFFER)" })
+        io.puts(", fragments out ")
+        io.dec(fo3 - fo2)
+        io.puts(", reassembled ")
+        io.dec(ra3 - ra2)
+        io.puts("\n")
+    }
     result("N-13", sent13 && got13 == 6000 && same13 && sp13 == a.mr(2) && fo3 - fo2 >= 5 && ra3 > ra2,
         "6000-byte UDP datagram over IPv6: fragment headers on send, reassembled on receive")
     // N-16：重複アドレス検出（DAD）と DHCPv6。リンクにはホストの模擬ノード（tools/kura.py の link_sim）がいて、
