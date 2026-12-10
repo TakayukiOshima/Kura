@@ -444,6 +444,17 @@ def fs_seeds():
                              fs_req(0, 0x200, (0, 0), b"missing") + fs_req(0, 0x208, (0,), b"hello.txt"))
     S["damaged_superblock"] = disk_patch(0, 48, struct.pack("<Q", 1 << 62)) + S["read_hello"]
     S["unformatted"] = disk_patch(0, 0, b"\0" * 8) + S["create_write"]
+    # シンボリックリンク（相対・ディレクトリ・輪）、chmod・chown、/tmp（op の 0x10）
+    S["symlinks"] = (fs_req(0, 0x20C, (0, 0), b"ln|hello.txt") + fs_req(0, 0x200, (0, 0), b"ln") + fs_req(0, 0x201, (1, 0, 0, 100)) +
+                     fs_req(0, 0x20C, (0, 0), b"dl|dir") + fs_req(0, 0x200, (0, 0), b"dl/big.bin") + fs_req(0, 0x20D, (0,), b"dl") +
+                     fs_req(0, 0x20C, (0, 0), b"a|b") + fs_req(0, 0x20C, (0, 0), b"b|a") + fs_req(0, 0x200, (0, 0), b"a") +
+                     fs_req(0, 0x200, (0, 32), b"ln") + fs_req(0, 0x203, (2,)) + fs_req(0, 0x208, (0,), b"ln"))
+    S["modes"] = (fs_req(0, 0x20E, (0, 0o444), b"hello.txt") + fs_req(0, 0x200, (0, O_W), b"hello.txt") + fs_req(0, 0x20E, (0, 0o600), b"dir") +
+                  fs_req(0, 0x200, (0, 0), b"dir/big.bin") + fs_req(0, 0x20F, (0, 5, 6, 0), b"hello.txt") + fs_req(0, 0x200, (0, 64), b"hello.txt") +
+                  fs_req(0, 0x203, (1,)) + fs_req(0, 0x210, (1, 0o777)) + fs_req(0, 0x211, (1, 7, 8)))
+    S["tmp"] = (fs_req(0, 0x209, (0,), b"d", flags=0x10) + fs_req(0, 0x200, (0, O_W | O_C), b"d/f", flags=0x10) +
+                fs_req(0, 0x202, (1, 0, 20, 0), b"0123456789abcdefghij") + fs_req(0, 0x201, (1, 0, 0, 100)) +
+                fs_req(0, 0x20A, (0, 0), b"d/f|g", flags=0x10) + fs_req(0, 0x208, (0,), b"g", flags=0x10))
     return S
 
 

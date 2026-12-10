@@ -40,7 +40,8 @@ image = "fs.elf"
 priority = 160
 budget_us = 3000
 period_us = 10000
-memory_mib = 4
+# /tmp（メモリの上の KuraFS、2 MiB）の分を含む
+memory_mib = 7
 restart = "always"
 watchdog_ms = 10000
 initrd = true
@@ -197,7 +198,7 @@ core = 3
 initrd = true
 linux_app = "hello-linux"
 caps = [
-  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3013 },
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3033 },
   { to = "net",   kind = "endpoint", rights = "W", badge = 0x11F90 },
   { to = "keys",  kind = "endpoint", rights = "W", badge = 2 },
   # TCP のソケットのデータをネットワークサーバと共有リングで受け渡す（ゼロコピー）
@@ -250,8 +251,8 @@ caps = [
   # ネットドライバを異常終了させる（T-05 の試験用、badge 4）・範囲外の DMA を試させる（SR-03 の試験用、badge 8）
   { to = "vnet",  kind = "notification", badge = 4 },
   { to = "vnet",  kind = "notification", badge = 8 },
-  # /data の読み書き（FS_DIR_DATA | 読取 | 書込）
-  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3002 },
+  # /data と /tmp の読み書き（FS_DIR_DATA | FS_DIR_TMP | 読取 | 書込）
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3022 },
   # ブロックサーバの状態の問い合わせ（badge 2）と、ジャーナルの試験のための異常終了の合図（badge 4）
   { to = "blk",   kind = "endpoint", rights = "W", badge = 2 },
   { to = "blk",   kind = "notification", badge = 4 },

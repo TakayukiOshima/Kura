@@ -24,7 +24,7 @@ static uint64_t nb_report = 0;   /* BLK_INFO で答えるブロック数 */
 static uint32_t fail_next = 0;
 
 static const uint64_t BADGES[] = {
-    K_FS_BADGE_READ | K_FS_BADGE_WRITE | K_FS_DIR_DATA,
+    K_FS_BADGE_READ | K_FS_BADGE_WRITE | K_FS_DIR_DATA | K_FS_DIR_TMP,
     K_FS_BADGE_READ | K_FS_DIR_DATA,
     K_FS_BADGE_READ | K_FS_BADGE_WRITE | K_FS_DIR_DATA | K_FS_DIR_WWW | K_FS_DIR_ETC | 0x100000,
     K_FS_BADGE_READ | K_FS_DIR_WWW,
@@ -75,26 +75,30 @@ int target_next_event(const uint8_t **p, const uint8_t *end, Event *e) {
     if (*p >= end) return 0;
     uint8_t op = *(*p)++;
     e->badge = BADGES[rd(p, end, 1) % NBADGES];
-    e->label = K_FS_OPEN + rd(p, end, 1) % (K_FS_FSYNC - K_FS_OPEN + 1);
+    e->label = K_FS_OPEN + rd(p, end, 1) % (K_FS_FCHOWN - K_FS_OPEN + 1);
     e->len = 4;
     for (int i = 0; i < 4; i++) e->mr[i] = rd(p, end, 2);
     uint32_t nb_ = rd(p, end, 1);
     if (nb_ > (uint32_t)(end - *p)) nb_ = (uint32_t)(end - *p);
     uint32_t k = 0;
-    /* パスの要求（Open・Opendir・Unlink・Mkdir・Rename）は「/data/」から始める。MR0 はパスの長さ */
-    int path = e->label == K_FS_OPEN || e->label == K_FS_OPENDIR || e->label == K_FS_UNLINK || e->label == K_FS_MKDIR || e->label == K_FS_RENAME;
+    /* パスの要求（Open・Opendir・Unlink・Mkdir・Rename・Symlink・Readlink・Chmod・Chown）は「/data/」から始める（op の 0x10 なら「/tmp/」）。
+     * MR0 はパスの長さ。Symlink は Rename と同じく「|」で 2 つに分ける（行き先も「/data/」から） */
+    int path = e->label == K_FS_OPEN || e->label == K_FS_OPENDIR || e->label == K_FS_UNLINK || e->label == K_FS_MKDIR || e->label == K_FS_RENAME ||
+               e->label == K_FS_SYMLINK || e->label == K_FS_READLINK || e->label == K_FS_CHMOD || e->label == K_FS_CHOWN;
+    const char *root = (op & 0x10) ? "/tmp/" : "/data/";
+    size_t rl = (op & 0x10) ? 5 : 6;
     if (op & 0x20) e->mr[1] <<= 16;   /* 大きな位置・大きさ（Read・Write・Truncate） */
     if (nb_ > 900) nb_ = 900;
-    if (path && !(op & 0x40)) { memcpy(e->bytes, "/data/", 6); k = 6; }
-    const uint8_t *bar = e->label == K_FS_RENAME ? memchr(*p, '|', nb_) : 0;
+    if (path && !(op & 0x40)) { memcpy(e->bytes, root, rl); k = rl; }
+    const uint8_t *bar = (e->label == K_FS_RENAME || e->label == K_FS_SYMLINK) ? memchr(*p, '|', nb_) : 0;
     if (bar && !(op & 0x40)) {
-        /* Rename：「|」で 2 つのパスに分ける。MR0・MR1 がそれぞれの長さ */
+        /* Rename・Symlink：「|」で 2 つのパスに分ける。MR0・MR1 がそれぞれの長さ */
         uint32_t a = (uint32_t)(bar - *p);
         memcpy(e->bytes + k, *p, a);
-        memcpy(e->bytes + k + a, "/data/", 6);
-        memcpy(e->bytes + k + a + 6, bar + 1, nb_ - a - 1);
-        e->nbytes = k + a + 6 + nb_ - a - 1;
-        if (!(op & 0x80)) { e->mr[0] = k + a; e->mr[1] = 6 + nb_ - a - 1; }
+        memcpy(e->bytes + k + a, root, rl);
+        memcpy(e->bytes + k + a + rl, bar + 1, nb_ - a - 1);
+        e->nbytes = k + a + rl + nb_ - a - 1;
+        if (!(op & 0x80)) { e->mr[0] = k + a; e->mr[1] = rl + nb_ - a - 1; }
     } else {
         memcpy(e->bytes + k, *p, nb_);
         e->nbytes = k + nb_;

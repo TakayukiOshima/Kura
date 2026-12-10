@@ -57,6 +57,9 @@ pub const EMSGSIZE: i64 = 90
 pub const EDESTADDRREQ: i64 = 89
 pub const E2BIG: i64 = 7
 pub const ENOEXEC: i64 = 8
+pub const ELOOP: i64 = 40
+pub const ENAMETOOLONG: i64 = 36
+pub const EXDEV: i64 = 18
 
 pub const PID: u64 = proc.PID0
 
@@ -91,8 +94,124 @@ fn fs_err(e: u64) -> i64 {
         kura_abi.E_NOT_ENOUGH_MEMORY => -ENOSPC
         kura_abi.E_REVOKE_FIRST => -ENOTEMPTY
         kura_abi.E_RANGE => -EFBIG
+        kura_abi.E_TOO_MANY_LINKS => -ELOOP
+        kura_abi.E_ALIGNMENT => -EXDEV
         _ => -EIO
     }
+}
+
+/// 新しいファイル・ディレクトリ・リンクのモードと所有者（ファイルサーバの Open・Mkdir・Symlink の MR2・MR3）
+fn new_mode(mode: u64) -> u64 {
+    // SAFETY: 互換レイヤは単一スレッド
+    kura_abi.FS_MODE_GIVEN | (mode & 0o7777 & !unsafe { st.UMASK })
+}
+fn new_owner() -> u64 { APP_UID | APP_UID << 32 }
+
+/// mkdir（モードは umask を引いて渡す）
+fn mkdir_op(dirfd: i64, addr: u64, mode: u64) -> i64 {
+    let mut p: [256]u8 = [0; 256]
+    match path_arg(dirfd, addr, &mut p) {
+        Some(n) => {
+            let pn = sys.put_bytes(&p[0..n])
+            let r = sys.call(CAP_FS, kura_abi.FS_MKDIR, sys.words_for(pn), [n as u64, 0, new_mode(mode), new_owner()])
+            if r.mr(0) == kura_abi.OK { 0 } else { fs_err(r.mr(0)) }
+        }
+        None => -EFAULT
+    }
+}
+
+/// symlink（行き先 target はそのまま、リンクのパスは作業ディレクトリ・dirfd から）
+fn symlink_op(target: u64, dirfd: i64, addr: u64) -> i64 {
+    let mut t: [256]u8 = [0; 256]
+    let tn = match mem.cstr(target, &mut t) { Some(n) => n, None => return -EFAULT }
+    if tn == 0 { return -ENOENT }
+    if tn as u64 > kura_abi.FS_LINK_MAX { return -ENAMETOOLONG }
+    let mut p: [256]u8 = [0; 256]
+    let n = match path_arg(dirfd, addr, &mut p) { Some(n) => n, None => return -EFAULT }
+    let mut both: [512]u8 = [0; 512]
+    let mut k: usize = 0
+    while k < n { both[k] = p[k]; k += 1 }
+    let mut j: usize = 0
+    while j < tn { both[k] = t[j]; k += 1; j += 1 }
+    let bn = sys.put_bytes(&both[0..k])
+    let r = sys.call(CAP_FS, kura_abi.FS_SYMLINK, sys.words_for(bn), [n as u64, tn as u64, new_mode(0o777) | 0o777, new_owner()])
+    if r.mr(0) == kura_abi.OK { 0 } else { fs_err(r.mr(0)) }
+}
+
+/// readlink：行き先を buf に（末尾の NUL なし、size で切る）。戻り値は書いた長さ
+fn readlink_op(dirfd: i64, addr: u64, buf: u64, size: u64) -> i64 {
+    let mut p: [256]u8 = [0; 256]
+    let n = match path_arg(dirfd, addr, &mut p) { Some(n) => n, None => return -EFAULT }
+    if (size as i64) <= 0 { return -EINVAL }
+    // /proc はない（/proc/self/exe などを探すアプリは ENOENT で別の方法に移る）
+    if n >= 6 && p[0] == 47 && p[1] == 112 && p[2] == 114 && p[3] == 111 && p[4] == 99 && p[5] == 47 { return -ENOENT }
+    let r = fs_path(kura_abi.FS_READLINK, &p[0..n], 0)
+    if r.mr(0) == kura_abi.E_INVALID_ARGUMENT { return -EINVAL }
+    if r.mr(0) != kura_abi.OK { return fs_err(r.mr(0)) }
+    let got = if r.mr(1) < size { r.mr(1) } else { size }
+    if !mem.ok(buf, got, true) { return -EFAULT }
+    let mut i: u64 = 0
+    while i < got { mem.w8(buf + i, sys.get_byte(i)); i += 1 }
+    got as i64
+}
+
+/// chown の uid・gid：互換レイヤのアプリ（APP_UID、root ではない）は自分の uid・gid にしか変えられない
+fn chown_ids(uid: u64, gid: u64) -> Option[(u64, u64)] {
+    let u = uid & 0xFFFF_FFFF
+    let g = gid & 0xFFFF_FFFF
+    if (u != kura_abi.FS_ID_KEEP && u != APP_UID) || (g != kura_abi.FS_ID_KEEP && g != APP_UID) { return None }
+    Some((u, g))
+}
+
+/// chmod・chown（パス）。chown なら uid・gid、nofollow は lchown
+fn mode_op(dirfd: i64, addr: u64, chown: bool, a1: u64, a2: u64, nofollow: bool) -> i64 {
+    let mut p: [256]u8 = [0; 256]
+    let n = match path_arg(dirfd, addr, &mut p) { Some(n) => n, None => return -EFAULT }
+    let pn = sys.put_bytes(&p[0..n])
+    let r = if chown {
+        let (u, g) = match chown_ids(a1, a2) { Some(x) => x, None => return -EPERM }
+        sys.call(CAP_FS, kura_abi.FS_CHOWN, sys.words_for(pn), [n as u64, u, g, if nofollow { 1 } else { 0 }])
+    } else {
+        sys.call(CAP_FS, kura_abi.FS_CHMOD, sys.words_for(pn), [n as u64, a1 & 0o7777, 0, 0])
+    }
+    if r.mr(0) == kura_abi.OK { 0 } else if r.mr(0) == kura_abi.E_PERMISSION_DENIED { if ro_path(&p[0..n]) { -EROFS } else { -EPERM } } else { fs_err(r.mr(0)) }
+}
+
+/// fchmod・fchown（記述子）。ファイルサーバのファイル・ディレクトリ以外（パイプ・ソケット）は受け付けて何もしない
+fn fmode_op(i: u64, chown: bool, a1: u64, a2: u64) -> i64 {
+    if !st.valid(i as i64) { return -EBADF }
+    let f = *fd(i)
+    if f.kind != F_FILE && f.kind != F_DIR { return 0 }
+    let r = if chown {
+        let (u, g) = match chown_ids(a1, a2) { Some(x) => x, None => return -EPERM }
+        sys.call(CAP_FS, kura_abi.FS_FCHOWN, 3, [f.id, u, g, 0])
+    } else {
+        sys.call(CAP_FS, kura_abi.FS_FCHMOD, 2, [f.id, a1 & 0o7777, 0, 0])
+    }
+    if r.mr(0) == kura_abi.OK { 0 } else if r.mr(0) == kura_abi.E_PERMISSION_DENIED { if f.ro != 0 { -EROFS } else { -EPERM } } else { fs_err(r.mr(0)) }
+}
+
+/// access・faccessat：状態を見るために開き、モードの所有者の欄で R_OK（4）・W_OK（2）・X_OK（1）を確かめる
+fn access_op(dirfd: i64, addr: u64, want: u64, p: &mut [256]u8) -> i64 {
+    let n = match path_arg(dirfd, addr, p) { Some(n) => n, None => return -EFAULT }
+    let f = open(&p[0..n], O_PATH, 0)
+    if f < 0 { return f }
+    let (mode, _, _, _, _) = stat_vals(f as u64)
+    close(f);
+    let w = want & 7
+    if w & 2 != 0 && ro_path(&p[0..n]) { return -EROFS }
+    if ((mode as u64 >> 6) & w) != w { return -EACCES }
+    0
+}
+
+/// 書き込めない（署名済み initrd の）パスか：/data と /tmp の外
+fn ro_path(p: &[]u8) -> bool { !path_under(p, "/data") && !path_under(p, "/tmp") }
+fn path_under(p: &[]u8, d: &str) -> bool {
+    let b = d.as_bytes()
+    if p.len() < b.len() { return false }
+    let mut k: usize = 0
+    while k < b.len() { if p[k] != b[k] { return false }; k += 1 }
+    p.len() == b.len() || p[b.len()] == 47
 }
 
 /// パスを 1 つ取る操作（unlink・rmdir・mkdir）
@@ -429,18 +548,36 @@ fn sets_ok(n: u64, rs: u64, ws: u64, es: u64) -> bool {
 // ---------------- 記述子の状態（stat・statx） ----------------
 
 /// （mode、大きさ、更新時刻 ns）
-fn stat_vals(i: u64) -> (u32, u64, u64) {
+/// （mode、大きさ、更新時刻 ns、uid、gid）。ファイルサーバのファイル・ディレクトリ・リンクは、その種別・モード・所有者
+fn stat_vals(i: u64) -> (u32, u64, u64, u64, u64) {
     let f = *fd(i)
     match f.kind {
-        F_FILE => {
+        F_FILE | F_DIR => {
             let s = sys.call(CAP_FS, kura_abi.FS_STAT, 1, [f.id, 0, 0, 0])
-            (if f.oflags & 1 != 0 { 0o100644 } else { 0o100444 }, s.mr(1), s.mr(2))
+            let t = s.mr(3)
+            let ty: u64 = if t == 2 { 0o040000 } else if t == 3 { 0o120000 } else { 0o100000 }
+            let (perm, uid, gid) = if s.len() >= 7 { (s.mr(4) & 0o7777, s.mr(5), s.mr(6)) } else { (if t == 2 { 0o555 } else { 0o444 }, 0, 0) }
+            ((ty | perm) as u32, if t == 2 { 4096 } else { s.mr(1) }, s.mr(2), uid, gid)
         }
-        F_DIR => (0o040555, 4096, 0)
-        F_CONSOLE => (0o020620, 0, 0)
-        F_PIPE => (0o010600, if f.id != st.NOPIPE { st.pipe(f.id).len } else { 0 }, 0)
-        F_EVENTFD => (0o100600, 0, 0)
-        _ => (0o140777, 0, 0)
+        F_CONSOLE => (0o020620, 0, 0, APP_UID, APP_UID)
+        F_PIPE => (0o010600, if f.id != st.NOPIPE { st.pipe(f.id).len } else { 0 }, 0, APP_UID, APP_UID)
+        F_EVENTFD => (0o100600, 0, 0, APP_UID, APP_UID)
+        _ => (0o140777, 0, 0, APP_UID, APP_UID)
+    }
+}
+
+/// パスの状態（stat・lstat・statx）：状態を見るためだけに開き（r の権限は要らない）、記述子の状態を書いて閉じる
+fn path_stat(dirfd: i64, addr: u64, nofollow: bool, buf: u64, x: bool) -> i64 {
+    let mut p: [256]u8 = [0; 256]
+    match path_arg(dirfd, addr, &mut p) {
+        Some(n) => {
+            let f = open(&p[0..n], O_PATH | if nofollow { O_NOFOLLOW } else { 0 }, 0)
+            if f < 0 { return f }
+            let r = if x { statx_into(f as u64, buf) } else { stat_into(f as u64, buf) }
+            close(f);
+            r
+        }
+        None => -EFAULT
     }
 }
 
@@ -448,11 +585,13 @@ fn statx_into(i: u64, b: u64) -> i64 {
     if !mem.ok(b, 256, true) { return -EFAULT }
     let mut z: u64 = 0
     while z < 256 { mem.w64(b + z, 0); z += 8 }
-    let (mode, size, mt) = stat_vals(i)
-    // stx_mask（基本の項目）、stx_blksize、stx_nlink、stx_mode、stx_ino、stx_size、stx_blocks、stx_mtime
+    let (mode, size, mt, uid, gid) = stat_vals(i)
+    // stx_mask（基本の項目）、stx_blksize、stx_nlink、stx_uid、stx_gid、stx_mode、stx_ino、stx_size、stx_blocks、stx_mtime
     mem.w32(b, 0x7FF)
     mem.w32(b + 4, 4096)
     mem.w32(b + 16, 1)
+    mem.w32(b + 20, uid as u32)
+    mem.w32(b + 24, gid as u32)
     mem.w16(b + 28, mode as u16)
     mem.w64(b + 32, i + 1)
     mem.w64(b + 40, size)
@@ -689,20 +828,28 @@ fn write(i: i64, buf: u64, n: u64) -> i64 {
     }
 }
 
-fn open(path: &[]u8, flags: u64) -> i64 {
-    // Linux の open のフラグをファイルサーバのフラグに直す
-    let acc = flags & 3
+/// Linux の open のフラグ（O_NOFOLLOW・O_PATH）
+const O_NOFOLLOW: u64 = 0x20000
+const O_PATH: u64 = 0x200000
+
+fn open(path: &[]u8, flags: u64, mode: u64) -> i64 {
+    // Linux の open のフラグをファイルサーバのフラグに直す（O_PATH は状態を見るだけ：書かない・r の権限が要らない）
+    let acc = if flags & O_PATH != 0 { 0 } else { flags & 3 }
     let mut ff: u64 = 0
     if acc != 0 { ff |= kura_abi.FS_O_WRITE }
-    if flags & 0x40 != 0 { ff |= kura_abi.FS_O_CREATE }
-    if flags & 0x80 != 0 { ff |= kura_abi.FS_O_EXCL }
-    if flags & 0x200 != 0 && acc != 0 { ff |= kura_abi.FS_O_TRUNC }
+    if flags & O_PATH != 0 { ff |= kura_abi.FS_O_PATH } else {
+        if flags & 0x40 != 0 { ff |= kura_abi.FS_O_CREATE }
+        if flags & 0x80 != 0 { ff |= kura_abi.FS_O_EXCL }
+        if flags & 0x200 != 0 && acc != 0 { ff |= kura_abi.FS_O_TRUNC }
+    }
     if flags & 0x10000 != 0 { ff |= kura_abi.FS_O_DIR }
-    let r = fs_path(kura_abi.FS_OPEN, path, ff)
+    if flags & O_NOFOLLOW != 0 { ff |= kura_abi.FS_O_NOFOLLOW }
+    let pn = sys.put_bytes(path)
+    let r = sys.call(CAP_FS, kura_abi.FS_OPEN, sys.words_for(pn), [path.len() as u64, ff, new_mode(mode), new_owner()])
     let e = r.mr(0)
     if e != kura_abi.OK {
-        // 署名済みの /srv/www への書込みは読取専用の FS として扱う
-        if e == kura_abi.E_PERMISSION_DENIED && ff & (kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE) != 0 {
+        // 署名済みの /srv/www などへの書込みは読取専用の FS として扱う（/data・/tmp ではモードで拒まれたので EACCES）
+        if e == kura_abi.E_PERMISSION_DENIED && ff & (kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE) != 0 && ro_path(path) {
             let t = fs_path(kura_abi.FS_OPEN, path, 0)
             if t.mr(0) == kura_abi.OK {
                 sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [t.mr(1), 0, 0, 0]);
@@ -713,11 +860,16 @@ fn open(path: &[]u8, flags: u64) -> i64 {
         if e == kura_abi.E_INVALID_ARGUMENT { return -ENOTDIR }
         return fs_err(e)
     }
+    // O_NOFOLLOW で最後がシンボリックリンク：O_PATH なら（lstat など）そのリンクの記述子、そうでなければ ELOOP
+    if r.mr(3) == 3 && flags & O_PATH == 0 {
+        sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [r.mr(1), 0, 0, 0]);
+        return -ELOOP
+    }
     let mut f = st.none_fd()
     f.kind = if r.mr(3) == 2 { F_DIR } else { F_FILE }
     f.id = r.mr(1)
     f.size = r.mr(2)
-    f.ro = if f.kind == F_FILE && r.len() >= 5 { r.mr(4) } else { 0 }
+    f.ro = if f.kind == F_FILE && r.len() >= 5 && r.mr(3) == 1 { r.mr(4) } else { 0 }
     f.oflags = (if acc != 0 { 1 } else { 0 }) | (if flags & 0x400 != 0 { 2 } else { 0 })
     st.alloc_fd(f)
 }
@@ -745,10 +897,12 @@ fn stat_into(i: u64, sb: u64) -> i64 {
     let mut z2: u64 = 0
     while z2 < 144 { mem.w64(sb + z2, 0); z2 += 8 }
     let _ = f
-    let (mode, size, mtime) = stat_vals(i)
+    let (mode, size, mtime, uid, gid) = stat_vals(i)
     mem.w64(sb + 8, i + 1)
     mem.w64(sb + 16, 1)
     mem.w32(sb + 24, mode)
+    mem.w32(sb + 28, uid as u32)
+    mem.w32(sb + 32, gid as u32)
     mem.w64(sb + 48, size)
     mem.w64(sb + 56, 4096)
     mem.w64(sb + 64, (size + 511) / 512)
@@ -780,7 +934,7 @@ fn getdents(i: i64, buf: u64, cnt: u64) -> i64 {
         mem.w64(d, idx + 2)
         mem.w64(d + 8, idx + 1)
         mem.w16(d + 16, reclen as u16)
-        mem.w8(d + 18, if r.mr(3) == 2 { 4 } else { 8 })
+        mem.w8(d + 18, if r.mr(3) == 2 { 4 } else if r.mr(3) == 3 { 10 } else { 8 })
         let mut k: u64 = 0
         while k < nl { mem.w8(d + 19 + k, sys.get_byte(k)); k += 1 }
         while 19 + k < reclen { mem.w8(d + 19 + k, 0); k += 1 }
@@ -1487,30 +1641,13 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             x
         }
         3 => close(i0)
-        4 | 6 => {
-            // stat / lstat
-            let mut p: [256]u8 = [0; 256]
-            match path_arg(-100, a[0], &mut p) {
-                Some(n) => {
-                    let f = open(&p[0..n], 0)
-                    if f < 0 { f } else { let x = stat_into(f as u64, a[1]); close(f); x }
-                }
-                None => -EFAULT
-            }
-        }
+        // stat / lstat（lstat は最後のシンボリックリンクを辿らない）
+        4 | 6 => path_stat(-100, a[0], nr == 6, a[1], false)
         5 => if st.valid(i0) { stat_into(a[0], a[1]) } else { -EBADF }
         262 => {
             // newfstatat（AT_EMPTY_PATH なら dirfd そのもの）
-            if a[3] & 0x1000 != 0 { if st.valid(i0) { stat_into(a[0], a[2]) } else { -EBADF } } else {
-                let mut p: [256]u8 = [0; 256]
-                match path_arg(i0, a[1], &mut p) {
-                    Some(n) => {
-                        let f = open(&p[0..n], 0)
-                        if f < 0 { f } else { let x = stat_into(f as u64, a[2]); close(f); x }
-                    }
-                    None => -EFAULT
-                }
-            }
+            // AT_SYMLINK_NOFOLLOW（0x100）なら最後のリンクを辿らない
+            if a[3] & 0x1000 != 0 { if st.valid(i0) { stat_into(a[0], a[2]) } else { -EBADF } } else { path_stat(i0, a[1], a[3] & 0x100 != 0, a[2], false) }
         }
         8 => {
             if !st.valid(i0) { -EBADF } else {
@@ -1627,11 +1764,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         21 | 269 => {
             // access / faccessat
             let mut p: [256]u8 = [0; 256]
-            let (d, pa) = if nr == 21 { (-100, a[0]) } else { (i0, a[1]) }
-            match path_arg(d, pa, &mut p) {
-                Some(n) => { let f = open(&p[0..n], 0); if f < 0 { f } else { close(f); 0 } }
-                None => -EFAULT
-            }
+            let (d, pa, m) = if nr == 21 { (-100, a[0], a[1]) } else { (i0, a[1], a[2]) }
+            access_op(d, pa, m, &mut p)
         }
         24 => 0
         32 | 33 | 292 => {
@@ -1951,7 +2085,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             let mut p: [256]u8 = [0; 256]
             match path_arg(-100, a[0], &mut p) {
                 Some(n) => {
-                    let r = fs_path(kura_abi.FS_OPEN, &p[0..n], kura_abi.FS_O_DIR)
+                    let r = fs_path(kura_abi.FS_OPEN, &p[0..n], kura_abi.FS_O_DIR | kura_abi.FS_O_PATH)
                     if r.mr(0) != kura_abi.OK { if r.mr(0) == kura_abi.E_INVALID_ARGUMENT { -ENOTDIR } else { fs_err(r.mr(0)) } } else {
                         sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [r.mr(1), 0, 0, 0]);
                         let mut m = n
@@ -2184,36 +2318,24 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         // ---- ファイルの状態 ----
         332 => {
             // statx（AT_EMPTY_PATH 0x1000 なら dirfd そのもの）
-            if a[2] & 0x1000 != 0 { if st.valid(i0) { statx_into(a[0], a[4]) } else { -EBADF } } else {
-                let mut p: [256]u8 = [0; 256]
-                match path_arg(i0, a[1], &mut p) {
-                    Some(n) => {
-                        let f = open(&p[0..n], 0)
-                        if f < 0 { f } else { let x = statx_into(f as u64, a[4]); close(f); x }
-                    }
-                    None => -EFAULT
-                }
-            }
+            if a[2] & 0x1000 != 0 { if st.valid(i0) { statx_into(a[0], a[4]) } else { -EBADF } } else { path_stat(i0, a[1], a[2] & 0x100 != 0, a[4], true) }
         }
         439 => {
             // faccessat2
             let mut p: [256]u8 = [0; 256]
-            match path_arg(i0, a[1], &mut p) {
-                Some(n) => { let f = open(&p[0..n], 0); if f < 0 { f } else { close(f); 0 } }
-                None => -EFAULT
-            }
+            access_op(i0, a[1], a[2], &mut p)
         }
         85 => {
             // creat = open(O_CREAT | O_WRONLY | O_TRUNC)
             let mut p: [256]u8 = [0; 256]
-            match path_arg(-100, a[0], &mut p) { Some(n) => open(&p[0..n], 0x241), None => -EFAULT }
+            match path_arg(-100, a[0], &mut p) { Some(n) => open(&p[0..n], 0x241, a[1]), None => -EFAULT }
         }
         76 => {
             // truncate（パス）
             let mut p: [256]u8 = [0; 256]
             match path_arg(-100, a[0], &mut p) {
                 Some(n) => {
-                    let f = open(&p[0..n], 1)
+                    let f = open(&p[0..n], 1, 0)
                     if f < 0 { f } else {
                         let r = sys.call(CAP_FS, kura_abi.FS_TRUNCATE, 2, [fd(f as u64).id, a[1], 0, 0])
                         close(f);
@@ -2324,11 +2446,23 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 _ => -EINVAL
             }
         }
-        // 権限・所有者・時刻の変更：KuraFS は持たないので受け付けて無視する。リンクは作れない
-        221 | 73 | 90 | 91 | 268 | 92 | 93 | 94 | 260 | 132 | 235 | 280 => 0
-        86 | 88 | 265 | 266 => -EPERM
+        // 時刻の変更などは受け付けて無視する。ハードリンクは作れない
+        221 | 73 | 132 | 235 | 280 => 0
+        // モードと所有者（KuraFS が持つ。/data・/tmp）
+        90 => mode_op(-100, a[0], false, a[1], 0, false)
+        268 => mode_op(i0, a[1], false, a[2], 0, false)
+        91 => fmode_op(a[0], false, a[1], 0)
+        92 | 94 => mode_op(-100, a[0], true, a[1], a[2], nr == 94)
+        93 => fmode_op(a[0], true, a[1], a[2])
+        // fchownat：AT_EMPTY_PATH（0x1000）なら dirfd そのもの、AT_SYMLINK_NOFOLLOW（0x100）なら lchown
+        260 => if a[4] & 0x1000 != 0 { fmode_op(a[0], true, a[2], a[3]) } else { mode_op(i0, a[1], true, a[2], a[3], a[4] & 0x100 != 0) }
+        // シンボリックリンク
+        88 => symlink_op(a[0], -100, a[1])
+        266 => symlink_op(a[0], a[1] as i64, a[2])
+        89 => readlink_op(-100, a[0], a[1], a[2])
+        267 => readlink_op(i0, a[1], a[2], a[3])
+        86 | 265 => -EPERM
         25 => -ENOMEM
-        89 | 267 => -ENOENT
         96 => {
             if a[0] != 0 && mem.ok(a[0], 16, true) {
                 let ns = realtime()
@@ -2412,8 +2546,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         }
         87 => path_op(-100, a[0], kura_abi.FS_UNLINK, 0)
         84 => path_op(-100, a[0], kura_abi.FS_UNLINK, 1)
-        83 => path_op(-100, a[0], kura_abi.FS_MKDIR, 0)
-        258 => path_op(i0, a[1], kura_abi.FS_MKDIR, 0)
+        83 => mkdir_op(-100, a[0], a[1])
+        258 => mkdir_op(i0, a[1], a[2])
         263 => path_op(i0, a[1], kura_abi.FS_UNLINK, if a[2] & 0x200 != 0 { 1 } else { 0 })
         82 => rename_op(-100, a[0], -100, a[1])
         264 => rename_op(i0, a[1], a[2] as i64, a[3])
@@ -2459,14 +2593,14 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         257 => {
             let mut p: [256]u8 = [0; 256]
             match path_arg(i0, a[1], &mut p) {
-                Some(n) => open(&p[0..n], a[2])
+                Some(n) => open(&p[0..n], a[2], a[3])
                 None => -EFAULT
             }
         }
         2 => {
             let mut p: [256]u8 = [0; 256]
             match path_arg(-100, a[0], &mut p) {
-                Some(n) => open(&p[0..n], a[1])
+                Some(n) => open(&p[0..n], a[1], a[2])
                 None => -EFAULT
             }
         }

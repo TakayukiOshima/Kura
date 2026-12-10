@@ -904,6 +904,11 @@ def disk_check():
     else:
         ok = False
         out.append("DISK-CHECK: /data/large.bin missing")
+    # シンボリックリンク（ktest の F-10 が残す）：種別 3、行き先はデータブロック、モードの欄は既定（0）
+    i = lookup("/ktest.lnk")
+    good = bool(i) and inode(i)[0] == 3 and data_of(i) == b"ktest.bin"
+    ok &= good
+    out.append("DISK-CHECK: /data/ktest.lnk %s" % ("symlink -> ktest.bin" if good else "MISSING or wrong"))
     # 使用中のブロックはビットマップで使用中、二重に使われていない。ビットマップで使用中なのに誰も使っていないブロック（漏れ）もない
     used = {}
     owner = {}
