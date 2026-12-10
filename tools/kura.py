@@ -1124,13 +1124,15 @@ def perf_report(out):
         line("PR-09", "memory in use at idle", None, "MiB", 64, timing=False)
     # PR-10：スケーラビリティ（目標値は Linux との比較が要るので未設定）。ロックを取らない syscall と取る syscall の、コアを増やしたときの伸び
     for what, pat in (("time reads without the kernel lock", r"PR-10 time syscall \(no kernel lock\): 1 core (\d+)/s, (\d+) cores (\d+)/s"),
-                      ("yield under the big kernel lock", r"PR-10 yield \(big kernel lock\): 1 core (\d+)/s, (\d+) cores (\d+)/s")):
+                      ("an empty stats read under the big kernel lock", r"PR-10 stats syscall \(big kernel lock\): 1 core (\d+)/s, (\d+) cores (\d+)/s")):
         m = re.search(pat, out)
         if m:
             one, n, many = int(m.group(1)), int(m.group(2)), int(m.group(3))
             lines.append("PERF: PR-10 %s: 1 core %s/s, %d cores %s/s (x%.2f, ideal x%d; reference only)" % (what, "{:,}".format(one), n, "{:,}".format(many), many / one if one else 0, n))
         else:
             lines.append("PERF: PR-10 %s: not measured" % what)
+    m = re.search(r"PR-10 yield with nothing else to run \(no kernel lock\): (\d+) cores (\d+)/s; (\d+) of (\d+) calls without the lock", out)
+    lines.append("PERF: PR-10 yield with nothing else to run: %s" % ("%s cores %s/s, %s of %s calls without the kernel lock" % (m.group(1), "{:,}".format(int(m.group(2))), m.group(3), m.group(4)) if m else "not measured"))
     lines.append("PERF: measured %s" % ("under KVM" if kvm else "under TCG emulation (no /dev/kvm): the values are not comparable with the targets"))
     return lines
 

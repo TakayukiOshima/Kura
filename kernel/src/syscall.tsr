@@ -91,7 +91,7 @@ fn fastpath_target(ci: u64, tp: u64, ep: u64, now: u64) -> u64 {
 }
 
 /// ロックを取らない syscall（PR-10）：カーネルのオブジェクトに触れず、呼んだスレッドの context とこのコアの欄だけを使うもの。
-/// いまは時刻の読取り（SYS_DEBUG_TIME）だけ。処理したら true（ユーザへはそのまま同じスレッドで戻る）。
+/// 時刻の読取り（SYS_DEBUG_TIME）と、ほかに動かすスレッドがないときの yield。処理したら true（ユーザへはそのまま同じスレッドで戻る）。
 ///
 /// ロックなしで安全な理由：このコアの current は他のコアが書き換えても、その前に退避（REQ_EVICT）を送って
 /// このコアが処理し終えるのを待つ。syscall の間は割込みを止めているので、要求はユーザへ戻った直後に割込みの入口で処理され、
@@ -101,7 +101,25 @@ fn fast_syscall(ci: u64) -> bool {
     let tp = sched.core(ci).current
     if tp == 0 || phys.va(tp) != gdt.percpu(ci).current_tcb { return false }
     let t = tcb(tp)
-    if t.foreign_abi != 0 || t.ctx[ipc.RAX] != kura_abi.SYS_DEBUG_TIME { return false }
+    if t.foreign_abi != 0 { return false }
+    let num = t.ctx[ipc.RAX]
+    if num == kura_abi.SYS_YIELD {
+        // yield：このコアに同じか高い優先度の実行可能なスレッドがなければ、何もせずに戻ればよい（キューの末尾に回しても次に選ばれるのは自分）。
+        // 実行可能キューの印は他のコアもロックの内側で書く（起こしたスレッドを入れる）が、入れたコアは必ず再スケジュールの IPI を送るので、
+        // ここで古い値を読んでも、ユーザへ戻った直後の IPI で選び直される。割込み（L_TCB_INTERRUPT）・別のコアへの移動の印も同じく IPI で届く
+        if t.state != kura_abi.TS_READY || t.interrupt != 0 || t.affinity as u64 != ci { return false }
+        match sched.highest_priority(ci) {
+            Some(p) => if p >= t.priority as u64 { return false }
+            None => {}
+        }
+        t.syscalls += 1
+        t.ctx[ipc.RAX] = kura_abi.OK
+        smp.count_lockless()
+        // SAFETY: このコアの欄
+        unsafe { LOCKLESS_RET[(ci & 63) as usize] = 1 }
+        return true
+    }
+    if num != kura_abi.SYS_DEBUG_TIME { return false }
     let now = cpu.rdtsc()
     t.syscalls += 1
     let ns = sched.ticks_to_ns(now)
@@ -443,8 +461,9 @@ extern "C" fn kura_kernel_trap(vec: u64, err: u64, frame: u64, cr2: u64) {
             let at = cpu.rdtsc()
             smp.lock()
             device_irq(vec, cpu.rdtsc(), at)
-            smp.send_kicks()
+            let kicks = smp.take_kicks()
             smp.unlock()
+            smp.send_kick_mask(kicks)
         }
         if vec != apic.SPURIOUS_VECTOR { apic.eoi() }
         return
@@ -548,9 +567,12 @@ extern "C" fn kura_prepare_return() -> u64 {
                     pcid.load_kernel(ci, unsafe { smp.KERNEL_CR3 })
                     smp.set_cur_vs(0)
                 }
-                apic.set_deadline(ci, sched.next_deadline(ci, now))
-                smp.send_kicks()
+                // タイマの時刻と再スケジュールの依頼はロックの内側で決め、MSR・ICR への書込み（VM exit）はロックを放した後に行う
+                let dl = sched.next_deadline(ci, now)
+                let kicks = smp.take_kicks()
                 smp.unlock()
+                apic.set_deadline(ci, dl)
+                smp.send_kick_mask(kicks)
                 let t0 = cpu.rdtsc()
                 // SAFETY: entry.S の kura_idle_wait は sti; hlt; cli だけを行う
                 unsafe { kura_idle_wait() }
@@ -577,18 +599,17 @@ extern "C" fn kura_prepare_return() -> u64 {
             continue
         }
         let pml4 = vs.obj()
+        // アドレス空間の切替え：どの PCID を使うか（他のコアが書く世代を読む）と、分岐予測を捨てるか（Spectre v2）はロックの内側で決め、
+        // CR3・IBPB の書込みはロックを放した後に行う（PR-10）。CUR_VS はロックの内側で書くので、TLB の消去・退避の要求は取りこぼさない
+        let mut cr3: u64 = 0
+        let mut barrier = false
         if smp.cur_vs() != pml4 {
-            pcid.load(ci, pml4, vs.w1 & 0xFFF)
+            cr3 = pcid.choose(ci, pml4, vs.w1 & 0xFFF)
             smp.set_cur_vs(pml4)
-            // 別のユーザのアドレス空間へ移るとき：分岐予測を捨て、戻りアドレスの予測を埋め直す（Spectre v2）
-            spec.switch_user(ci, pml4)
+            barrier = spec.switch_user_needed(ci, pml4)
         }
-        pcid.before_return(ci)
+        // FPU の退避先（前の持ち主の TCB）は他のコアが消すことがあるので、ロックの内側で切り替える
         switch_fpu(ci, tp)
-        // スレッドローカル記憶（FS ベース、L_TCB_SET_TLS）
-        load_fs(ci, t.ctx[18])
-        // Intel CET：このスレッドのシャドースタックと IBT（SR-05）
-        cet.load(ci, tp)
         gdt.percpu(ci).current_tcb = phys.va(tp)
         let n2 = cpu.rdtsc()
         if t.irq_stamp != 0 {
@@ -597,10 +618,24 @@ extern "C" fn kura_prepare_return() -> u64 {
             if n2 > at { stats.record_irq_latency(n2 - at, t.irq_stamp & 1 != 0) }
             t.irq_stamp = 0
         }
-        apic.set_deadline(ci, sched.next_deadline(ci, n2))
+        let dl = sched.next_deadline(ci, n2)
         c.last_entry = n2
-        smp.send_kicks()
+        let kicks = smp.take_kicks()
+        let fs = t.ctx[18]
         smp.unlock()
+        // ここからはロックを持たない。触れるのはこのコアの MSR・CR3・Local APIC と、このコアの current になった tp だけ：
+        // 他のコアが tp を消す・止めるときは、まずこのコアに退避（REQ_EVICT）を送って処理を待つ（割込みを止めているので、ユーザへ戻った直後に処理される）。
+        // fast_syscall と同じ理由で、それまで TCB は残る
+        if cr3 != 0 { cpu.write_cr3(cr3) }
+        if barrier { spec.barrier_user(ci) }
+        pcid.before_return(ci)
+        // スレッドローカル記憶（FS ベース、L_TCB_SET_TLS）
+        load_fs(ci, fs)
+        // Intel CET：このスレッドのシャドースタックと IBT（SR-05）
+        cet.load(ci, tp)
+        // タイマ（TSC デッドライン。仮想マシンでは書込みごとに VM exit）と再スケジュールの IPI
+        apic.set_deadline(ci, dl)
+        smp.send_kick_mask(kicks)
         spec.leave_kernel()
         return phys.va(tp)
     }

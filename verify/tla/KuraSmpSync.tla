@@ -3,10 +3,12 @@
    （REQ_EVICT）の要求、ロックを取らない syscall（syscall.tsr の fast_syscall、PR-10）。
    要求元はロックを持ったまま相手の処理を待ち、相手はロック待ちで回っている間に要求を処理する（service）。
    ロックを取らない syscall は割込みを止めたまま、呼んだスレッドの TCB（context）だけを書いてユーザへ戻る。
+   ユーザへ戻るときは、次のスレッドを選んで cur に記録したところでロックを放し、その後で割込みを止めたまま
+   CR3・FS・CET・タイマの書込み（そのスレッドの TCB を読む）を行ってからユーザモードへ入る（exit、syscall.tsr の kura_prepare_return）。
    次を確かめる：
    (1) 行き詰まらない（TLC の deadlock 検査）
    (2) スレッドの TCB を解放した後に、どのコアもそのスレッドをユーザモードで動かさない・入口でレジスタを書き込まない・
-       ロックを取らない syscall で TCB を書かない
+       ロックを取らない syscall で TCB を書かない・ロックを放した後の出口の処理で TCB を読まない
    (3) ロックは 1 コアだけが持ち、ロックを待つコアはいずれ取れる（チケットロック。弱い公平性の下で） *)
 EXTENDS Naturals, FiniteSets
 
@@ -108,18 +110,24 @@ Return(c) ==
   /\ \/ \E t \in Threads :
           /\ t \notin freed /\ Running(t) \subseteq {c}
           /\ cur' = [cur EXCEPT ![c] = t]
-          /\ pc' = [pc EXCEPT ![c] = "user"]
+          /\ pc' = [pc EXCEPT ![c] = "exit"]
      \/ /\ cur' = [cur EXCEPT ![c] = None]
         /\ pc' = [pc EXCEPT ![c] = "idle"]
   /\ UNCHANGED <<req, freed, waitfor, victim, next, ticket>>
 
-CoreStep(c) == Enter(c) \/ Wake(c) \/ Service(c) \/ Acquire(c) \/ Finish(c) \/ Return(c) \/ FastEnter(c) \/ FastReturn(c)
+\* ロックを放した後の出口の処理（割込みは止めたまま。要求はユーザへ戻った直後に入口で処理する）を終えてユーザモードへ
+ExitDone(c) ==
+  /\ pc[c] = "exit"
+  /\ pc' = [pc EXCEPT ![c] = "user"]
+  /\ UNCHANGED <<lock, cur, req, freed, waitfor, victim, next, owner, ticket>>
+
+CoreStep(c) == Enter(c) \/ Wake(c) \/ Service(c) \/ Acquire(c) \/ Finish(c) \/ Return(c) \/ ExitDone(c) \/ FastEnter(c) \/ FastReturn(c)
 Next == \E c \in Cores : CoreStep(c) \/ \E t \in Threads : Destroy(c, t)
 
 Spec == Init /\ [][Next]_vars
 \* 公平性：ロックを持つコアはいずれ放し、待つコア・処理中のコアは止まらない（ユーザモードに留まり続けるのは許す）
 \* 要求の IPI が届いたユーザモードのコアは、必ず割込みで入る
-Fairness == \A c \in Cores : /\ WF_vars(Acquire(c)) /\ WF_vars(Service(c)) /\ WF_vars(Finish(c)) /\ WF_vars(Return(c)) /\ WF_vars(FastReturn(c))
+Fairness == \A c \in Cores : /\ WF_vars(Acquire(c)) /\ WF_vars(Service(c)) /\ WF_vars(Finish(c)) /\ WF_vars(Return(c)) /\ WF_vars(ExitDone(c)) /\ WF_vars(FastReturn(c))
                              /\ WF_vars(req[c] /\ Enter(c))
 FairSpec == Spec /\ Fairness
 
@@ -127,6 +135,8 @@ FairSpec == Spec /\ Fairness
 NoUseAfterFree == \A c \in Cores : (pc[c] \in {"user", "spin"} /\ cur[c] # None) => cur[c] \notin freed \/ req[c]
 \* ロックを取らない syscall が書く TCB は解放されていない
 FastWritesLive == \A c \in Cores : pc[c] = "fast" => cur[c] # None /\ cur[c] \notin freed
+\* ロックを放した後の出口の処理が読む TCB は解放されていない
+ExitReadsLive == \A c \in Cores : pc[c] = "exit" => cur[c] # None /\ cur[c] \notin freed
 \* 入口（user → spin）でレジスタを書く先は解放されていない
 EntryWritesLive == \A c \in Cores : pc[c] = "user" => cur[c] = None \/ cur[c] \notin freed
 \* ロックを持つのは 1 コアだけ
