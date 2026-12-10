@@ -2215,6 +2215,32 @@ fn net_ip_tests() {
     sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [a.mr(1), 0, 0, 0]);
     sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [b.mr(1), 0, 0, 0]);
     let (ra3, _, fo3) = tcp_stats(3)
+    let ok13 = sent13 && got13 == 6000 && same13 && sp13 == a.mr(2) && fo3 - fo2 >= 5 && ra3 > ra2
+    if !ok13 {
+        // まれに失敗する（GitHub の NUMA の起動で 2 回）ため、どの段階かを残す
+        io.puts("KTEST: N-13 detail: IPv6 address ")
+        io.puts(if have6 { "yes" } else { "no" })
+        io.puts(", bind ")
+        io.puts(kura_abi.error_name(a.mr(0)))
+        io.puts("/")
+        io.puts(kura_abi.error_name(b.mr(0)))
+        io.puts(" ports ")
+        io.dec(a.mr(2))
+        io.puts("->")
+        io.dec(b.mr(2))
+        io.puts(", sent ")
+        io.puts(if sent13 { "yes" } else { "no" })
+        io.puts(", received ")
+        io.dec(got13)
+        io.puts(" bytes from port ")
+        io.dec(sp13)
+        io.puts(if same13 { " (contents match)" } else { " (contents DIFFER)" })
+        io.puts(", fragments out ")
+        io.dec(fo3 - fo2)
+        io.puts(", reassembled ")
+        io.dec(ra3 - ra2)
+        io.puts("\n")
+    }
     result("N-13", sent13 && got13 == 6000 && same13 && sp13 == a.mr(2) && fo3 - fo2 >= 5 && ra3 > ra2,
         "6000-byte UDP datagram over IPv6: fragment headers on send, reassembled on receive")
     // N-16：重複アドレス検出（DAD）と DHCPv6。リンクにはホストの模擬ノード（tools/kura.py の link_sim）がいて、
