@@ -203,23 +203,42 @@ pub fn cur_vs() -> u64 {
     unsafe { CUR_VS[(this_core() & 63) as usize] }
 }
 
-/// コア c に再スケジュールを頼む印を付ける（実際の IPI はロックを放す前に send_kicks でまとめて送る）
+/// コア c に再スケジュールを頼む印を付ける（実際の IPI は take_kicks で集め、ロックを放した後に send_kick_mask でまとめて送る）
 pub fn kick(c: u64) {
     if !active() || c == this_core() || c >= MAX_CORES { return }
     // SAFETY: ロックの内側
     unsafe { KICK[c as usize] = 1 }
 }
 
-pub fn send_kicks() {
-    if !active() { return }
+pub fn send_kicks() { send_kick_mask(take_kicks()) }
+
+/// 再スケジュールを頼むコアの印を集めて下ろす（ロックの内側で呼ぶ）。戻り値はコアのビットの集合
+pub fn take_kicks() -> u64 {
+    if !active() { return 0 }
+    let mut m: u64 = 0
     let mut c: u64 = 0
-    // SAFETY: ロックの内側。APIC_IDS は起動時に書かれる
+    // SAFETY: ロックの内側
     unsafe {
         while c < NCORES {
             if KICK[c as usize] != 0 {
                 KICK[c as usize] = 0
-                if ONLINE[c as usize] != 0 { apic.send_ipi(APIC_IDS[c as usize], RESCHED_VECTOR) }
+                m |= 1u64 << c
             }
+            c += 1
+        }
+    }
+    m
+}
+
+/// take_kicks で集めたコアへ再スケジュールの IPI を送る。ICR の書込み（仮想マシンでは VM exit）はこのコアの Local APIC だけに触れるので、
+/// ロックを放した後に行える（PR-10）。相手はロックを取ってから自分のキューを見るので、印を下ろした後に送っても取りこぼさない
+pub fn send_kick_mask(m: u64) {
+    if m == 0 { return }
+    let mut c: u64 = 0
+    // SAFETY: APIC_IDS は起動時に書かれる。ONLINE はアトミックに読む
+    unsafe {
+        while c < NCORES {
+            if m & (1u64 << c) != 0 && online(c) { apic.send_ipi(APIC_IDS[c as usize], RESCHED_VECTOR) }
             c += 1
         }
     }

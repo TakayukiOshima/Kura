@@ -106,11 +106,26 @@ pub fn leave_kernel() {
 
 /// コア core がユーザのアドレス空間 pml4 へ切り替える。前に動かしたユーザの空間と違えば分岐予測を捨てる
 pub fn switch_user(core: u64, pml4: u64) {
+    if switch_user_needed(core, pml4) { barrier_user(core) }
+}
+
+/// switch_user の判断の側（ビッグカーネルロックの内側で呼ぶ：forget と同じ欄を読み書きする）。分岐予測を捨てる必要があれば true
+pub fn switch_user_needed(core: u64, pml4: u64) -> bool {
     let c = (core & 63) as usize
-    // SAFETY: コアごとの欄を自分だけが書く
+    // SAFETY: コアごとの欄を自分だけが書く（他のコアは forget でロックの内側でだけ 0 にする）
     unsafe {
-        if LAST_USER[c] == pml4 { return }
+        if LAST_USER[c] == pml4 { return false }
         LAST_USER[c] = pml4
+    }
+    true
+}
+
+/// switch_user の実行の側：IBPB で分岐予測を捨て、戻りアドレスの予測を埋め直す。このコアの MSR と予測器だけに触れるので、
+/// ロックを放した後（ユーザへ戻る前）に行える（入口・出口の経路の短縮、PR-10）
+pub fn barrier_user(core: u64) {
+    let c = (core & 63) as usize
+    // SAFETY: 起動時に一度だけ書かれる値と、コアごとの欄
+    unsafe {
         if HAS_IBPB {
             cpu.wrmsr(MSR_PRED_CMD, PRED_IBPB)
             IBPB_COUNT[c] += 1
