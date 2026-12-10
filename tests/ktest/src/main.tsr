@@ -328,6 +328,18 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts("KTEST: PERF PR-08 ktest started at ")
     io.dec(sys.time_ns() / 1_000_000)
     io.puts(" ms (TSC)\n")
+    // PR-09：メモリ使用量。root task がサーバをすべて起動し、ktest が始まった時点（ktest 自身はまだほとんど何も作っていない）
+    let (ram, used, loader, initrd) = sys.debug_stats(0)
+    io.puts("KTEST: PERF PR-09 memory in use at ktest start: ")
+    io.dec(used / 1024)
+    io.puts(" KiB of ")
+    io.dec(ram / 1024)
+    io.puts(" KiB RAM (boot loader data incl. kernel image and page tables ")
+    io.dec(loader / 1024)
+    io.puts(" KiB, of which initrd ")
+    io.dec(initrd / 1024)
+    io.puts(" KiB)\n")
+    sys.call(CAP_ROOT, kura_abi.ROOT_MEMORY, 0, [0; 4]);
 
     // T-01：渡されていない CPtr への invocation
     let r = sys.call(200, kura_abi.L_UNTYPED_RETYPE, 4, [kura_abi.OBJ_ENDPOINT, 0, 100, 1])
@@ -617,6 +629,35 @@ extern "C" fn _start(info: u64) -> ! {
         io.puts("\n")
         result("T-13", inf.mem_node == inf.node, "server memory is allocated on the node of its core")
     }
+
+    // PR-04：割込みの遅延（カーネルが割込みを受けてから、起きたドライバのスレッドへ戻るまで。ここまでの試験の全デバイス割込み）
+    let (n, p50, p99, p999) = sys.debug_stats(1)
+    let (_, mx, _, _) = sys.debug_stats(2)
+    io.puts("KTEST: PERF PR-04 interrupt latency (kernel entry to the driver thread): ")
+    io.dec(n)
+    io.puts(" interrupts, median ")
+    io.dec(p50)
+    io.puts(" cycles, p99 ")
+    io.dec(p99)
+    io.puts(", p99.9 ")
+    io.dec(p999)
+    io.puts(", max ")
+    io.dec(mx)
+    io.puts("\n")
+    let (dn, d50, d99, d999) = sys.debug_stats(4)
+    let (_, dmx, _, _) = sys.debug_stats(5)
+    io.puts("KTEST: PERF PR-04 of which the driver was the highest priority on its core: ")
+    io.dec(dn)
+    io.puts(" interrupts, median ")
+    io.dec(d50)
+    io.puts(" cycles, p99 ")
+    io.dec(d99)
+    io.puts(", p99.9 ")
+    io.dec(d999)
+    io.puts(", max ")
+    io.dec(dmx)
+    io.puts("\n")
+    result("PR-04", n > 0, "device interrupts reached their driver threads and were timed")
 
     // 停止の前に監査ログを書き切らせる（書込みの途中で止めると、ホストのディスクの検査が中途半端なブロックを見る）
     sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_SYNC, 0, [0; 4]);

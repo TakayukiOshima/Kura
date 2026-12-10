@@ -365,6 +365,9 @@ pub fn ok(addr: u64, len: u64, write: bool) -> bool {
         }
         va += 4096
     }
+    // 他のプロセスのメモリは窓にマップできることも確かめる（スロットが尽きた・複製できないときは読み書きできない。
+    // 確かめずに読むと at() が 0 を返して 0 番地を読み、互換レイヤが落ちる。ファジングで見つけた）
+    if proc() != 0 && len <= CHUNK && at(addr, len) == 0 { return false }
     true
 }
 
@@ -449,42 +452,59 @@ fn at(addr: u64, len: u64) -> u64 {
 /// 一度に読み書きしてよい大きさ（他のプロセスの窓に収まる）
 pub const CHUNK: u64 = 256 * 1024
 
+/// at() が窓にマップできなかったときの代わりの領域（読めば 0、書いたものは捨てる）。ok() の後に別の範囲で窓を作り直し、
+/// その後のマップに失敗しても 0 番地を読み書きしない（互換レイヤを落とさない）
+@align(4096)
+static mut DUMMY: [32768]u64 = [0; 32768]
+
+/// at() と同じ。マップできなければ DUMMY（len は CHUNK 以下）
+fn at_or_dummy(addr: u64, len: u64) -> u64 {
+    let a = at(addr, len)
+    if a != 0 { return a }
+    // SAFETY: 互換レイヤは単一スレッド。読む前に 0 に戻す
+    unsafe {
+        let mut i: usize = 0
+        while i < 32768 { DUMMY[i] = 0; i += 1 }
+        &DUMMY as *const [32768]u64 as u64
+    }
+}
+
 pub fn bytes(addr: u64, len: u64) -> &'static []u8 {
-    // SAFETY: 呼出し元が ok() で検査した範囲（窓にマップ済み）
-    unsafe { intrinsics.slice_from_raw_parts(at(addr, len) as *const u8, len as usize) }
+    // SAFETY: 呼出し元が ok() で検査した範囲（窓にマップ済み、できなければ DUMMY）
+    unsafe { intrinsics.slice_from_raw_parts(at_or_dummy(addr, len) as *const u8, len as usize) }
 }
 pub fn bytes_mut(addr: u64, len: u64) -> &'static mut []u8 {
     wprep(addr, len)
     // SAFETY: 同上（書込み可を検査済み。共有していたページは wprep で私的にした）
-    unsafe { intrinsics.slice_from_raw_parts_mut(at(addr, len) as *mut u8, len as usize) }
+    unsafe { intrinsics.slice_from_raw_parts_mut(at_or_dummy(addr, len) as *mut u8, len as usize) }
 }
 pub fn r64(addr: u64) -> u64 {
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_load(at(addr, 8) as *const u64) }
+    unsafe { intrinsics.volatile_load(at_or_dummy(addr, 8) as *const u64) }
 }
 pub fn r32(addr: u64) -> u32 {
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_load(at(addr, 4) as *const u32) }
+    unsafe { intrinsics.volatile_load(at_or_dummy(addr, 4) as *const u32) }
 }
 pub fn w64(addr: u64, v: u64) {
     wprep(addr, 8)
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_store(at(addr, 8) as *mut u64, v) }
+    unsafe { intrinsics.volatile_store(at_or_dummy(addr, 8) as *mut u64, v) }
 }
 pub fn w32(addr: u64, v: u32) {
     wprep(addr, 4)
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_store(at(addr, 4) as *mut u32, v) }
+    unsafe { intrinsics.volatile_store(at_or_dummy(addr, 4) as *mut u32, v) }
 }
 pub fn w16(addr: u64, v: u16) {
     wprep(addr, 2)
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_store(at(addr, 2) as *mut u16, v) }
+    unsafe { intrinsics.volatile_store(at_or_dummy(addr, 2) as *mut u16, v) }
 }
 pub fn w8(addr: u64, v: u8) {
     wprep(addr, 1)
     // SAFETY: 同上
-    unsafe { intrinsics.volatile_store(at(addr, 1) as *mut u8, v) }
+    unsafe { intrinsics.volatile_store(at_or_dummy(addr, 1) as *mut u8, v) }
 }
 
 /// NUL 終端の文字列を読む（最大 255 バイト）。読めなければ None

@@ -913,6 +913,21 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             // SAFETY: root task は単一スレッド
             while q < 12 { if unsafe { GRANTS[q].msi_addr } != 0 { ir = 2 }; q += 1 }
             out = [kura_abi.OK, (if e == kura_abi.OK { 1 } else { 0 }) | ir | (info << 8), n2, addr]
+        } else if label == kura_abi.ROOT_MEMORY {
+            // PR-09：サーバごとのメモリ使用量（サーバの Untyped から作ったもの）
+            let mut k: u64 = 0
+            while k < n as u64 {
+                let (size, used) = sys.debug_untyped_usage(slot_untyped(k))
+                io.puts("root: memory used by ")
+                io.put_bytes(ps[k as usize].name)
+                io.puts(": ")
+                io.dec(used / 1024)
+                io.puts(" KiB (of ")
+                io.dec(size / 1024)
+                io.puts(" KiB)\n")
+                k += 1
+            }
+            out = [kura_abi.OK, 0, 0, 0]
         } else if label == kura_abi.ROOT_EXIT {
             out = [kura_abi.OK, 0, 0, 0]
         }

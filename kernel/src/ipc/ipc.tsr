@@ -351,6 +351,11 @@ pub fn do_reply(sp: u64, rplp: u64, now: u64) -> u64 {
 
 /// signal：待っているスレッドを起こすか、未読のビットに OR する
 pub fn signal(np: u64, badge: u64, now: u64) {
+    let _ = signal_woken(np, badge, now)
+}
+
+/// signal で起こしたスレッド（起こさず未読のビットに OR しただけなら 0）
+pub fn signal_woken(np: u64, badge: u64, now: u64) -> u64 {
     let n = types.notification(np)
     if q_state(np) == types.NTFN_WAITING {
         let tp = q_pop(np)
@@ -362,7 +367,7 @@ pub fn signal(np: u64, badge: u64, now: u64) {
         t.ctx[RAX] = kura_abi.OK
         n.word = 0
         sched.make_ready(tp, now)
-        return
+        return tp
     }
     // 結び付いたスレッドが Endpoint で受信待ちなら、その待ちを取り消して通知として受け取らせる
     if n.bound_tcb != 0 {
@@ -375,12 +380,13 @@ pub fn signal(np: u64, badge: u64, now: u64) {
             t.ctx[RAX] = kura_abi.OK
             n.word = 0
             sched.make_ready(tp, now)
-            return
+            return tp
         }
     }
     n.word |= badge
     n.head = types.NTFN_ACTIVE
     n.tail = 0
+    0
 }
 
 /// wait：未読があればすぐ受け取り、なければ待つ（blocking が false なら即復帰、poll）

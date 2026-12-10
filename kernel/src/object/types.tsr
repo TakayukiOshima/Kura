@@ -96,6 +96,8 @@ pub struct Tcb {
     pub interrupt: u64
     /// 監査の設定（L_TCB_SET_AUDIT。kura_abi.AUDIT_QUIET_PAGE_FAULT）
     pub audit_flags: u64
+    /// デバイス割込みで起こされたときの、カーネルが割込みを受けた時刻（TSC。PR-04 の測定用、0 = なし）
+    pub irq_stamp: u64
 }
 
 /// FPU・SSE・AVX の状態の退避先（TCB の 2 KiB 目から。FXSAVE なら 512 バイト、XSAVE なら 832 バイト、64 バイト境界）
