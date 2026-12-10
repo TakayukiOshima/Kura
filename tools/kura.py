@@ -1003,8 +1003,8 @@ def ntp_loop():
         s.sendto(ntp_reply(d, time.time()), a)
 
 
-# PR-09 の「必須のサービス」に入れないもの：アプリ（Linux 互換レイヤ・httpd）と試験用のサーバ（drv は T-05 の再起動の見本、ktest）
-NON_ESSENTIAL = ("linux", "httpd", "drv", "ktest")
+# PR-09 の「必須のサービス」に入れないもの：アプリ（Linux 互換レイヤ・httpd）と試験用のサーバ（drv は T-05 の再起動の見本、drvdep は FR-21 の連鎖の再起動の見本、ktest）
+NON_ESSENTIAL = ("linux", "httpd", "drv", "drvdep", "ktest")
 
 
 def perf_report(out):

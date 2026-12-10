@@ -98,6 +98,9 @@ pub struct Tcb {
     pub audit_flags: u64
     /// デバイス割込みで起こされたときの、カーネルが割込みを受けた時刻（TSC。PR-04 の測定用、0 = なし）
     pub irq_stamp: u64
+    /// syscall の回数（FR-21 のウォッチドッグが L_TCB_READ_STATE で読む）。実行可能なまま長く増えなければ、カーネルに戻らない計算
+    /// （無限ループ）で止まっている
+    pub syscalls: u64
 }
 
 /// FPU・SSE・AVX の状態の退避先（TCB の 2 KiB 目から。FXSAVE なら 512 バイト、XSAVE なら 832 バイト、64 バイト境界）

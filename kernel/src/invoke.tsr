@@ -41,6 +41,7 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_FPU) => (w, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_INTERRUPT) => (w, 0, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_AUDIT) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_STATE) => (kura_abi.R_READ, 0, 0)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => (w, 3, 1)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => (w, 1, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
@@ -345,6 +346,12 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
                     phys.wr64(hd, phys.rd64(hd) | kura_kernel.arch.xsave.X87 | kura_kernel.arch.xsave.SSE)
                 }
             }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_STATE) => {
+            let x = tcb(c.obj())
+            ipc.set_mr(t, 0, x.state as u64)
+            ipc.set_mr(t, 1, x.syscalls)
             kura_abi.OK
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_INTERRUPT) => {

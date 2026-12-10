@@ -100,6 +100,8 @@ pub extern "C" fn kura_syscall() {
     let tp = sched.core(ci).current
     if tp == 0 { return }
     let t = tcb(tp)
+    // カーネルに戻ってきた印（FR-21 のウォッチドッグ）
+    t.syscalls += 1
     if t.foreign_abi != 0 {
         // 外部 ABI（Linux など）のスレッド：カーネルでは解釈せず、syscall フォールトとして fault_handler へ送る
         ipc.send_fault(tp, kura_abi.L_FAULT_SYSCALL, 0, 0, t.ctx[ipc.RIP], now)

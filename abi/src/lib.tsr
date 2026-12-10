@@ -147,6 +147,8 @@ pub const L_TCB_INTERRUPT: u64 = 0x2C
 /// 解決できずに終わらせたものはページャが監査サーバに記録する。他の例外（#GP・#UD など）はいつも記録する
 pub const L_TCB_SET_AUDIT: u64 = 0x2D
 pub const AUDIT_QUIET_PAGE_FAULT: u64 = 1
+/// スレッドの様子（FR-21 のウォッチドッグ）：MR0 = 状態（TS_*）、MR1 = これまでの syscall の回数。読取権で使える
+pub const L_TCB_READ_STATE: u64 = 0x2E
 pub const CET_IBT: u64 = 1
 pub const CET_SHSTK: u64 = 2
 pub const L_SC_CONFIGURE: u64 = 0x30
@@ -540,6 +542,10 @@ pub const AUDIT_MAGIC: u64 = 0x3144_5541_4152_554B
 /// 試験用ドライバ（servers/drv）：応答と、意図的な異常終了
 pub const DRV_PING: u64 = 0x700
 pub const DRV_CRASH: u64 = 0x701
+/// 試験用（FR-21）：syscall をしない無限ループに入る（ウォッチドッグが見つけて再起動する）
+pub const DRV_HANG: u64 = 0x702
+/// 試験用（FR-21）：再起動をまたぐ状態のページの数を 1 増やして返す → MR1 = 数、MR2 = 自分の再起動の回数、MR3 = 前の再起動の理由
+pub const DRV_COUNT: u64 = 0x703
 // ブロックドライバ（virtio-blk、servers/vblk）。呼ぶのはファイルサーバで、データはドライバの DMA 用メモリ
 // （ファイルサーバは SHM_VA で共有）の BLKDRV_DATA_OFF から置く（ゼロコピー）。ブロックは 4 KiB、1 回に最大 16 ブロック。
 //   Read   MR0 ブロック番号、MR1 数 → 共有のデータ領域に読む
@@ -609,8 +615,14 @@ pub const TPM_OWNER_LOCKED: u64 = 0x1000
 /// MR3 拒んだ応答の数 | 最後の往復の遅延（μs）<< 32
 pub const NTP_STATUS: u64 = 0x900
 pub const ROOT_EXIT: u64 = 0x600
-/// root task への問い合わせ：サーバの再起動回数（結合テスト T-05 用）
+/// root task への問い合わせ：サーバ MR0 の再起動の回数。MR1 = 全部、MR2 = そのうちウォッチドッグによるもの、
+/// MR3 = そのうち頼るサーバの再起動に続けたもの（restart_with、FR-21）
 pub const ROOT_STATUS: u64 = 0x601
+/// 再起動の理由（ServerInfo.restart_reason、FR-21）
+pub const RESTART_NONE: u64 = 0
+pub const RESTART_FAULT: u64 = 1
+pub const RESTART_WATCHDOG: u64 = 2
+pub const RESTART_CHAIN: u64 = 3
 /// root task への問い合わせ：IOMMU の状態 → MR1 有効なら 1、MR2 DMA のフォールトの数、MR3 最後のフォールトのアドレス
 pub const ROOT_IOMMU_STATUS: u64 = 0x602
 /// 試験用（PR-09）：root task がサーバごとのメモリ使用量（サーバの Untyped から作ったもの）をシリアルに出す

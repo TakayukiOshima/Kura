@@ -11,6 +11,7 @@ budget_us = 2000
 period_us = 10000
 memory_mib = 2
 restart = "always"
+watchdog_ms = 10000
 audit_ring = true
 # 監査ログ（FR-27）：/data/audit だけを読み書きできるファイルサーバへの送信権（FS_DIR_AUDIT | 読取 | 書込。/data の他は見えない）
 caps = [
@@ -26,6 +27,9 @@ budget_us = 2000
 period_us = 10000
 memory_mib = 2
 restart = "always"
+# ウォッチドッグ（FR-21）：計算したまま 300 ms syscall をしなければ再起動する。再起動をまたいで残す状態のページ 4 KiB（試験用）
+watchdog_ms = 300
+state_kib = 4
 caps = []
 
 # ファイルサーバ：/srv/www（initrd）と /data（ブロックサーバの上の KuraFS）。ブロックサーバへの送信権と、そのデータ領域の共有だけを持つ
@@ -38,6 +42,7 @@ budget_us = 3000
 period_us = 10000
 memory_mib = 4
 restart = "always"
+watchdog_ms = 10000
 initrd = true
 caps = [
   { to = "blk",  kind = "endpoint", rights = "W", badge = 1 },
@@ -54,6 +59,7 @@ budget_us = 3000
 period_us = 10000
 memory_mib = 8
 restart = "always"
+watchdog_ms = 10000
 caps = [
   { to = "vnet", kind = "notification", badge = 2 },
   { to = "vnet", kind = "shared" },
@@ -69,6 +75,7 @@ budget_us = 2000
 period_us = 10000
 memory_mib = 2
 restart = "always"
+watchdog_ms = 10000
 pci = "1af4:1042"
 dma_kib = 76
 caps = []
@@ -83,6 +90,7 @@ budget_us = 2000
 period_us = 10000
 memory_mib = 2
 restart = "always"
+watchdog_ms = 10000
 pci = "1af4:1041"
 dma_kib = 144
 caps = [
@@ -101,6 +109,7 @@ budget_us = 4000
 period_us = 10000
 memory_mib = 4
 restart = "always"
+watchdog_ms = 10000
 dma_kib = 76
 caps = [
   { to = "vblk", kind = "endpoint", rights = "W", badge = 1 },
@@ -122,6 +131,7 @@ budget_us = 2000
 period_us = 10000
 memory_mib = 2
 restart = "always"
+watchdog_ms = 10000
 caps = []
 
 # TPM サーバ（SR-07・SR-08）：TPM のレジスタ（locality 0 の 4 KiB）だけ。PCR を読み、/data の単調カウンタを進める
@@ -135,6 +145,7 @@ budget_us = 2000
 period_us = 10000
 memory_mib = 2
 restart = "always"
+watchdog_ms = 10000
 caps = []
 
 # NTP サーバ（FR-26）：実時間の時計を合わせる権限（clock）を持つ唯一のサーバ。ほかに持つのは外への UDP（一時ポートだけ、
@@ -149,6 +160,7 @@ budget_us = 1000
 period_us = 10000
 memory_mib = 1
 restart = "always"
+watchdog_ms = 10000
 caps = [
   { to = "net",  kind = "endpoint", rights = "W", badge = 0x20000 },
   { to = "fs",   kind = "endpoint", rights = "W", badge = 0x1004 },
@@ -166,6 +178,7 @@ budget_us = 1000
 period_us = 10000
 memory_mib = 1
 restart = "always"
+watchdog_ms = 10000
 caps = [
   { to = "net",  kind = "endpoint", rights = "W", badge = 7700 },
   { to = "tpm",  kind = "endpoint", rights = "W", badge = 2 },
@@ -254,4 +267,19 @@ caps = [
   # TPM サーバの遠隔証明の操作（TPM_BADGE_ATTEST）と、証明のエージェントの状態の問い合わせ
   { to = "tpm",   kind = "endpoint", rights = "W", badge = 2 },
   { to = "attest", kind = "endpoint", rights = "W" },
+  # 頼るサーバの再起動に続く再起動の試験（FR-21）：drv に頼る試験用のサーバ
+  { to = "drvdep", kind = "endpoint", rights = "W", badge = 0 },
 ]
+
+# 試験用（FR-21）：drv に頼るサーバ（drv と同じプログラム）。drv が再起動したら続けて再起動する（restart_with）
+[[server]]
+name = "drvdep"
+core = 1
+image = "drv.elf"
+priority = 190
+budget_us = 1000
+period_us = 10000
+memory_mib = 1
+restart = "always"
+restart_with = "drv"
+caps = []
