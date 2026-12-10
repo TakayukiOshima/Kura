@@ -66,7 +66,8 @@ caps = [
   { to = "vnet", kind = "shared" },
 ]
 
-# virtio-blk ドライバ（FR-22）：PCI のデバイス 1af4:1042 の BAR・MSI-X のベクタ・DMA 用メモリ 76 KiB だけ（ファイルサーバから呼ばれる）
+# ブロックデバイスのドライバ（FR-22）：PCI のデバイス 1af4:1042（virtio-blk）の BAR・MSI-X のベクタ・DMA 用メモリ 100 KiB だけ（ファイルサーバから呼ばれる）。
+# virtio-blk がなければ NVMe のコントローラ（1b36:0010）を探し、NVMe のドライバ（同じ ABI）を同じ名前・同じ権限で動かす
 [[server]]
 name = "vblk"
 core = 2
@@ -78,10 +79,13 @@ memory_mib = 2
 restart = "always"
 watchdog_ms = 10000
 pci = "1af4:1042"
-dma_kib = 76
+alt_pci = "1b36:0010"
+alt_image = "nvme.elf"
+dma_kib = 100
 caps = []
 
-# virtio-net ドライバ（FR-22）：PCI のデバイス 1af4:1041 の BAR・MSI-X のベクタ・DMA 用メモリ 144 KiB と、ネットワークサーバへの送信権だけ
+# ネットワークのドライバ（FR-22）：PCI のデバイス 1af4:1041（virtio-net）の BAR・MSI-X のベクタ・DMA 用メモリ 144 KiB と、ネットワークサーバへの送信権だけ。
+# virtio-net がなければ Intel 82574L（8086:10d3、e1000e）のドライバ（同じ ABI）を動かす
 [[server]]
 name = "vnet"
 core = 1
@@ -93,6 +97,8 @@ memory_mib = 2
 restart = "always"
 watchdog_ms = 10000
 pci = "1af4:1041"
+alt_pci = "8086:10d3"
+alt_image = "e1000e.elf"
 dma_kib = 144
 caps = [
   { to = "net", kind = "endpoint", rights = "W", badge = 0x1000000 },
@@ -270,6 +276,8 @@ caps = [
   { to = "attest", kind = "endpoint", rights = "W" },
   # 頼るサーバの再起動に続く再起動の試験（FR-21）：drv に頼る試験用のサーバ
   { to = "drvdep", kind = "endpoint", rights = "W", badge = 0 },
+  # virtio-console ドライバ：ホストの端末との読み書き（FR-22）
+  { to = "vcon",  kind = "endpoint", rights = "W" },
 ]
 
 # 試験用（FR-21）：drv に頼るサーバ（drv と同じプログラム）。drv が再起動したら続けて再起動する（restart_with）
@@ -283,4 +291,20 @@ period_us = 10000
 memory_mib = 1
 restart = "always"
 restart_with = "drv"
+caps = []
+
+# virtio-console ドライバ（FR-22）：PCI のデバイス 1af4:1043 の BAR・MSI-X のベクタ・DMA 用メモリ 24 KiB だけ。
+# ホストの文字の端末（virtconsole）との読み書きを CON_* で渡す。デバイスがなければ FailedLookup を返す
+[[server]]
+name = "vcon"
+core = 1
+image = "vcon.elf"
+priority = 190
+budget_us = 1000
+period_us = 10000
+memory_mib = 1
+restart = "always"
+watchdog_ms = 10000
+pci = "1af4:1043"
+dma_kib = 24
 caps = []

@@ -80,7 +80,7 @@ def machine_key():
 IMAGE_VERSION = int(os.environ.get("KURA_IMAGE_VERSION", "1"))
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("tpm.elf", "servers/tpm"), ("ntp.elf", "servers/ntp"), ("attest.elf", "servers/attest"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
+            ("net.elf", "servers/net"), ("vnet.elf", "servers/vnet"), ("vblk.elf", "servers/vblk"), ("blk.elf", "servers/blk"), ("keys.elf", "servers/keys"), ("tpm.elf", "servers/tpm"), ("ntp.elf", "servers/ntp"), ("attest.elf", "servers/attest"), ("nvme.elf", "servers/nvme"), ("e1000e.elf", "servers/e1000e"), ("vcon.elf", "servers/vcon"), ("linux.elf", "compat/linux"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html"), ("etc/ntp.conf", "rootfs/etc/ntp.conf")]  # (initrd 内の名前, ファイル)
 
 
@@ -967,12 +967,23 @@ def net_args():
             "-device", "pcie-root-port,id=rp2,chassis=2,bus=pcie.0,addr=0x11",
             "-device", "x3130-upstream,id=up0,bus=rp2",
             "-device", "xio3130-downstream,id=dn0,bus=up0,chassis=3,slot=0",
-            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,bus=dn0",
-            "-drive", "file=%s,if=none,format=raw,id=d0" % DISK,
-            "-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on,bus=rp1"]
+            "-device", "pcie-root-port,id=rp3,chassis=4,bus=pcie.0,addr=0x12",
+            "-drive", "file=%s,if=none,format=raw,id=d0" % DISK] + (
+            # test-drivers：virtio の代わりに NVMe のコントローラと Intel 82574L（e1000e）。root task が代わりのドライバを動かす
+            ["-device", "e1000e,netdev=n0,bus=dn0", "-device", "nvme,drive=d0,serial=kura0,bus=rp1"] if ALT_DRIVERS else
+            ["-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,bus=dn0",
+             "-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on,bus=rp1"]) + [
+            # virtio-console（servers/vcon）：ホストの文字の端末。QEMU がホストの CON_PORT（start_echo_servers）につなぐ
+            "-device", "virtio-serial-pci,disable-legacy=on,iommu_platform=on,max_ports=1,bus=rp3",
+            "-chardev", "socket,id=vc0,host=127.0.0.1,port=%d,reconnect=1" % CON_PORT,
+            "-device", "virtconsole,chardev=vc0"]
 
 
 ECHO_TCP, ECHO_UDP = 17007, 17008
+# virtio-console の相手（CON-1）：ゲストが "KURA-CON-PING n" の行を書くと "KURA-CON-PONG n" を返す
+CON_PORT = int(os.environ.get("KURA_CON_PORT", "17220"))
+CON_STATS = {"pings": 0}
+ALT_DRIVERS = False
 # ゲストの NTP サーバ（servers/ntp）が問い合わせるホストの NTP サーバ（rootfs/etc/ntp.conf の 10.0.2.2:17123）
 NTP_PORT = 17123
 NTP_UNIX = 2208988800
@@ -1113,7 +1124,30 @@ def start_echo_servers():
             d, a = s.recvfrom(65536)
             s.sendto(d, a)
 
-    for f in (tcp_loop, udp_loop, ntp_loop, link_sim):
+    def con_conn(c):
+        buf = b""
+        with c:
+            while True:
+                d = c.recv(4096)
+                if not d:
+                    return
+                buf += d
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.startswith(b"KURA-CON-PING "):
+                        CON_STATS["pings"] += 1
+                        c.sendall(b"KURA-CON-PONG " + line[14:] + b"\n")
+
+    def con_loop():
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", CON_PORT))
+        s.listen(8)
+        while True:
+            c, _ = s.accept()
+            threading.Thread(target=con_conn, args=(c,), daemon=True).start()
+
+    for f in (tcp_loop, udp_loop, ntp_loop, link_sim, con_loop):
         threading.Thread(target=f, daemon=True).start()
 
 
@@ -1972,7 +2006,7 @@ def sb_probe(name, loader, stage=None, timeout=90, vars_from=None, until=None):
 
 
 def main():
-    global MEMDUMP
+    global MEMDUMP, ALT_DRIVERS
     cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
     if cmd == "key":
         # 開発用の署名の鍵（なければ作る）と、ブートローダに埋め込む公開鍵 boot/src/pubkey.tsr を用意するだけ
@@ -2532,6 +2566,21 @@ def main():
         print("\nkura: disk rollback", "detected" if disk_ok else "NOT detected", "/ image version rollback", "refused" if ver_ok else "NOT refused")
         ok = disk_ok and ver_ok
         print("kura: rollback detection", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-drivers":
+        # FR-22：virtio の代わりに NVMe（1b36:0010）と Intel 82574L（e1000e）で起動する。root task が代わりのドライバ
+        # （servers/nvme・servers/e1000e、同じ ABI）を動かし、/data（暗号化・ジャーナル）とネットワークの試験がそのまま通ること
+        ALT_DRIVERS = True
+        build()
+        new_disk()
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+        dc = disk_check()
+        print("\n".join(dc))
+        ok = ("KTEST: ALL PASSED" in out and "DISK-CHECK: PASS" in dc and "HOST-HTTP: PASS" in out
+              and "vblk: using the alternative driver nvme.elf" in out and "nvme: NVMe" in out and "controller ready" in out
+              and "vnet: using the alternative driver e1000e.elf" in out and "e1000e: 82574L ready" in out
+              and "KTEST: CON-1 PASS" in out)
+        print("\nkura: alternative drivers (NVMe, e1000e)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-ipc-stress":
         # P-1 の IPC の往復（同じ空間・別の空間）を、高い優先度のスレッドが割り込む状態とそうでない状態で繰り返し、返信の取違えがないことを確かめる

@@ -1,0 +1,142 @@
+//! virtio-console ドライバ（FR-22）。ホストの文字の端末（QEMU の virtconsole、ポート 0）との読み書きを、
+//! abi の CON_* で他のサーバに渡す。非特権のサーバとして、root task から渡された BAR・MSI-X のベクタ・DMA 用メモリだけを使う。
+//! デバイスがなければ（QEMU に virtio-serial がない）Write・Read に FailedLookup を返す（待ったままにしない）。
+//!
+//! DMA 用メモリ：ページ 0–1 受信のキュー（0 番）、2–3 送信のキュー（1 番）、4 受信のバッファ（512 バイト × 8）、5 送信のバッファ
+
+use kura_libos.{io, sys, server, rt, inv, virtio}
+use kura_libos.virtio.{r8, va, dma}
+use kura_abi
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
+
+const NQ: u64 = 8
+const S_IRQ_NTFN: u64 = 64
+const RX_OFF: u64 = 4 * 4096
+const RX_LEN: u64 = 512
+const TX_OFF: u64 = 5 * 4096
+const PAGES: u64 = 6
+/// 受け取ってまだ読まれていないバイト（溢れたら古いものを捨てる）
+const BUF: u64 = 4096
+static mut RING: [4096]u8 = [0; 4096]
+static mut HEAD: u64 = 0
+static mut COUNT: u64 = 0
+
+fn say(what: &str) {
+    io.puts("vcon: ")
+    io.puts(what)
+    io.puts("\n")
+}
+
+fn ring_put(b: u8) {
+    // SAFETY: このサーバはスレッド 1 つ。添字は BUF で割った余り
+    unsafe {
+        RING[((HEAD + COUNT) % BUF) as usize] = b
+        if COUNT < BUF { COUNT += 1 } else { HEAD = (HEAD + 1) % BUF }
+    }
+}
+
+/// 受信のキューに戻ってきたバッファの中身を溜め、バッファをデバイスに戻す
+fn drain(rx: &mut virtio.Vq) -> u64 {
+    let mut got: u64 = 0
+    loop {
+        match rx.pop() {
+            Some((id, len)) => {
+                if id < NQ {
+                    let n = if len > RX_LEN { RX_LEN } else { len }
+                    let mut i: u64 = 0
+                    while i < n { ring_put(r8(va(RX_OFF + id * RX_LEN + i)) as u8); i += 1 }
+                    got += n
+                    rx.push(id)
+                }
+            }
+            None => break,
+        }
+    }
+    if got > 0 { rx.kick() }
+    got
+}
+
+/// デバイスがないときの応答だけを返し続ける
+fn absent() -> ! {
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        let out: [4]u64 = if r.label() == kura_abi.CON_STATUS { [kura_abi.OK, 0, 0, 0] } else { [kura_abi.E_FAILED_LOOKUP, 0, 0, 0] }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, 4, out)
+    }
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let inf = server.info()
+    if inf.dev_found == 0 { say("no virtio-console device; answering FailedLookup"); absent() }
+    if inf.dma_pages < PAGES { say("DMA memory is too small"); absent() }
+    let d = match virtio.probe() { Some(x) => x, None => { say("virtio capabilities not found"); absent() } }
+    let _ = match virtio.begin(&d, 0, 0) { Ok(f) => f, Err(e) => { say(e); absent() } }
+    let mut rx = match virtio.setup_queue(&d, 0, 0, NQ) { Ok(x) => x, Err(e) => { say(e); absent() } }
+    let mut tx = match virtio.setup_queue(&d, 1, 2, NQ) { Ok(x) => x, Err(e) => { say(e); absent() } }
+    if inv.mint(server.S_CNODE, S_IRQ_NTFN, server.S_CNODE, server.S_NTFN, kura_abi.R_ALL, 1) != kura_abi.OK { say("mint irq notification"); absent() }
+    if inv.irq_set_notification(server.S_IRQ, S_IRQ_NTFN) != kura_abi.OK { say("irq set notification"); absent() }
+    let mut i: u64 = 0
+    while i < NQ {
+        rx.set_desc(i, dma(RX_OFF + i * RX_LEN), RX_LEN, virtio.D_WRITE, 0)
+        rx.push(i)
+        i += 1
+    }
+    virtio.driver_ok(&d)
+    rx.kick()
+    io.puts("vcon: virtio-console ready, MSI-X vector ")
+    io.hex(inf.dev_vector)
+    io.puts("\n")
+    let mut sent: u64 = 0
+    let mut recvd: u64 = 0
+    let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
+    loop {
+        recvd += drain(&mut rx)
+        let label = r.label()
+        let mut len: u64 = 4
+        let out: [4]u64 = if label == kura_abi.CON_STATUS {
+            [kura_abi.OK, 1, sent, recvd]
+        } else if label == kura_abi.CON_WRITE {
+            let n = r.mr(0)
+            if n > sys.BYTES_MAX { [kura_abi.E_RANGE, 0, 0, 0] } else {
+                let mut j: u64 = 0
+                while j < n { virtio.w8(va(TX_OFF + j), sys.get_byte(j) as u64); j += 1 }
+                tx.set_desc(0, dma(TX_OFF), n, 0, 0)
+                tx.push(0)
+                tx.kick()
+                // デバイスが受け取る（使用済みリングに戻る）まで待つ。割込みは badge 1 で Notification に届く
+                let t0 = sys.time_ns()
+                let mut ok = false
+                loop {
+                    match tx.pop() {
+                        Some(_) => { ok = true; break }
+                        None => {
+                            if sys.time_ns() - t0 > 5_000_000_000 { break }
+                            let _ = sys.wait_timeout(server.S_NTFN, 10_000_000)
+                        }
+                    }
+                }
+                if ok { sent += n; [kura_abi.OK, n, 0, 0] } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+            }
+        } else if label == kura_abi.CON_READ {
+            let max = if r.mr(0) > sys.BYTES_MAX { sys.BYTES_MAX } else { r.mr(0) }
+            // SAFETY: このサーバはスレッド 1 つ
+            let n = unsafe { if COUNT < max { COUNT } else { max } }
+            let mut j: u64 = 0
+            while j < n {
+                // SAFETY: 同上。IPC バッファの MR4 以降の範囲（n ≤ BYTES_MAX）
+                unsafe {
+                    *((sys.ipcbuf() + 32 + j) as *mut u8) = RING[((HEAD + j) % BUF) as usize]
+                }
+                j += 1
+            }
+            // SAFETY: 同上
+            unsafe { HEAD = (HEAD + n) % BUF; COUNT -= n }
+            len = sys.words_for(n)
+            [kura_abi.OK, n, 0, 0]
+        } else { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
+        r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)
+    }
+}

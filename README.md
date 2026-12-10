@@ -8,7 +8,7 @@ UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W
         └▶ kernel（特権モード：ケイパビリティ・IPC・スケジューラ・メモリ管理・割込み転送）
              └▶ root task ─ policy.toml に従って配布・起動・監視・再起動
                   ├ audit（ハッシュ鎖の監査ログ・/data/audit に永続化）  ├ fs（/srv/www・/srv/etc 読取専用・/data・/tmp 読み書き）  ├ net（TCP/IP スタック・ソケットの権限）
-                  ├ blk（/data の暗号化・改ざん検知・ジャーナル）  ├ vblk（virtio-blk ドライバ）    ├ vnet（virtio-net ドライバ）├ keys（鍵の代行処理・乱数）├ drv（再起動の試験用）
+                  ├ blk（/data の暗号化・改ざん検知・ジャーナル）  ├ vblk（virtio-blk／NVMe ドライバ）    ├ vnet（virtio-net／e1000e ドライバ）  ├ vcon（virtio-console）├ keys（鍵の代行処理・乱数）├ drv（再起動の試験用）
                   ├ linux・httpd（Linux 互換レイヤ＋Linux の実行ファイル）      └ ktest（結合テスト）
 ```
 
@@ -61,6 +61,10 @@ python3 tools/kura.py test-loader-update
 
 ```bash
 python3 tools/kura.py test-nginx
+```
+
+```bash
+python3 tools/kura.py test-drivers
 ```
 
 ```bash
@@ -247,7 +251,7 @@ tools/ci.sh fuzz
 - `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
-- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・1 コアの `test-ipc-stress`（6 回）・1 コアと 2 コアの `test`。
+- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・`test-drivers`・1 コアの `test-ipc-stress`（6 回）・1 コアと 2 コアの `test`。
 - `fuzz`（`python3 tools/kura.py test-fuzz`）：QEMU の中でのファジング。ktest の代わりにファジング用のサーバ（`tests/fuzz`）を、hello-linux の代わりに `tests/linux/fuzz.c` を入れて起動する。
   - カーネル・IPC・サーバ：毎回、使い捨ての砂場（CNode・Untyped・各種オブジェクト・実際のファイル・ネットワーク・鍵・監査サーバへの送信権）を作り、
     被験スレッドに乱数の syscall（番号・ケイパビリティのアドレス・タグ・メッセージ・IPC バッファの中身）を呼ばせる。40 回の後、
@@ -366,6 +370,9 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `servers/net` | TCP/IP スタック：Ethernet・ARP・IPv4・IPv6（近隣探索・SLAAC・重複アドレス検出）・ICMP・ICMPv6・UDP・TCP（ウィンドウスケール・タイムスタンプ・SACK・NewReno・RFC 6298 の再送タイマ）・IP の断片化と組立て・DHCP と DHCPv6 のクライアント、ソケットの権限検査、ループバック、アプリとの共有リング（ソケットの送受信バッファ） | 4,360 |
 | `servers/vnet` | virtio-net ドライバ（virtio 1.0 の PCI、MSI-X、VIRTIO_F_ACCESS_PLATFORM、DMA 用メモリの共有でゼロコピー） | 145 |
 | `servers/vblk` | virtio-blk ドライバ（読み・書き・Flush、ファイルサーバとは DMA 用メモリの共有でデータを受け渡す） | 108 |
+| `servers/nvme` | NVMe ドライバ（virtio-blk と同じ ABI。管理キューと I/O キュー 1 組、Identify、PRP リスト、Flush、MSI-X） | 206 |
+| `servers/e1000e` | Intel 82574L（e1000e）ドライバ（virtio-net と同じ ABI。従来形式の記述子のリング、MSI-X と IVAR、T-05・SR-03 の試験用の操作も同じ） | 282 |
+| `servers/vcon` | virtio-console ドライバ（ポート 0 の受信・送信のキュー、CON_WRITE・CON_READ・CON_STATUS。デバイスがなければ FailedLookup） | 142 |
 | `servers/fs` | ファイルサーバ：/srv/www と /srv/etc、Linux の /lib・/lib64・/bin（署名済み initrd、読取専用）と /data（KuraFS：スーパーブロック・ビットマップ・inode・ディレクトリ、操作ごとにブロックサーバのトランザクション） | 993 |
 | `servers/blk` | ブロックサーバ：ブロックごとの ChaCha20 と HMAC-SHA256、メタデータのハッシュの一覧と HMAC 付きのヘッダ、ジャーナル（コミットの記録・起動時の書き直し） | 662 |
 | `servers/tpm` | TPM サーバ：TIS のドライバ、PCR の読取り、/data の単調カウンタ、封印した鍵が閉じていることの確認、遠隔証明（EK・AK、Quote、ActivateCredential、イベントログ、EK の証明書） | 498 |
@@ -483,6 +490,8 @@ SMP の試験（FR-10）：
 | CET-2 | `L_TCB_SET_CET` に未定義の旗・CPU にない機能・8 バイト境界でないシャドースタックの先頭を渡す | 合格（InvalidArgument・IllegalOperation（CET のない CPU）、root task が有効にした機能と一致） |
 | CET-3 | IBT の有効なスレッドで ENDBR64 のない位置へ間接呼出し、シャドースタックの有効なスレッドを動かす | CET のない CPU では SKIP（実機で未確認。CET のある CPU では #CP（エラーコード 3）と正常な動作を期待する） |
 | N-7 | virtio-net ドライバの強制終了（T-05 の NIC 版） | 合格（root task が DMA を止めて再起動し、ドライバはデバイスを初期化し直す。TCP は再送で回復） |
+| CON-1 | virtio-console（FR-22） | 合格（ktest がホストの端末へ `KURA-CON-PING n` の行を書き、tools/kura.py の返す `KURA-CON-PONG n` を読む。デバイスがなければドライバが FailedLookup を返すことを CON-0 で確かめる） |
+| DRV | 代わりのドライバ（`test-drivers`） | 合格（virtio-blk・virtio-net の代わりに NVMe（1b36:0010）と Intel 82574L（8086:10d3）で起動し、root task が `nvme.elf`・`e1000e.elf` を動かす。ktest の全項目・DISK-CHECK・HOST-HTTP が通る） |
 | N-8 | セグメントを両方向で 8 個に 1 個わざと落としながら、ホストのエコーサーバと 64 KiB を往復（`NET_TEST`、ktest だけの権限） | 合格（内容が一致。約 5〜6 秒、落とした 29 個を高速再送・NewReno の抜けの送り直し・再送タイマで回復、順序の乱れたセグメントを保持） |
 | N-9 | 自分のアドレスへの TCP（両端とも Kura の TCP。送るときと受けるときにそれぞれ 12 個に 1 個（自分宛てでは約 16%）を落としながら 256 KiB を一方向） | 合格（SACK の範囲を約 400 受け取り、抜けだけを約 30 回送り直す。約 2〜5 秒（TCG）。受信側のウィンドウを開く確認応答が落ちたときはゼロウィンドウの探査（間隔は最大 2 秒）で立ち直る） |
 | N-10 | MTU を越える 6,000 バイトの UDP データグラムをホストと往復（`NET_SEND_MORE`・`NET_RECV_PARTIAL`） | 合格（5 つの断片に分けて送り、slirp が断片で返したものを組み立てる） |
@@ -516,7 +525,7 @@ SMP の試験（FR-10）：
 | FR-10 | ○ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA：SRAT を読み、各コアのカーネルデータ（スケジューラの状態・コアごとの領域・スタック）をそのコアのノードに置き、Untyped をノードの境界で分けてノード番号付きで渡す。root task はサーバのメモリをそのサーバのコアのノードから取る |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | ○ | ELF のロード、フォールトの検知と再起動。ウォッチドッグ（`watchdog_ms`：計算したまま syscall をしない時間で止まったとみなす）、頼るサーバに続く再起動（`restart_with`）、再起動をまたぐ状態のページ（`state_kib`）（W-1〜W-3） |
-| FR-22 | △ | virtio-net（`servers/vnet`）と virtio-blk（`servers/vblk`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。virtio-console・NVMe・実機 NIC はない |
+| FR-22 | ○ | virtio-net（`servers/vnet`）・virtio-blk（`servers/vblk`）・virtio-console（`servers/vcon`）・NVMe（`servers/nvme`）・Intel 82574L（`servers/e1000e`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。ポリシーの `alt_pci`・`alt_image` で代わりのデバイスを指定でき、virtio-blk がなければ NVMe、virtio-net がなければ e1000e のドライバを同じ名前・同じ権限・同じ ABI で動かす（`test-drivers`：NVMe と e1000e で ktest・DISK-CHECK・HOST-HTTP がすべて通る。I-1・I-2・T-05 も e1000e で合格）。virtio-console はホストの端末と 1 行をやり取りする（CON-1）。実機での確認はしていない |
 | FR-23 | ○ | TCP/IP スタック（`servers/net`、Tsurugi で新規に実装）：Ethernet・ARP・IPv4・IPv6（近隣探索・SLAAC・拡張ヘッダ・重複アドレス検出（DAD、RFC 4862。nonce 付き、RFC 7527）：どのアドレスも DAD が済むまで使わない。リンクローカルが重複なら IPv6 を止め、SLAAC のアドレスが重複ならインタフェース ID を RFC 7217 の方式で作り直して 3 回まで試す）・DHCPv6 のクライアント（RFC 8415：ルータ広告の M フラグで Solicit・Request・Renew・Rebind により IA_NA のアドレスを得て、DAD で重複なら Decline。O フラグだけなら Information-Request。DNS サーバも得る。MLD の参加報告は送らない）・ICMP・ICMPv6・UDP・TCP・DHCP・IP の断片化と組立て（IPv4・IPv6、16 KiB まで、重なる断片は捨てる）。TCP はウィンドウスケール・タイムスタンプ・SACK（送受信）・順序の乱れたデータの保持・NewReno の輻輳制御（スロースタート・高速再送と高速回復）・RFC 6298 の RTT 推定と再送タイマ・ゼロウィンドウの探査。自分のアドレス宛ては IP 層で折り返す。ソケットは badge に結び付け、待受ポート・外への接続・UDP はポリシーで許可したものだけ。パケットフィルタは既定で全拒否。Linux 互換レイヤは AF_INET6 を扱う。NIC のマルチキュー（RSS）は試験の環境（QEMU の slirp）で使えないため未実装。ゼロコピーはドライバとスタックの間が共有 DMA メモリ、アプリとスタックの間が共有リング（ポリシーの `kind = "ring"`、1 つ 68 KiB：制御ページと受信・送信の 32 KiB ずつ。TCP のソケットの送受信バッファそのものとして使い、IPC は知らせるだけ。UDP のソケットではデータグラムの記録の列） |
 | FR-24 | △ | 改ざん検知付きの読取専用 FS（/srv/www と /srv/etc（アプリの設定、公開しない）、署名済み initrd）と、書き込める FS（/data、KuraFS：ファイル・ディレクトリ・作成・書込み・切り詰め・名前の変更・削除・fsync）。/data はブロックサーバが暗号化・改ざん検知し、操作ごとにジャーナルで原子的に書く。どのディレクトリに触れるか・書けるかは badge で決まる。シンボリックリンク（相対・絶対。途中は常に、最後の名前は lstat・O_NOFOLLOW 以外で辿り、16 回まで。辿った先も公開ディレクトリの許可を最初から確かめ直す）、モード（rwx）と所有者（uid・gid）を inode に持つ。ファイルサーバには利用者の区別がないので、所有者の欄がすべての相手に効く（読む r、書く w、ディレクトリを通る x、中に作る・消す・改名する w と x）。/tmp はメモリの上の KuraFS（2 MiB、起動ごとに空、FS_DIR_TMP を持つ相手だけ。/data との間の改名は EXDEV）。ハードリンクはない。`..` はリンクを辿る前にパスの文字の上で処理する。ファイルは最大 約 4 GiB（4,299,243,520 バイト：直接 20 ＋ 間接 1,024 ＋ 二重間接 1,024 × 1,024 ブロック、穴あきファイル可）。ディレクトリは直接と間接まで（66,816 項目）。以前の版のディスクはそのまま使える |
 | FR-25 | △ | Linux 互換レイヤ（`compat/linux`）：約 160 の syscall 番号を扱う（ファイル・ディレクトリ・TCP と UDP のソケット・sendmsg/recvmsg・epoll・poll/select・io_uring のサブセット・パイプ・socketpair（SCM_RIGHTS で記述子を渡せる）・eventfd・mmap/brk/mprotect・clone（スレッド）・fork / vfork / clone（プロセス）・execve・wait4・futex・シグナル（sigaction・sigprocmask・kill/tgkill・ハンドラとフレーム・rt_sigreturn・例外の SIGSEGV/SIGILL/SIGFPE・alarm/setitimer・pause/sigsuspend。フレームには FPU・SSE と AVX の状態を Linux と同じ XSAVE の形で保存する：カーネルは CPUID で AVX を見つけたら XCR0 = x87・SSE・AVX を有効にし、スレッドの切替えで xsave / xrstor（832 バイト）を使う）・statx・chdir/getcwd・時刻・乱数・資格情報など。symlink・readlink・lstat・chmod・fchmod・chown・lchown・fchownat・access は KuraFS のリンク・モード・所有者を使う。アプリは uid 1000 なので chown は自分の uid・gid へだけ。時刻の変更など約 10 は受け付けて無視する）。TCP のソケットはポリシーで渡された共有リングでネットワークサーバとデータを受け渡す（ゼロコピー）。対象外の syscall は ENOSYS を返して監査に記録。ptrace は提供しない。1 つの互換レイヤが複数のプロセスを扱う：fork した子は自分の VSpace を持ち、ページは書込み時の複製（COW）で共有する：互換レイヤはページごとに物理ページの記録（元の Frame と参照の数）を持ち、各プロセスには元の Frame の複製をマップする。fork は書ける私的なページを親子とも読取専用でマップし直すだけで写さず、書込みのページフォールト（と互換レイヤ自身がアプリのメモリへ書く前）にまだ共有していればそのページだけを写し、最後の 1 つなら書けるようにマップし直す。署名済み initrd のファイル（`/lib`・`/lib64`・`/bin` など。ファイルサーバが FS_OPEN の MR4 で initrd の中の位置を返す）のページは、内容ごとのキャッシュ（1,024 ページ）から全プロセスで同じ Frame を共有する（動的リンカ・libc.so の mmap と、ELF の読込みでページ全体がファイルの内容のもの。書けば COW で私的になる）。互換レイヤは子のページを Frame の複製で自分の空間の窓にマップして読み書きし、記述子の表はプロセスごとに持ち（切替えで写さない）、ハンドラ・alarm・作業ディレクトリ・brk はプロセスごとに入れ替え、パイプ・ソケット・ファイルは親子で共有する（閉じるのは最後の参照のとき。SCM_RIGHTS で運ばれている途中の記述子も参照に数えるので、送り手が送った後に閉じても受け手が受け取れる）。上限は 16 プロセス・64 スレッド・プロセスごとに 256 記述子（RLIMIT_NOFILE）・パイプと socketpair 32・epoll 32（各 64 監視）・eventfd 32・運搬中の記述子 32（`LINUX-TEST more than 64 descriptors・12 child processes・SCM_RIGHTS`）。execve は ELF の PT_INTERP の動的リンカ（`/lib`・`/lib64`、署名済み initrd から読取専用）を読み込み、auxv（AT_PHDR・AT_BASE・AT_ENTRY・AT_RANDOM など）を渡す。O_CLOEXEC の記述子を閉じ、ハンドラを既定に戻す。musl で静的リンクした nginx 1.24.0 が master と 2 つの worker で動く（`test-nginx`。nginx のために、FIOASYNC・F_SETOWN・PR_SET_DUMPABLE を受け付け、待受中のソケットへの listen（backlog の変更）・送信バッファが一杯のときの sendfile の EAGAIN・root でない uid を直した）。musl と glibc（Ubuntu 24.04 の libc.so.6）で動的リンクしたプログラムが動く（`LINUX-TEST fork・execve・dyn`） |

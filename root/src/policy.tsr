@@ -35,6 +35,11 @@ pub struct Server {
     /// 渡す PCI デバイス（"vendor:device"、16 進。0 ならなし）
     pub pci_vendor: u64
     pub pci_device: u64
+    /// 代わりのデバイス（FR-22）："vendor:device"。pci が見つからなければこちらを探し、見つかれば alt_image を動かす
+    /// （同じ名前・同じ権限のまま。ドライバの ABI は同じ）
+    pub alt_vendor: u64
+    pub alt_device: u64
+    pub alt_image: &'static []u8
     /// DMA 用のメモリ（KiB、0 ならなし。最大 256）
     pub dma_kib: u64
     /// 機械の秘密を渡す（鍵管理サーバだけ）
@@ -62,7 +67,7 @@ pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes()
 pub fn empty_server() -> Server {
     Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, core: 0,
-        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(), pci_vendor: 0, pci_device: 0, dma_kib: 0, machine_key: false, key_kib: 0, tpm: false, clock: false,
+        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(), pci_vendor: 0, pci_device: 0, alt_vendor: 0, alt_device: 0, alt_image: "".as_bytes(), dma_kib: 0, machine_key: false, key_kib: 0, tpm: false, clock: false,
         watchdog_ms: 0, state_kib: 0, restart_with: "".as_bytes(),
         caps: [empty_cap(); 24], ncaps: 0, seen: 0,
     }
@@ -260,14 +265,17 @@ pub fn parse(src: &'static []u8, out: &mut [16]Server) -> Result[usize, u64] {
                     if eq(x, "always") { s.restart_always = true } else if !eq(x, "never") { return Err(p.line) }
                 } else if eq(k, "linux_app") { s.linux_app = x }
                 else if eq(k, "restart_with") { s.restart_with = x }
-                else if eq(k, "pci") {
+                else if eq(k, "pci") || eq(k, "alt_pci") {
                     // "1af4:1000" の形だけを受け付ける
                     if x.len() != 9 || x[4] != 58 { return Err(p.line) }
                     match (hex4(&x[0..4]), hex4(&x[5..9])) {
-                        (Some(v), Some(d)) => { s.pci_vendor = v; s.pci_device = d }
+                        (Some(v), Some(d)) => {
+                            if eq(k, "pci") { s.pci_vendor = v; s.pci_device = d } else { s.alt_vendor = v; s.alt_device = d }
+                        }
                         _ => return Err(p.line)
                     }
                 }
+                else if eq(k, "alt_image") { s.alt_image = x }
                 else { return Err(p.line) }
             }
             Val.Int(x) => {
@@ -313,6 +321,8 @@ pub fn parse(src: &'static []u8, out: &mut [16]Server) -> Result[usize, u64] {
     let mut i = 0
     while i < n {
         if out[i].seen != 127 { return Err(0) }
+        // alt_pci と alt_image は組で、pci があるときだけ
+        if (out[i].alt_vendor != 0) != (out[i].alt_image.len() > 0) || (out[i].alt_vendor != 0 && out[i].pci_vendor == 0) { return Err(0) }
         i += 1
     }
     Ok(n)

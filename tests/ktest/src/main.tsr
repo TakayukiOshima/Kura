@@ -55,6 +55,8 @@ const CAP_TPM_ATTEST: u64 = server.S_POLICY_CAPS + 19
 const CAP_ATTEST: u64 = server.S_POLICY_CAPS + 20
 /// drv に頼る試験用のサーバ（restart_with = "drv"、FR-21）
 const CAP_DRVDEP: u64 = server.S_POLICY_CAPS + 21
+/// virtio-console ドライバ（servers/vcon、FR-22）
+const CAP_VCON: u64 = server.S_POLICY_CAPS + 22
 /// root task から見たブロックサーバの番号（policy.toml の順）
 const BLK_ID: u64 = 7
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
@@ -729,6 +731,7 @@ extern "C" fn _start(info: u64) -> ! {
     audit_tests()
     audit_flood_tests()
     attest_remote_wait()
+    console_tests()
 
     // T-13（NUMA）：2 ノード以上のとき、自分のメモリ（root task が配った Untyped）が自分のコアのノードにある
     let inf = server.info()
@@ -1139,6 +1142,60 @@ fn attest_tests() {
 
 /// AT-4：ホストの検証者（tools/kura.py）が TCP でエージェントに問い合わせ、Quote の署名・nonce・イベントログの再生・
 /// 期待するイメージの計測値・ActivateCredential（AK が EK と同じ TPM にある）を確かめ、結果を知らせるまで待つ（最大 180 秒）
+/// CON-1（FR-22）：virtio-console でホストの端末に 1 行書き、ホスト（tools/kura.py）の返す行を読む。
+/// デバイスがなければ（QEMU に virtio-serial がない）ドライバが FailedLookup を返すことだけを確かめる
+fn bytes_eq(a: &[]u8, b: &[]u8) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: usize = 0
+    while i < a.len() { if a[i] != b[i] { return false }; i += 1 }
+    true
+}
+
+fn console_tests() {
+    let st = sys.call(CAP_VCON, kura_abi.CON_STATUS, 0, [0; 4])
+    if st.mr(0) != kura_abi.OK || st.mr(1) == 0 {
+        let w = sys.call(CAP_VCON, kura_abi.CON_WRITE, 4, [0; 4])
+        result("CON-0", st.mr(0) == kura_abi.OK && w.mr(0) == kura_abi.E_FAILED_LOOKUP, "without a virtio-console device the driver answers FailedLookup")
+        io.puts("KTEST: CON-1 SKIP no virtio-console device\n")
+        return
+    }
+    let tag = sys.time_ns() % 1_000_000
+    let mut line: [32]u8 = [0; 32]
+    let pre = "KURA-CON-PING ".as_bytes()
+    let mut n: usize = 0
+    while n < pre.len() { line[n] = pre[n]; n += 1 }
+    let mut digits: [8]u8 = [0; 8]
+    let mut nd: usize = 0
+    let mut v = tag
+    loop { digits[nd] = (48 + v % 10) as u8; nd += 1; v /= 10; if v == 0 { break } }
+    while nd > 0 { nd -= 1; line[n] = digits[nd]; n += 1 }
+    line[n] = 10
+    n += 1
+    let k = sys.put_bytes(&line[0..n])
+    let w = sys.call(CAP_VCON, kura_abi.CON_WRITE, sys.words_for(k), [k, 0, 0, 0])
+    // 返事："KURA-CON-PONG " と同じ数字
+    let mut got: [64]u8 = [0; 64]
+    let mut gn: usize = 0
+    let t0 = sys.time_ns()
+    let mut ok = false
+    while sys.time_ns() - t0 < 5_000_000_000 && !ok {
+        let r = sys.call(CAP_VCON, kura_abi.CON_READ, 1, [(64 - gn) as u64, 0, 0, 0])
+        if r.mr(0) != kura_abi.OK { break }
+        let mut j: u64 = 0
+        while j < r.mr(1) && gn < 64 { got[gn] = sys.get_byte(j); gn += 1; j += 1 }
+        // 行が揃ったら比べる
+        if gn > 0 && got[gn - 1] == 10 {
+            let want = "KURA-CON-PONG ".as_bytes()
+            ok = gn == n && bytes_eq(&got[0..14], want) && bytes_eq(&got[14..gn], &line[14..n])
+            if !ok { break }
+        }
+        if !ok { busy_ns(10_000_000) }
+    }
+    let s2 = sys.call(CAP_VCON, kura_abi.CON_STATUS, 0, [0; 4])
+    result("CON-1", w.mr(0) == kura_abi.OK && w.mr(1) == k && ok && s2.mr(2) >= k && s2.mr(3) >= n as u64,
+           "virtio-console: wrote a line to the host terminal and read the host's answer (FR-22)")
+}
+
 fn attest_remote_wait() {
     let st = sys.call(CAP_TPM, kura_abi.TPM_STATUS, 0, [0; 4])
     if st.err() != kura_abi.OK || st.mr(1) & boot.TPM_PRESENT == 0 { return }

@@ -657,6 +657,14 @@ pub const TPM_OWNER_LOCKED: u64 = 0x1000
 /// NTP サーバ（servers/ntp、FR-26）への問い合わせ：Status → MR1 同期した回数 | 層 << 32、MR2 最後に合わせた差（符号付きの ns）、
 /// MR3 拒んだ応答の数 | 最後の往復の遅延（μs）<< 32
 pub const NTP_STATUS: u64 = 0x900
+// virtio-console のドライバ（servers/vcon、FR-22）：ホストの文字の端末（QEMU の virtconsole、ポート 0）との読み書き。
+//   Write  MR0 長さ（最大 928）、バイト列は MR4 以降 → MR1 送った長さ（デバイスが受け取るまで待つ）
+//   Read   MR0 最大長 → MR1 長さ、バイト列は MR4 以降（届いていなければ 0。待たない）
+//   Status → MR1 デバイスがあれば 1、MR2 送ったバイト数の合計、MR3 受け取ったバイト数の合計
+// デバイスがなければ Write・Read は FailedLookup
+pub const CON_WRITE: u64 = 0xB00
+pub const CON_READ: u64 = 0xB01
+pub const CON_STATUS: u64 = 0xB02
 pub const ROOT_EXIT: u64 = 0x600
 /// root task への問い合わせ：サーバ MR0 の再起動の回数。MR1 = 全部、MR2 = そのうちウォッチドッグによるもの、
 /// MR3 = そのうち頼るサーバの再起動に続けたもの（restart_with、FR-21）

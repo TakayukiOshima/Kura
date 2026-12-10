@@ -229,6 +229,15 @@ pub fn wait(ntfn: u64) -> (u64, u64) {
     (r.rax, r.rdi)
 }
 
+/// Notification を最大 timeout_ns だけ待つ：戻り値は (エラー（時間切れは E_TIMEOUT）, 受け取ったビット（エラーなら 0）)
+pub fn wait_timeout(ntfn: u64, timeout_ns: u64) -> (u64, u64) {
+    let mut r = Regs.new(kura_abi.SYS_RECV, ntfn, 0)
+    r.r13 = timeout_ns
+    syscall(&mut r)
+    // 時間切れでは rdi は渡した cptr のまま
+    (r.rax, if r.rax == kura_abi.OK { r.rdi } else { 0 })
+}
+
 pub fn yield_now() {
     let mut r = Regs.new(kura_abi.SYS_YIELD, 0, 0)
     syscall(&mut r)
