@@ -522,7 +522,7 @@ SMP の試験（FR-10）：
 | FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成する（パケットは DMA 用メモリの共有、ソケットのデータは `kind = "ring"` の共有リング） |
 | FR-08 | ○ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI / MSI-X 用ベクタ 0x30〜0xEF）。virtio-net の MSI-X で使っている |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
-| FR-10 | ○ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA：SRAT を読み、各コアのカーネルデータ（スケジューラの状態・コアごとの領域・スタック）をそのコアのノードに置き、Untyped をノードの境界で分けてノード番号付きで渡す。root task はサーバのメモリをそのサーバのコアのノードから取る |
+| FR-10 | ○ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック（チケットロック。コアごとに取った回数・待ち・保持の時間を数える。カーネルのオブジェクトに触れない時刻の読取りの syscall はロックを取らない、PR-10）、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA：SRAT を読み、各コアのカーネルデータ（スケジューラの状態・コアごとの領域・スタック）をそのコアのノードに置き、Untyped をノードの境界で分けてノード番号付きで渡す。root task はサーバのメモリをそのサーバのコアのノードから取る |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | ○ | ELF のロード、フォールトの検知と再起動。ウォッチドッグ（`watchdog_ms`：計算したまま syscall をしない時間で止まったとみなす）、頼るサーバに続く再起動（`restart_with`）、再起動をまたぐ状態のページ（`state_kib`）（W-1〜W-3） |
 | FR-22 | ○ | virtio-net（`servers/vnet`）・virtio-blk（`servers/vblk`）・virtio-console（`servers/vcon`）・NVMe（`servers/nvme`）・Intel 82574L（`servers/e1000e`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。ポリシーの `alt_pci`・`alt_image` で代わりのデバイスを指定でき、virtio-blk がなければ NVMe、virtio-net がなければ e1000e のドライバを同じ名前・同じ権限・同じ ABI で動かす（`test-drivers`：NVMe と e1000e で ktest・DISK-CHECK・HOST-HTTP がすべて通る。I-1・I-2・T-05 も e1000e で合格）。virtio-console はホストの端末と 1 行をやり取りする（CON-1）。実機での確認はしていない |
@@ -578,7 +578,13 @@ GitHub Actions のランナー（KVM。ランナー自体が仮想マシンな�
   GitHub Actions では両者はほぼ同じで、遅延はスケジューリングではなくカーネルの経路（割込みの終了の通知（EOI）・他のコアへの IPI・タイマの設定がそれぞれ入れ子の仮想化で VM exit になる）にかかっている。中央値がランナーによって 0.8 µs と 17 µs に分かれるのも、ランナーの仮想化の支援（APICv など）の違いと考えられる。実機で確かめる必要がある。
 - PR-09 の測り方：RAM（使えるメモリとローダのデータ）から、Untyped（とそこから作った Untyped）の空いている部分を引いたものを使用量とする。ktest の開始時に測り、root task が出すサーバごとの使用量から、アプリと試験用のサーバ（Linux 互換レイヤ・httpd・drv・ktest）の分を引く。
   内訳はローダのデータ（カーネルの像・ページテーブル・initrd）6.8〜14.8 MiB（OVMF の版で変わる）、必須のサービス 5.1 MiB、root task と共有のメモリ 5.8 MiB。
-- PR-05〜PR-07・PR-10（HTTP のスループットと遅延、25GbE、スケーラビリティ）は、Linux との比較や実機の NIC が要るため未評価。
+- PR-05〜PR-07（HTTP のスループットと遅延、25GbE）は、Linux との比較や実機の NIC が要るため未評価。
+- PR-10（スケーラビリティ）：ktest がビッグカーネルロックの統計を測る（`KTEST: PERF PR-10`、`PERF: PR-10`）。
+  時刻の読取り（ロックを取らない）と yield（ロックを取る）を 1 コアと ktest 以外の全コアで同時に繰り返し、1 秒あたりの回数の伸びを比べる。
+  測った結果からロックを細分化したのは、最も多く呼ばれる時刻の読取り（ドライバの待ち・`busy_ns`）の syscall だけ。
+  これをロックの外に出した（呼んだスレッドの context だけを書き、要求の IPI はユーザへ戻った直後に入口で処理する。`verify/tla/KuraSmpSync.tla` で検査）。
+  TCG・3 コアでは、時刻の読取りは x2.6、yield は x2.4 だった。読取り 1 万 5 千回の間にロックを取ったのは割込みの 726 回だけ。
+  IPC など他の syscall はビッグカーネルロックのまま。Linux との比較は未評価。
 
 ## 詳細設計書との違い
 
@@ -616,7 +622,7 @@ GitHub Actions のランナー（KVM。ランナー自体が仮想マシンな�
 
 ## 今後の作業
 
-性能測定に応じたロックの細分化（PR-10）、ノードをまたぐスレッドの移動に合わせたメモリの移動、IOMMU の AMD-Vi・x2APIC の割込みの再マップ、
+ロックのさらなる細分化（PR-10：IPC・割込みの経路をオブジェクトごとのロックへ）、ノードをまたぐスレッドの移動に合わせたメモリの移動、IOMMU の AMD-Vi・x2APIC の割込みの再マップ、
 Secure Boot の PK の入れ替えと shim（Microsoft の UEFI CA との共存）、NIC のマルチキュー（RSS）、
 Linux 互換（/data のファイルの mmap のページの共有（今は署名済み initrd のファイルだけを共有する）、AVX-512 の状態（XSAVE の領域が TCB に収まらないため有効にしていない））、Isabelle/HOL・Coq による証明、実機（入れ子でない仮想化を含む）での性能測定と、システムコール・IPC の経路の短縮（PR-01〜PR-03 は GitHub Actions の KVM で未達）。
 

@@ -652,6 +652,7 @@ extern "C" fn _start(info: u64) -> ! {
     perf_tests(ep3, cyc)
 
     smp_tests()
+    lock_tests()
 
     // T-12：Linux の実行ファイル（静的、libc なし）が互換レイヤの上で試験に合格して終了する（最大 120 秒待つ）
     let tl = sys.time_ns()
@@ -2838,6 +2839,150 @@ fn smp_tests() {
         f += 1
     }
     result("S-6", w0 > 0 && ev == kura_abi.OK && er == kura_abi.OK && clean, "destroying a thread running on another core (eviction) leaves no stale writes")
+}
+
+// ---------------- ロックの細分化（PR-10） ----------------
+
+/// PR-10 の負荷：page+16 が 0 でない間、page+24 の種類の syscall を繰り返して page に回数を数える（0：時刻（ロックなし）、1：yield（ロックあり））
+extern "C" fn lock_worker(page: u64, _unused: u64) {
+    loop {
+        if rd(page + 16) != 0 {
+            if rd(page + 24) == 0 { let _ = sys.time_ns() } else { sys.yield_now() }
+            wr(page, rd(page) + 1)
+        }
+    }
+}
+
+const LOCK_BASE: u64 = 0x0000_6600_0000_0000
+const LOCK_PHASE_NS: u64 = 200_000_000
+
+/// 1 つの測定：先頭の active 個のスレッドに mode の syscall を LOCK_PHASE_NS だけ繰り返させる →
+/// （回数, 経過 ns, その間にそれらのコアでロックを取った回数, 待ったサイクル, ロックなしの syscall の数）
+fn lock_phase(cores_of: &[8]u64, n: u64, active: u64, mode: u64) -> [5]u64 {
+    let mut k: u64 = 0
+    while k < n { wr(LOCK_BASE + k * 0x1000 + 24, mode); k += 1 }
+    let mut c0: [8]u64 = [0; 8]
+    let mut s0: [8][7]u64 = [[0; 7]; 8]
+    k = 0
+    while k < active { c0[k as usize] = rd(LOCK_BASE + k * 0x1000); s0[k as usize] = sys.lock_stats(cores_of[k as usize]); k += 1 }
+    let t0 = sys.time_ns()
+    k = 0
+    while k < active { wr(LOCK_BASE + k * 0x1000 + 16, 1); k += 1 }
+    busy_ns(LOCK_PHASE_NS)
+    k = 0
+    while k < active { wr(LOCK_BASE + k * 0x1000 + 16, 0); k += 1 }
+    let dt = sys.time_ns() - t0
+    // 止まるのを待つ（最後の 1 回の syscall）
+    busy_ns(2_000_000)
+    let mut out: [5]u64 = [0, dt, 0, 0, 0]
+    k = 0
+    while k < active {
+        let s1 = sys.lock_stats(cores_of[k as usize])
+        let s = s0[k as usize]
+        out[0] += rd(LOCK_BASE + k * 0x1000) - c0[k as usize]
+        out[2] += s1[0] - s[0]
+        out[3] += s1[2] - s[2]
+        out[4] += s1[5] - s[5]
+        k += 1
+    }
+    out
+}
+
+fn rate(calls: u64, ns: u64) -> u64 { if ns == 0 { 0 } else { calls * 1000 / (ns / 1_000_000 + 1) } }
+
+/// PR-10：ロックの細分化の測定。時刻の読取り（ロックを取らない syscall）と yield（ビッグカーネルロックを取る syscall）を、
+/// 1 つのコアと、ktest 以外のすべてのコア（最大 7）で同時に繰り返し、1 秒あたりの回数の伸び方とロックの統計を比べる
+fn lock_tests() {
+    let cores = server.info().cores
+    let me = server.info().core
+    if cores < 2 {
+        io.puts("KTEST: PR-10 SKIP only one core is online\n")
+        return
+    }
+    let mut cores_of: [8]u64 = [0; 8]
+    let mut n: u64 = 0
+    let mut c: u64 = 0
+    while c < cores && n < 7 {
+        if c != me {
+            cores_of[n as usize] = c
+            page(LOCK_BASE + n * 0x1000)
+            n += 1
+        }
+        c += 1
+    }
+    let mut tcbs: [8]u64 = [0; 8]
+    let mut k: u64 = 0
+    while k < n { tcbs[k as usize] = start_on(UT, cores_of[k as usize], fnaddr2(lock_worker), LOCK_BASE + k * 0x1000, 0, 20 + k); k += 1 }
+    busy_ns(20_000_000)
+    let t1 = lock_phase(&cores_of, n, 1, 0)
+    let tn = lock_phase(&cores_of, n, n, 0)
+    let y1 = lock_phase(&cores_of, n, 1, 1)
+    let yn = lock_phase(&cores_of, n, n, 1)
+    k = 0
+    while k < n { inv.tcb_suspend(tcbs[k as usize]); k += 1 }
+    let r_t1 = rate(t1[0], t1[1])
+    let r_tn = rate(tn[0], tn[1])
+    let r_y1 = rate(y1[0], y1[1])
+    let r_yn = rate(yn[0], yn[1])
+    io.puts("KTEST: PERF PR-10 time syscall (no kernel lock): 1 core ")
+    io.dec(r_t1)
+    io.puts("/s, ")
+    io.dec(n)
+    io.puts(" cores ")
+    io.dec(r_tn)
+    io.puts("/s (x")
+    io.dec(if r_t1 == 0 { 0 } else { r_tn * 100 / r_t1 })
+    io.puts("/100); lock taken ")
+    io.dec(tn[2])
+    io.puts(" times for ")
+    io.dec(tn[0])
+    io.puts(" calls\n")
+    io.puts("KTEST: PERF PR-10 yield (big kernel lock): 1 core ")
+    io.dec(r_y1)
+    io.puts("/s, ")
+    io.dec(n)
+    io.puts(" cores ")
+    io.dec(r_yn)
+    io.puts("/s (x")
+    io.dec(if r_y1 == 0 { 0 } else { r_yn * 100 / r_y1 })
+    io.puts("/100); average lock wait ")
+    io.dec(if yn[2] == 0 { 0 } else { yn[3] / yn[2] })
+    io.puts(" cycles\n")
+    // 起動からのロックの統計（コアごと）
+    let mut acq: u64 = 0
+    let mut cont: u64 = 0
+    let mut wait: u64 = 0
+    let mut hold: u64 = 0
+    let mut mx: u64 = 0
+    let mut fast: u64 = 0
+    c = 0
+    while c < cores {
+        let s = sys.lock_stats(c)
+        acq += s[0]
+        cont += s[1]
+        wait += s[2]
+        hold += s[3]
+        if s[4] > mx { mx = s[4] }
+        fast += s[5]
+        c += 1
+    }
+    io.puts("KTEST: PERF PR-10 big kernel lock since boot: ")
+    io.dec(acq)
+    io.puts(" acquisitions (")
+    io.dec(if acq == 0 { 0 } else { cont * 1000 / acq })
+    io.puts("/1000 contended), average hold ")
+    io.dec(if acq == 0 { 0 } else { hold / acq })
+    io.puts(" cycles, average wait when contended ")
+    io.dec(if cont == 0 { 0 } else { wait / cont })
+    io.puts(" cycles, max wait ")
+    io.dec(mx)
+    io.puts(" cycles; ")
+    io.dec(fast)
+    io.puts(" syscalls without the lock\n")
+    // 時刻の読取りはロックを取らない：回数はロックなしの数に入り、その間のロックは割込み（タイマ・予算の補充）などの分だけ
+    // （TCG では読取り 1 回が遅く、割込みの分が回数の数 % になる）。yield は 1 回ごとにロックを取る
+    result("PR-10", tn[0] > 0 && tn[4] >= tn[0] && tn[2] * 4 <= tn[0] && y1[0] > 0 && yn[2] >= yn[0] && tn[2] * 4 <= yn[2],
+           "time reads do not take the big kernel lock (counted as lockless; the lock is taken only for interrupts); yield takes it on every call")
 }
 
 // ---------------- 性能の測定（PR-01〜PR-03） ----------------

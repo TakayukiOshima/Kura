@@ -16,14 +16,14 @@ static mut SETS: u64 = 0
 
 /// 起動からの時間 boot_ns のときの実時間（ナノ秒、UNIX 時刻）。未設定なら 0
 pub fn realtime(boot_ns: u64) -> u64 {
-    // SAFETY: ビッグカーネルロックの内側で書かれ、u64 の読込みは分かれない
-    let o = unsafe { OFFSET }
+    // SAFETY: ビッグカーネルロックの内側でアトミックに書かれる。ロックなしの syscall（PR-10）からも読むのでアトミックに読む
+    let o = unsafe { std.intrinsics.atomic_load[u64, 2](&OFFSET as *const u64) }
     if o == 0 { 0 } else { o + boot_ns }
 }
 
 pub fn source() -> u64 {
     // SAFETY: 同上
-    unsafe { SOURCE }
+    unsafe { std.intrinsics.atomic_load[u64, 2](&SOURCE as *const u64) }
 }
 
 pub fn sets() -> u64 {
@@ -39,8 +39,8 @@ pub fn set(unix_ns: u64, at_ns: u64, now_ns: u64) -> Result[i64, u64] {
     let before = realtime(now_ns)
     // SAFETY: ビッグカーネルロックの内側
     unsafe {
-        OFFSET = unix_ns - at_ns
-        SOURCE = kura_abi.CLOCK_SRC_SET
+        std.intrinsics.atomic_store[u64, 1](&OFFSET as *const u64 as *mut u64, unix_ns - at_ns)
+        std.intrinsics.atomic_store[u64, 1](&SOURCE as *const u64 as *mut u64, kura_abi.CLOCK_SRC_SET)
         SETS += 1
     }
     let after = realtime(now_ns)

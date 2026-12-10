@@ -1,7 +1,9 @@
 //! マルチコア（基本設計書 6.3、FR-10）の基盤：コア番号、ビッグカーネルロック、コア間の要求（IPI）。
 //!
-//! カーネル内の排他はカーネル全体で1つのロックで行う。カーネルに入ったら（syscall・ユーザ空間での割込み・アイドル中の割込み）
+//! カーネルのオブジェクトの排他はカーネル全体で1つのロックで行う。カーネルに入ったら（syscall・ユーザ空間での割込み・アイドル中の割込み）
 //! ロックを取り、ユーザへ戻る直前とアイドルで待つ間だけ放す。
+//! ロックはチケットロック（取りに来た順に渡す。待ち続けるコアが出ない）で、コアごとに取った回数・待った回数・待ち時間・保持時間を数える（PR-10）。
+//! カーネルのオブジェクトに触れない syscall（時刻の読取り）は、ロックを取らない経路で処理する（syscall.tsr の fast_syscall）。
 //!
 //! 他のコアに「TLB を消す」「いま動かしているスレッドから離れる」ことを頼むときは、要求のビットを立てて IPI を送り、
 //! 相手が処理し終えるまで待つ。相手がロック待ちで回っている間も要求を処理するため（service）、ロックを持ったまま待っても行き詰まらない。
@@ -33,7 +35,12 @@ pub static mut CUR_VS: [64]u64 = [0; 64]
 /// カーネルの最上位ページテーブル
 pub static mut KERNEL_CR3: u64 = 0
 
-static mut BKL: u64 = 0
+/// チケットロック：NEXT は次に渡す番号、OWNER はいまロックを持つ番号（NEXT == OWNER なら空き）
+static mut BKL_NEXT: u64 = 0
+static mut BKL_OWNER: u64 = 0
+/// ロックの統計（PR-10、コアごと。自分のコアの欄だけを書く）：0 取った回数 1 待たされた回数 2 待ったサイクル 3 最大の待ち
+/// 4 持っていたサイクル 5 ロックを取らずに処理した syscall の数 6 取った時刻（保持時間を測るため）
+static mut LSTAT: [64][8]u64 = [[0; 8]; 64]
 static mut REQ: [64]u64 = [0; 64]
 static mut KICK: [64]u64 = [0; 64]
 /// 退避先の context（スレッドから離れた直後の入口が、レジスタをここへ書く）
@@ -51,33 +58,83 @@ pub fn this_core() -> u64 {
     unsafe { asm("movq %gs:4128, $0", "=r") }
 }
 
-fn bkl() -> *mut u64 {
+fn bkl_next() -> *mut u64 {
     // SAFETY: アドレスを取るだけ
-    unsafe { &BKL as *const u64 as *mut u64 }
+    unsafe { &BKL_NEXT as *const u64 as *mut u64 }
+}
+fn bkl_owner() -> *mut u64 {
+    // SAFETY: アドレスを取るだけ
+    unsafe { &BKL_OWNER as *const u64 as *mut u64 }
+}
+fn lstat(c: u64) -> *mut [8]u64 {
+    // SAFETY: c < 64。各コアは自分の欄だけを書く
+    unsafe { &LSTAT[(c & 63) as usize] as *const [8]u64 as *mut [8]u64 }
 }
 fn req(c: u64) -> *mut u64 {
     // SAFETY: c < 64
     unsafe { &REQ[(c & 63) as usize] as *const u64 as *mut u64 }
 }
 
-/// ビッグカーネルロックを取る。待つ間も自分への同期の要求を処理する
+/// ビッグカーネルロックを取る（チケットロック）。待つ間も自分への同期の要求を処理する
 pub fn lock() {
     if !active() { return }
-    loop {
-        // SAFETY: BKL はアトミック命令でのみ読み書きする
-        if unsafe { intrinsics.atomic_swap[u64, 2](bkl(), 1) } == 0 { return }
+    // SAFETY: BKL_NEXT・BKL_OWNER はアトミック命令でのみ読み書きする
+    let my = unsafe { intrinsics.atomic_fetch_add[u64, 3](bkl_next(), 1) }
+    let mut waited: u64 = 0
+    // SAFETY: 同上
+    if unsafe { intrinsics.atomic_load[u64, 2](bkl_owner() as *const u64) } != my {
+        let t0 = cpu.rdtsc()
         // SAFETY: 同上
-        while unsafe { intrinsics.atomic_load[u64, 0](bkl() as *const u64) } != 0 {
+        while unsafe { intrinsics.atomic_load[u64, 2](bkl_owner() as *const u64) } != my {
             service()
             cpu.pause()
         }
+        waited = cpu.rdtsc() - t0
+        if waited == 0 { waited = 1 }
+    }
+    let now = cpu.rdtsc()
+    // SAFETY: 自分のコアの欄（ロックを持っているので他のコアは読み書きしない）
+    unsafe {
+        let st = &mut *lstat(this_core())
+        st[0] += 1
+        if waited != 0 {
+            st[1] += 1
+            st[2] += waited
+            if waited > st[3] { st[3] = waited }
+        }
+        st[6] = now
     }
 }
 
 pub fn unlock() {
     if !active() { return }
     // SAFETY: 同上
-    unsafe { intrinsics.atomic_store[u64, 1](bkl(), 0) }
+    unsafe {
+        let st = &mut *lstat(this_core())
+        let now = cpu.rdtsc()
+        if now > st[6] { st[4] += now - st[6] }
+        // 持っていないロックを放すのは不変条件の破れ（チケットの順番が狂う）
+        if intrinsics.atomic_load[u64, 2](bkl_next() as *const u64) == intrinsics.atomic_load[u64, 2](bkl_owner() as *const u64) {
+            panic("unlock of the big kernel lock while it is free")
+        }
+        // ロックを持つコアだけが OWNER を進める
+        let o = intrinsics.atomic_load[u64, 0](bkl_owner() as *const u64)
+        intrinsics.atomic_store[u64, 1](bkl_owner(), o + 1)
+    }
+}
+
+/// ロックを取らずに処理した syscall を数える（このコアの欄）
+pub fn count_lockless() {
+    // SAFETY: 自分のコアの欄だけを書く
+    unsafe { (*lstat(this_core()))[5] += 1 }
+}
+
+/// ロックの統計（PR-10）：コア c の（取った回数, 待たされた回数, 待ったサイクル, 最大の待ち, 持っていたサイクル, ロックなしの syscall）。
+/// 他のコアの欄は進んでいる途中の値を読むことがある（測定用）
+pub fn lock_stats(c: u64) -> [6]u64 {
+    // SAFETY: 読むだけ（u64 の読込みは分かれない）
+    let st = unsafe { &*lstat(c) }
+    [st[0], st[1], st[2], st[3], st[4], st[5]]
 }
 
 /// 自分への同期の要求を処理する（ロックを持たずに行えることだけ）
