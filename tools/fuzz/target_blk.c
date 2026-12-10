@@ -11,7 +11,7 @@
  *   - 再起動の後は、確定を知らされた版か、それより新しい（確定の返事の前に電源が切れた）版。知らされた版より古くはならない
  *   - トランザクション（TxBegin〜TxCommit）は、電源断の後、全部が新しいか全部が古いか（途中で確定する大きさのものは除く）
  *   - ディスクの書換え・差戻し・I/O の失敗を起こしていなければ、読み書き・確定・マウントは失敗しない。完全性の誤りも出ない
- *   - TPM があれば、ディスク全体を古い写しに戻しても、古い版は読めない（拒否されるのはよい）
+ *   - TPM があれば、ディスク全体を古い写しに戻しても、古い版は読めない（拒否されるのはよい）。空のディスクに戻しても作り直さない
  *
  * 入力の形（先頭のバイト op の下位 4 ビットが種類）
  *   0  書く：論理ブロック（2 バイト）、数 = (op >> 4) % 4 + 1
@@ -53,6 +53,7 @@ typedef struct {
     uint64_t tpm, tpm_fresh;
     int no_tpm;
     int io_fail_seen, tampered, restored;
+    int format_cut;            /* ディスクを作る最後（カウンタを進めた直後のヘッダの書込み）で電源が切れた：作り直せない（断るのはよい） */
     LState l[NL];
     uint32_t ver;
     uint16_t vtx[MAXV];        /* 版 → トランザクションの番号（0 は単独の書込み） */
@@ -82,7 +83,7 @@ static void die(const char *why, uint64_t a, uint64_t b) {
     abort();
 }
 
-static int lax(void) { return M->io_fail_seen || M->tampered || M->restored; }
+static int lax(void) { return M->io_fail_seen || M->tampered || M->restored || M->format_cut; }
 
 void target_init(ServerInfo *inf) {
     M = mmap(NULL, sizeof *M, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -101,7 +102,7 @@ void target_run_begin(void) {
     M->all_touched = 0;
     M->have_snap = 0;
     M->tpm = 0; M->tpm_fresh = 1; M->no_tpm = 0;
-    M->io_fail_seen = M->tampered = M->restored = 0;
+    M->io_fail_seen = M->tampered = M->restored = M->format_cut = 0;
     memset(M->l, 0, sizeof M->l);
     M->ver = 0; M->ntx = 0; M->txn = 0; M->tx_blocks = 0; M->nstaged = 0;
     memset(M->txs, 0, sizeof M->txs);
@@ -203,6 +204,12 @@ static void power_cut(void) {
         for (uint32_t j = 0; j < nk; j++) if (kept[j] == unf[i].b) newer_kept = 1;
         if (((cut_mask >> i) & 1) && !newer_kept) memcpy(M->disk + (uint64_t)unf[i].b * 4096, unf[i].before, 4096);
         else if (nk < 64) kept[nk++] = unf[i].b;
+    }
+    /* ヘッダ（物理ブロック 0）が空のままカウンタだけ進んだ：ブロックサーバは消されたディスクと区別できず、作り直さない */
+    if (!M->tpm_fresh && !M->no_tpm) {
+        int blank = 1;
+        for (int i = 0; i < 4096; i++) if (M->disk[i]) { blank = 0; break; }
+        if (blank) M->format_cut = 1;
     }
     /* モデル：この起動の状態を捨てる。確定を知らされていない書込みは候補として残る */
     for (uint32_t l = 0; l < NL; l++) {

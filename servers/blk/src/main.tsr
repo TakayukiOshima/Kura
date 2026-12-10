@@ -90,6 +90,7 @@ static mut CRASH_AFTER_JOURNAL: bool = false
 static mut TPM_ON: bool = false
 static mut TCNT: u64 = 0
 static mut DCNT: u64 = 0
+static mut TPM_FRESH: bool = false
 static mut ROLLBACK: bool = false
 
 // SAFETY（この節）：ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
@@ -305,14 +306,25 @@ fn tpm_advance() -> Option[u64] {
     Some(r.mr(1))
 }
 
-/// 起動時：TPM のカウンタを読み、まだ一度も進めていなければ進めて始めの値を決める
+/// まだ一度も進めていないカウンタを進めて、始めの値を決める
+fn tpm_start() -> bool {
+    // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+    unsafe {
+        if !TPM_ON || !TPM_FRESH { return true }
+        match tpm_advance() {
+            Some(x) => { TPM_FRESH = false; TCNT = x; DCNT = x; true }
+            None => { io.puts("blk: TPM counter cannot be started\n"); false }
+        }
+    }
+}
+
+/// 起動時：TPM のカウンタを読む
 fn tpm_open() {
     match tpm_counter() {
-        Some((v, fresh)) => {
-            let t = if fresh { match tpm_advance() { Some(x) => x, None => { io.puts("blk: TPM counter cannot be started\n"); return } } } else { v }
-            // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
-            unsafe { TPM_ON = true; TCNT = t; DCNT = t }
-        }
+        // まだ一度も進めていない（fresh）なら、進めるのは tpm_start で：空のディスクを作るときは、作り終える直前まで進めない
+        // （作る途中の電源断の後も fresh のままなので作り直せる。進めた後の空のディスクは消された・差し戻されたもの）
+        // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
+        Some((v, fresh)) => unsafe { TPM_ON = true; TPM_FRESH = fresh; TCNT = v; DCNT = v }
         None => io.puts("blk: no TPM counter; rollback of the whole disk is not detected\n")
     }
 }
@@ -673,6 +685,8 @@ fn format() -> bool {
         NJ = 0
         jheader(0, 0, &mut WORK)
         if !pwrite(J_START, &WORK) { return false }
+        if !pflush() { return false }
+        if !tpm_start() { return false }
         header_block(&mut WORK)
         if !pwrite(0, &WORK) { return false }
     }
@@ -746,7 +760,13 @@ fn mount() -> bool {
         let mut blank = true
         let mut z: usize = 0
         while z < 4096 { if WORK[z] != 0 { blank = false }; z += 1 }
-        if blank {
+        if blank && TPM_ON && !TPM_FRESH {
+            // TPM のカウンタはこのディスクを作るときに進めた。空になったのは消された（全体を作る前の写しに差し戻された）
+            // ため：作り直すと、確定を知らせたデータを黙って失い、差戻しの検知もすり抜ける（covfuzz で見つけた）
+            integrity_error(0, "the disk is blank but the TPM disk counter is already in use (the disk was erased or rolled back); refusing to format it")
+            ROLLBACK = true
+            return false
+        } else if blank {
             if !format() { return false }
         } else if le64(&WORK, 0) != MAGIC || le64(&WORK, 16) != p {
             integrity_error(0, "the disk header is not a Kura block device header for this disk size (damaged or modified); refusing to format it")
@@ -761,6 +781,8 @@ fn mount() -> bool {
         }
     }
     // ジャーナルを先に書き直す（ヘッダや一覧も新しくなりうる）
+    // 作ってあるディスクを、まだ進めていないカウンタで開く（TPM を新しくした）：進めると合わず、差戻しとして断る
+    if !tpm_start() { return false }
     if !recover() { io.puts("blk: journal recovery failed; refusing to serve\n"); return false }
     // SAFETY: ブロックサーバは単一スレッドで、static mut を同時に触る者はいない
     unsafe {
