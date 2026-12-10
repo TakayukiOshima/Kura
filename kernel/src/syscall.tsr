@@ -211,12 +211,15 @@ pub extern "C" fn kura_syscall() {
             t.ctx[ipc.RAX] = kura_abi.OK
         }
         kura_abi.SYS_DEBUG_STATS => {
-            // 性能要件の測定値（デバッグ用）。RDI = 0：メモリ（PR-09）、1：割込みの遅延（PR-04、サイクル）、2：割込みの遅延の最大、3：Untyped の使用量
+            // 性能要件の測定値（デバッグ用）。RDI = 0：メモリ（PR-09）、1：割込みの遅延（PR-04、サイクル）、2：割込みの遅延の最大、3：Untyped の使用量、4・5：1・2 のうち待たされる理由がなかったもの
             // SAFETY: 起動時に一度だけ書かれる
             if unsafe { DEBUG_SYSCALLS } {
                 let (a, b, c, d) = match t.ctx[ipc.RDI] {
                     0 => stats.memory()
-                    1 => { let (n, p50, p99, p999, _) = stats.irq_latency(); (n, p50, p99, p999) }
+                    1 => { let (n, p50, p99, p999, _) = stats.irq_latency(0); (n, p50, p99, p999) }
+                    2 => { let (n, _, _, _, mx) = stats.irq_latency(0); (n, mx, 0, 0) }
+                    4 => { let (n, p50, p99, p999, _) = stats.irq_latency(1); (n, p50, p99, p999) }
+                    5 => { let (n, _, _, _, mx) = stats.irq_latency(1); (n, mx, 0, 0) }
                     // 3：RSI の Untyped（とそこから作ったもの）の（大きさ、使っている量）
                     3 => match cspace.lookup(&t.cspace_root.cap, t.ctx[ipc.RSI]) {
                         Ok(sl) => if cte(sl).cap.typ() == kura_abi.OBJ_UNTYPED && !untyped.is_device(&cte(sl).cap) {
@@ -226,7 +229,7 @@ pub extern "C" fn kura_syscall() {
                         } else { (0, 0, 0, 0) }
                         Err(_) => (0, 0, 0, 0)
                     }
-                    _ => { let (n, _, _, _, mx) = stats.irq_latency(); (n, mx, 0, 0) }
+                    _ => (0, 0, 0, 0)
                 }
                 t.ctx[ipc.RDX] = a
                 t.ctx[ipc.R8] = b
@@ -323,7 +326,19 @@ fn device_irq(v: u64, now: u64, at: u64) {
     let (n, b) = unsafe { (cnode.IRQ_NTFN[(v & 255) as usize], cnode.IRQ_BADGE[(v & 255) as usize]) }
     if n == 0 { return }
     let w = ipc.signal_woken(n, b, now)
-    if w != 0 && tcb(w).irq_stamp == 0 { tcb(w).irq_stamp = at }
+    if w != 0 && tcb(w).irq_stamp == 0 {
+        // 待たされる理由がないか：起きたドライバがそのコアで最も優先度が高く（動いているスレッドより高く、実行可能キューでも先頭）、予算があって実行可能キューに入ったこと。印は時刻の最下位ビットに付ける（1 サイクルの誤差）
+        let r = tcb(w)
+        let c = sched.core(r.affinity as u64)
+        // 同じ優先度のスレッドが動いていれば横取りしない（その予算が尽きるか待つまで待つ）。同じ優先度のキューでは先頭でないと待つ
+        let cur_hi = c.current != 0 && c.current != w && tcb(c.current).state == kura_abi.TS_READY && tcb(c.current).priority >= r.priority
+        let q_hi = match sched.highest_priority(r.affinity as u64) {
+            Some(p) => p > r.priority as u64 || (p == r.priority as u64 && c.ready_head[p as usize] != w)
+            None => false
+        }
+        let direct = r.in_ready != 0 && !cur_hi && !q_hi
+        r.irq_stamp = (at | 2) & !1 | (if direct { 1 } else { 0 })
+    }
 }
 
 /// ユーザ空間で起きた割込み・例外
@@ -530,7 +545,8 @@ extern "C" fn kura_prepare_return() -> u64 {
         let n2 = cpu.rdtsc()
         if t.irq_stamp != 0 {
             // デバイス割込みで起きたスレッドへ戻る：割込みからの遅延を数える（PR-04）
-            if n2 > t.irq_stamp { stats.record_irq_latency(n2 - t.irq_stamp) }
+            let at = t.irq_stamp & !1
+            if n2 > at { stats.record_irq_latency(n2 - at, t.irq_stamp & 1 != 0) }
             t.irq_stamp = 0
         }
         apic.set_deadline(ci, sched.next_deadline(ci, n2))

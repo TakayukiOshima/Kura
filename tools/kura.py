@@ -1040,6 +1040,12 @@ def perf_report(out):
              round(p999 / mhz, 1), "us", 10)
     else:
         line("PR-04", "interrupt latency p99.9", None, "us", 10)
+    # 参考：ドライバがそのコアで最も優先度が高く予算もあった割込みだけ（優先度の高いスレッド・予算切れを待った分を除く、カーネルの経路）
+    m = re.search(r"PR-04 of which the driver was the highest priority on its core: (\d+) interrupts, median (\d+) cycles, p99 (\d+), p99\.9 (\d+), max (\d+)", out)
+    if m and mhz:
+        n, p50, p99, p999, mx = (int(x) for x in m.groups())
+        line("PR-04", "(reference) the same when the driver was the highest priority on its core, p99.9 over %d interrupts (median %.1f, p99 %.1f, max %.1f us)" % (n, p50 / mhz, p99 / mhz, mx / mhz),
+             round(p999 / mhz, 1), "us", 10)
     # PR-09：アイドル時のメモリ使用量（カーネルと必須のサービス）。全体の使用量から、アプリと試験用のサーバ
     # （root task が出すサーバごとの使用量）を引く
     m = re.search(r"PR-09 memory in use at ktest start: (\d+) KiB of (\d+) KiB RAM \(boot loader data incl\. kernel image and page tables (\d+) KiB, of which initrd (\d+) KiB\)", out)
