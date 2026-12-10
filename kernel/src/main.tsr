@@ -119,6 +119,8 @@ extern "C" fn kura_main(handoff: u64) {
         }
         None => console.puts("kura: key memory: no 2 MiB of free memory; no key memory\n")
     }
+    // AMD-Vi のデバイス表（2 MiB）：Untyped を作る前に切り出す（SR-03）
+    kura_kernel.arch.iommu.reserve(h)
     // Spectre v2 の対策と PCID：CPU の機能を調べて方針を決める（コアの設定で使う）
     kura_kernel.arch.spec.init()
     kura_kernel.arch.pcid.init()
@@ -137,6 +139,7 @@ extern "C" fn kura_main(handoff: u64) {
     // 実時間の時計：RTC から（FR-26）
     kura_kernel.clock.init_rtc(sch.ticks_to_ns(cpu.rdtsc()))
     console.puts(if apic.deadline_mode() { "kura: APIC timer: TSC-deadline\n" } else { "kura: APIC timer: one-shot\n" })
+    console.puts(if apic.x2apic() { "kura: local APIC: x2APIC mode (32-bit APIC IDs, MSR access)\n" } else { "kura: local APIC: xAPIC mode (the CPU has no x2APIC)\n" })
     // SMP：以後はビッグカーネルロックで排他する。BSP がロックを持ったまま AP を起こし、AP は起動を終えるとロックを待つ
     // SAFETY: 起動処理（まだ BSP だけが動いている）
     unsafe { smp.ACTIVE = true }

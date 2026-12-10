@@ -446,7 +446,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             kura_abi.OK
         }
         (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_ACK) => kura_abi.OK
-        // IOMMU（VT-d、SR-03）
+        // IOMMU（VT-d・AMD-Vi、SR-03）
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_ASSIGN) => {
             if c.w1 & kura_abi.IOS_CONTROL == 0 { return kura_abi.E_ILLEGAL_OPERATION }
             let tgt = extra[0]
@@ -482,7 +482,9 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
                 ipc.set_mr(t, 1, iommu.LAST_FAULT_INFO)
                 ipc.set_mr(t, 2, iommu.LAST_FAULT_ADDR)
             }
-            t.ctx[ipc.RSI] = kura_abi.tag(0, 3, 0)
+            // 装置の種類（bit 0 AMD-Vi、bit 1 IRT が x2APIC の形、bit 2 Local APIC が x2APIC モード）
+            ipc.set_mr(t, 3, iommu.kind_flags())
+            t.ctx[ipc.RSI] = kura_abi.tag(0, 4, 0)
             kura_abi.OK
         }
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_BIND_MSI) => {
@@ -497,7 +499,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             match iommu.irte_bind(c.w1 & 0xFFFF, v, apic) {
                 Some(idx) => {
                     ipc.set_mr(t, 0, iommu.msi_addr(idx))
-                    ipc.set_mr(t, 1, 0)
+                    ipc.set_mr(t, 1, iommu.msi_data(idx))
                     t.ctx[ipc.RSI] = kura_abi.tag(0, 2, 0)
                     kura_abi.OK
                 }

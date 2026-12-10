@@ -1,5 +1,7 @@
-//! Local APIC（xAPIC、物理 0xFEE00000 を物理メモリの写像経由で触る）。タイマはティックレスで、
-//! 次に必要な時刻にだけ1回ずつ設定する（詳細設計書 7.3）。TSC デッドラインモードがあれば使い、なければワンショットにする。
+//! Local APIC。CPU が x2APIC に対応していれば x2APIC モードにし、レジスタは MSR（0x800 + オフセット / 16）で触る
+//! （APIC ID は 32 ビット、ICR は 1 回の書込み）。対応していなければ xAPIC（物理 0xFEE00000 を物理メモリの写像経由で触る）。
+//! ファームウェアが x2APIC にしてあればそのまま使う（x2APIC から xAPIC へ直接は戻せない）。
+//! タイマはティックレスで、次に必要な時刻にだけ1回ずつ設定する（詳細設計書 7.3）。TSC デッドラインモードがあれば使い、なければワンショットにする。
 
 use kura_kernel.arch.cpu
 use kura_kernel.mm.phys
@@ -11,53 +13,77 @@ const BASE: u64 = 0xFEE0_0000
 static mut DEADLINE_MODE: bool = false
 /// ワンショット時：TSC 1 刻みあたりの APIC タイマの刻み（2^16 倍）
 static mut APIC_PER_TSC: u64 = 0
+/// x2APIC モードか（BSP の init で決め、AP も同じモードにする）
+static mut X2: bool = false
+
+/// IA32_APIC_BASE：bit 11 有効、bit 10 x2APIC モード
+const APIC_BASE_MSR: u64 = 0x1B
+const EN: u64 = 1 << 11
+const EXTD: u64 = 1 << 10
+
+pub fn x2apic() -> bool {
+    // SAFETY: BSP の init で一度だけ書かれ、以後は読むだけ
+    unsafe { X2 }
+}
 
 fn rd(reg: u64) -> u32 {
+    if x2apic() { return cpu.rdmsr(0x800 + (reg >> 4)) as u32 }
     // SAFETY: Local APIC のレジスタ（volatile で読む）
     unsafe { std.intrinsics.volatile_load((phys.va(BASE + reg)) as *const u32) }
 }
 fn wr(reg: u64, v: u32) {
+    if x2apic() { cpu.wrmsr(0x800 + (reg >> 4), v as u64); return }
     // SAFETY: 同上
     unsafe { std.intrinsics.volatile_store((phys.va(BASE + reg)) as *mut u32, v) }
 }
 
-pub fn id() -> u64 { (rd(0x20) >> 24) as u64 }
+/// このコアの APIC ID。init より前（BSP の起動の初め）にも呼ばれるので、モードは MSR で確かめる
+pub fn id() -> u64 {
+    if cpu.rdmsr(APIC_BASE_MSR) & EXTD != 0 { return cpu.rdmsr(0x802) & 0xFFFF_FFFF }
+    // SAFETY: xAPIC モードの Local APIC の ID レジスタ
+    (unsafe { std.intrinsics.volatile_load((phys.va(BASE + 0x20)) as *const u32) } >> 24) as u64
+}
 
 pub fn eoi() { wr(0xB0, 0) }
 
 fn icr_wait() {
+    // x2APIC の ICR には配送中の印がない（書込みが終われば送られている）
+    if x2apic() { return }
     let mut n = 0
     while rd(0x300) & (1 << 12) != 0 && n < 10_000_000 { cpu.pause(); n += 1 }
 }
 
-/// IPI（固定の配送、ベクタ v）を APIC ID dest に送る
-pub fn send_ipi(dest: u64, v: u64) {
+/// ICR に書く：届け先の APIC ID dest と下位 32 ビット lo（x2APIC は 64 ビットの MSR 1 つ、xAPIC は上位・下位の 2 回）
+fn icr(dest: u64, lo: u64) {
     icr_wait()
+    if x2apic() {
+        cpu.wrmsr(0x830, ((dest & 0xFFFF_FFFF) << 32) | lo)
+        return
+    }
     wr(0x310, (dest as u32) << 24)
-    wr(0x300, (v & 0xFF) as u32)
+    wr(0x300, lo as u32)
 }
+
+/// IPI（固定の配送、ベクタ v）を APIC ID dest に送る
+pub fn send_ipi(dest: u64, v: u64) { icr(dest, v & 0xFF) }
 
 /// AP の起動：INIT と STARTUP（開始アドレス page << 12）
-pub fn send_init(dest: u64) {
-    icr_wait()
-    wr(0x310, (dest as u32) << 24)
-    wr(0x300, 0x4500)
-}
-pub fn send_sipi(dest: u64, page: u64) {
-    icr_wait()
-    wr(0x310, (dest as u32) << 24)
-    wr(0x300, 0x4600 | (page & 0xFF) as u32)
-}
+pub fn send_init(dest: u64) { icr(dest, 0x4500) }
+pub fn send_sipi(dest: u64, page: u64) { icr(dest, 0x4600 | (page & 0xFF)) }
 
 /// 自分以外のすべてのコアに NMI を送る
-pub fn nmi_others() {
-    icr_wait()
-    wr(0x300, (3 << 18) | (4 << 8))
+pub fn nmi_others() { icr(0, (3 << 18) | (4 << 8)) }
+
+/// Local APIC を有効にし、x2APIC を使うなら x2APIC モードにする（xAPIC → x2APIC は有効のまま bit 10 を立てる）
+fn enable(x2: bool) {
+    let b = cpu.rdmsr(APIC_BASE_MSR)
+    if b & EN == 0 { cpu.wrmsr(APIC_BASE_MSR, b | EN) }
+    if x2 && b & EXTD == 0 { cpu.wrmsr(APIC_BASE_MSR, cpu.rdmsr(APIC_BASE_MSR) | EXTD) }
 }
 
-/// AP の Local APIC を有効にし、BSP で測ったタイマの設定を使う
+/// AP の Local APIC を有効にし（BSP と同じモード）、BSP で測ったタイマの設定を使う
 pub fn init_ap() {
-    cpu.wrmsr(0x1B, cpu.rdmsr(0x1B) | (1 << 11))
+    enable(x2apic())
     wr(0xF0, (SPURIOUS_VECTOR as u32) | 0x100)
     wr(0x80, 0)
     // SAFETY: BSP が書き終えた値を読むだけ
@@ -73,7 +99,12 @@ pub fn init() {
     // 旧来の PIC（8259）は使わないので全部マスクする
     cpu.outb(0x21, 0xFF)
     cpu.outb(0xA1, 0xFF)
-    cpu.wrmsr(0x1B, cpu.rdmsr(0x1B) | (1 << 11))
+    // x2APIC（CPUID.1:ECX bit 21）があれば使う。ファームウェアが既に x2APIC にしていれば、それも x2APIC
+    let (_, _, c1, _) = cpu.cpuid(1, 0)
+    let x2 = (c1 >> 21) & 1 == 1 || cpu.rdmsr(APIC_BASE_MSR) & EXTD != 0
+    enable(x2)
+    // SAFETY: 起動時に BSP だけが一度書く（AP はこの後に起こす）
+    unsafe { X2 = x2 }
     wr(0xF0, (SPURIOUS_VECTOR as u32) | 0x100)
     wr(0x80, 0)
     let (_, _, c, _) = cpu.cpuid(1, 0)

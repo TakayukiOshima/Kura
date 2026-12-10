@@ -978,6 +978,8 @@ extern "C" fn _start(bootinfo: u64) -> ! {
                         io.put_bytes(sp.name)
                         io.puts("'s device can raise only its own interrupt (remapped MSI ")
                         io.hex(g.msi_addr)
+                        io.puts(" data ")
+                        io.hex(g.msi_data)
                         io.puts(", vector ")
                         io.hex(g.vector)
                         io.puts(" to core ")
@@ -1093,12 +1095,13 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             if id >= 1 && id <= n as u64 { out = unsafe { [kura_abi.OK, RESTARTS[(id - 1) as usize], HANGS[(id - 1) as usize], CHAINS[(id - 1) as usize]] } }
         } else if label == kura_abi.ROOT_IOMMU_STATUS {
             let (e, n2, info, addr) = inv.io_faults(kura_abi.SLOT_IO_SPACE)
-            // MR1：bit 0 IOMMU、bit 1 割込みの再マップ（どれかのデバイスの MSI を表に結び付けた）、63:8 最後のフォールトの情報
+            // MR1：bit 0 IOMMU、bit 1 割込みの再マップ（どれかのデバイスの MSI を表に結び付けた）、bit 2〜4 装置の種類、63:8 最後のフォールトの情報
             let mut ir: u64 = 0
             let mut q: usize = 0
             // SAFETY: root task は単一スレッド
             while q < 16 { if unsafe { GRANTS[q].msi_addr } != 0 { ir = 2 }; q += 1 }
-            out = [kura_abi.OK, (if e == kura_abi.OK { 1 } else { 0 }) | ir | (info << 8), n2, addr]
+            let kind = if e == kura_abi.OK { inv.io_kind(kura_abi.SLOT_IO_SPACE) & 7 } else { 0 }
+            out = [kura_abi.OK, (if e == kura_abi.OK { 1 } else { 0 }) | ir | (kind << 2) | (info << 8), n2, addr]
         } else if label == kura_abi.ROOT_MEMORY {
             // PR-09：サーバごとのメモリ使用量（サーバの Untyped から作ったもの）
             let mut k: u64 = 0

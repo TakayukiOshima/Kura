@@ -952,6 +952,59 @@ ATTEST_PORT = int(os.environ.get("KURA_ATTEST_PORT", "17700"))
 LINK_PORT = int(os.environ.get("KURA_LINK_PORT", "17210"))
 
 
+# IOMMU（SR-03）：intel（VT-d、既定）か amd（AMD-Vi、test-iommu）
+IOMMU = os.environ.get("KURA_IOMMU", "intel")
+
+
+def kvm_available():
+    return os.path.exists("/dev/kvm")
+
+
+def intel_eim():
+    """VT-d の拡張割込みモード（x2APIC の届け先）を装置に持たせるか。QEMU 8.2 は EIM に KVM の split irqchip を求め、
+    TCG の CPU には x2APIC がないので、KVM のときだけ（GitHub Actions の結合テストは x2APIC・EIM で動く）"""
+    return kvm_available()
+
+
+def iommu_args():
+    """IOMMU と、デバイスを置く PCIe のポート。VT-d では virtio-blk をルートポートの下（バス 1）、virtio-net をルートポート →
+    スイッチの下（バス 4）に置く。QEMU 8.2 の amd-iommu はデバイスの DMA の送信元の番号を、デバイスを作った時点のバス番号
+    （ブリッジの下はファームウェアが番号を振る前なので 0）で決めてしまい、ブリッジの下のデバイスを正しく区別できないため、
+    AMD-Vi ではデバイスをすべてバス 0 に置く"""
+    if IOMMU == "amd":
+        return ["-device", "amd-iommu,intremap=on"]
+    return ["-device", "intel-iommu,intremap=on,eim=" + ("on" if intel_eim() else "off"),
+            "-device", "pcie-root-port,id=rp1,chassis=1,bus=pcie.0,addr=0x10",
+            "-device", "pcie-root-port,id=rp2,chassis=2,bus=pcie.0,addr=0x11",
+            "-device", "x3130-upstream,id=up0,bus=rp2",
+            "-device", "xio3130-downstream,id=dn0,bus=up0,chassis=3,slot=0",
+            "-device", "pcie-root-port,id=rp3,chassis=4,bus=pcie.0,addr=0x12"]
+
+
+def dev_bus(which):
+    """デバイスを置く場所（iommu_args を参照）"""
+    if IOMMU == "amd":
+        return {"blk": ",bus=pcie.0,addr=0x10", "net": ",bus=pcie.0,addr=0x11", "con": ",bus=pcie.0,addr=0x12"}[which]
+    return {"blk": ",bus=rp1", "net": ",bus=dn0", "con": ",bus=rp3"}[which]
+
+
+def apic_check(out):
+    """x2APIC（SR-03）：Local APIC のモードと割込み再マップ表の形が、CPU・IOMMU の機能と合っているか。
+    KVM では CPU に x2APIC があるので x2APIC モードになり、VT-d（eim=on）なら表は x2APIC の形（32 ビットの届け先）。
+    QEMU 8.2 の TCG の CPU には x2APIC がないので xAPIC モード（表も xAPIC の形）"""
+    x2 = "kura: local APIC: x2APIC mode" in out
+    m = re.search(r"KTEST: IOMMU (\S+), local APIC (\S+), remapping entries in (\S+) ", out)
+    ok = m is not None and (m.group(2) == "x2APIC") == x2
+    if kvm_available():
+        ok = ok and x2
+    if m is not None and x2 and IOMMU == "intel" and intel_eim():
+        ok = ok and m.group(3) == "x2APIC" and "x2APIC destinations (EIM)" in out
+    if m is not None and (not x2 or IOMMU == "amd"):
+        ok = ok and m.group(3) == "xAPIC"
+    print("X2APIC-CHECK:", "PASS" if ok else "FAIL", ("%s, local APIC %s, remapping entries in %s format" % m.groups()) if m else "no IOMMU line from ktest")
+    return ok
+
+
 def net_args():
     """QEMU のユーザネットワーク（slirp、10.0.2.0/24）と virtio-net（modern のみ）。ホストの HTTP_PORT をゲストの 80 番へ転送する。
     NIC・slirp・リンクの模擬ノード（link_sim、UDP の dgram）を QEMU のハブ 0 につなぎ、同じリンクに置く（N-16：DAD と DHCPv6）。
@@ -961,20 +1014,14 @@ def net_args():
             "-netdev", "dgram,id=sim0,local.type=inet,local.host=127.0.0.1,local.port=%d,remote.type=inet,remote.host=127.0.0.1,remote.port=%d"
             % (LINK_PORT + 1, LINK_PORT),
             "-netdev", "hubport,id=hs,hubid=0,netdev=sim0",
-            "-netdev", "hubport,id=n0,hubid=0",
-            "-device", "intel-iommu,intremap=on,eim=off",
-            "-device", "pcie-root-port,id=rp1,chassis=1,bus=pcie.0,addr=0x10",
-            "-device", "pcie-root-port,id=rp2,chassis=2,bus=pcie.0,addr=0x11",
-            "-device", "x3130-upstream,id=up0,bus=rp2",
-            "-device", "xio3130-downstream,id=dn0,bus=up0,chassis=3,slot=0",
-            "-device", "pcie-root-port,id=rp3,chassis=4,bus=pcie.0,addr=0x12",
+            "-netdev", "hubport,id=n0,hubid=0"] + iommu_args() + [
             "-drive", "file=%s,if=none,format=raw,id=d0" % DISK] + (
             # test-drivers：virtio の代わりに NVMe のコントローラと Intel 82574L（e1000e）。root task が代わりのドライバを動かす
-            ["-device", "e1000e,netdev=n0,bus=dn0", "-device", "nvme,drive=d0,serial=kura0,bus=rp1"] if ALT_DRIVERS else
-            ["-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,bus=dn0",
-             "-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on,bus=rp1"]) + [
+            ["-device", "e1000e,netdev=n0" + dev_bus("net"), "-device", "nvme,drive=d0,serial=kura0" + dev_bus("blk")] if ALT_DRIVERS else
+            ["-device", "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on" + dev_bus("net"),
+             "-device", "virtio-blk-pci,drive=d0,disable-legacy=on,iommu_platform=on" + dev_bus("blk")]) + [
             # virtio-console（servers/vcon）：ホストの文字の端末。QEMU がホストの CON_PORT（start_echo_servers）につなぐ
-            "-device", "virtio-serial-pci,disable-legacy=on,iommu_platform=on,max_ports=1,bus=rp3",
+            "-device", "virtio-serial-pci,disable-legacy=on,iommu_platform=on,max_ports=1" + dev_bus("con"),
             "-chardev", "socket,id=vc0,host=127.0.0.1,port=%d,reconnect=1" % CON_PORT,
             "-device", "virtconsole,chardev=vc0"]
 
@@ -1505,6 +1552,8 @@ def qemu(timeout=120, extra=(), mem="512", smp=None, until=None):
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio",
            # RTC はわざと古い日付にする：実時間はホストの NTP サーバ（start_echo_servers）で合わせ直されることを確かめる（FR-26）
            "-rtc", "base=" + os.environ.get("KURA_RTC", "2026-01-02T00:00:00")] + net_args() + list(extra)
+    # 調査用：QEMU に足す引数（例：KURA_QEMU_EXTRA="-trace amdvi_page_fault"）
+    cmd += os.environ.get("KURA_QEMU_EXTRA", "").split()
     tpm_args, tpm_proc = start_swtpm()
     cmd += tpm_args
     qmp_sock = os.path.join(BUILD, "qmp.sock")
@@ -1513,8 +1562,8 @@ def qemu(timeout=120, extra=(), mem="512", smp=None, until=None):
             os.remove(qmp_sock)
         cmd += ["-qmp", "unix:" + qmp_sock + ",server=on,wait=off"]
     dumped = False
-    if os.path.exists("/dev/kvm"):
-        # KVM では、割込みの再マップ（intel-iommu の intremap、SR-03）は IOAPIC を QEMU 側に置く split でないと動かない
+    if kvm_available():
+        # KVM では、割込みの再マップ（intel-iommu・amd-iommu の intremap、SR-03）は IOAPIC を QEMU 側に置く split でないと動かない
         cmd[cmd.index(machine)] = machine + ",kernel-irqchip=split"
         cmd[1:1] = ["-enable-kvm"]
     start_echo_servers()
@@ -2015,7 +2064,7 @@ def sb_probe(name, loader, stage=None, timeout=90, vars_from=None, until=None):
 
 
 def main():
-    global MEMDUMP, ALT_DRIVERS
+    global MEMDUMP, ALT_DRIVERS, IOMMU
     cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
     if cmd == "key":
         # 開発用の署名の鍵（なければ作る）と、ブートローダに埋め込む公開鍵 boot/src/pubkey.tsr を用意するだけ
@@ -2049,7 +2098,7 @@ def main():
               and "HOST-HTTP: PASS" in out and "DISK-CHECK: PASS" in dc and "KPTI: check OK" in out
               and "INDIRECT-CHECK: PASS" in ic and "kura: Spectre v2: retpoline" in out and "kura: PCID" in out
               and (not use_tpm() or "TPM-CHECK: PASS" in dc[-1]) and attest_ok(out) and ring_check(out, "httpd-linux") and udp_ring_check(out, "hello-linux") and msi_check(out)
-              and key_check(out) and sign_check(out) and "AUDIT-CHECK: PASS" in dc and clock_check(out)
+              and apic_check(out) and key_check(out) and sign_check(out) and "AUDIT-CHECK: PASS" in dc and clock_check(out)
               and (not use_secureboot() or ("KURA-BOOT: UEFI Secure Boot: enabled" in out and "KTEST: SB-1 PASS" in out)))
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
@@ -2590,6 +2639,21 @@ def main():
               and "vnet: using the alternative driver e1000e.elf" in out and "e1000e: 82574L ready" in out
               and "KTEST: CON-1 PASS" in out)
         print("\nkura: alternative drivers (NVMe, e1000e)", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-iommu":
+        # SR-03：Intel VT-d の代わりに AMD-Vi（QEMU の amd-iommu、割込みの再マップつき）で起動する。DMA の閉じ込め（I-1）、
+        # 偽の MSI の拒否（I-2・MSI-CHECK）、/data とネットワークの試験がそのまま通ること
+        IOMMU = "amd"
+        build()
+        new_disk()
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+        dc = disk_check()
+        print("\n".join(dc))
+        ok = ("KTEST: ALL PASSED" in out and "DISK-CHECK: PASS" in dc and "HOST-HTTP: PASS" in out
+              and "kura: IOMMU (AMD-Vi) at" in out and "interrupt remapping on (per-device tables" in out
+              and "KTEST: IOMMU AMD-Vi" in out and "KTEST: I-1 PASS" in out and "KTEST: I-2 PASS" in out
+              and msi_check(out) and apic_check(out) and "KTEST: CON-1 PASS" in out)
+        print("\nkura: AMD-Vi (DMA and interrupt remapping)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-ipc-stress":
         # P-1 の IPC の往復（同じ空間・別の空間）を、高い優先度のスレッドが割り込む状態とそうでない状態で繰り返し、返信の取違えがないことを確かめる

@@ -2588,6 +2588,15 @@ fn net_tests() {
     // 互換形式の割込みも出させるが、QEMU は互換形式を拒否しない（実機では CFI = 0 で拒否）ため数えない
     let m0 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
     let mf0 = m0.mr(2)
+    // 装置の種類（MR1 の bit 2〜4：AMD-Vi、IRT が x2APIC の形、Local APIC が x2APIC モード）
+    let kind = (m0.mr(1) >> 2) & 7
+    let amd = kind & kura_abi.IOMMU_KIND_AMD != 0
+    io.puts("KTEST: IOMMU ")
+    io.puts(if amd { "AMD-Vi" } else { "VT-d" })
+    io.puts(", local APIC ")
+    io.puts(if kind & kura_abi.IOMMU_KIND_X2APIC != 0 { "x2APIC" } else { "xAPIC" })
+    io.puts(", remapping entries in ")
+    io.puts(if kind & kura_abi.IOMMU_KIND_EIM != 0 { "x2APIC (32-bit destination) format\n" } else { "xAPIC (8-bit destination) format\n" })
     sys.signal(CAP_VNET_MSI);
     let tm = sys.time_ns()
     let mut m1 = sys.call(CAP_ROOT, kura_abi.ROOT_IOMMU_STATUS, 0, [0; 4])
@@ -2612,9 +2621,11 @@ fn net_tests() {
     // 理由 0x20〜0x27 は割込みの再マップのフォールト（0x25 互換形式の拒否、0x26 送信元の不一致 など）
     // QEMU を KVM で動かすと、拒否した MSI の再マップのフォールトを記録しないことがある（届かないことは変わらない）。
     // そのときは、届かなかったこと（ドライバが数え、tools/kura.py の MSI-CHECK が確かめる）だけに頼り、フォールトの数は表示にとどめる
+    // AMD-Vi：QEMU の amd-iommu は拒否した割込みをイベントログに記録しない（実機は IO_PAGE_FAULT を記録する）ので、同じく MSI-CHECK に頼る
     let kvm = under_kvm()
     if kvm && m1.mr(2) < mf0 + 2 { io.puts("KTEST: I-2 running under KVM: QEMU did not record the remapping faults; delivery is checked by MSI-CHECK\n") }
-    result("I-2", m0.mr(1) & 2 != 0 && (kvm || (m1.mr(2) >= mf0 + 2 && reason >= 0x20 && reason <= 0x27)),
+    if amd && m1.mr(2) < mf0 + 2 { io.puts("KTEST: I-2 with AMD-Vi: QEMU does not log rejected interrupts; delivery is checked by MSI-CHECK\n") }
+    result("I-2", m0.mr(1) & 2 != 0 && (kvm || amd || (m1.mr(2) >= mf0 + 2 && reason >= 0x20 && reason <= 0x27)),
         "SR-03: forged device MSIs (another device's entry, a missing entry) are blocked by interrupt remapping")
 
     // I-1（SR-03）：ドライバに DMA 用メモリの外を DMA させる → IOMMU が拒み、フォールトが記録される（その後 N-7 の再起動で直る）
@@ -2636,7 +2647,11 @@ fn net_tests() {
     io.puts(", last fault address ")
     io.hex(i1.mr(3))
     io.puts("\n")
-    result("I-1", i0.mr(1) & 1 == 1 && i1.mr(2) > f0 && i1.mr(3) == 0x1000_0000, "SR-03: the IOMMU blocks a device DMA outside the driver's IOSpace")
+    // AMD-Vi：QEMU 8.2 の amd-iommu はイベントログに書かず、IOMMU の PCI の状態（Signaled Target Abort）だけを立てる。
+    // カーネルはそれをアドレス不明のフォールトとして数えるので、そのときはフォールトが増えたことだけを確かめる
+    let amd_noaddr = amd && i1.mr(2) > f0 && i1.mr(3) == 0
+    if amd_noaddr { io.puts("KTEST: I-1 with AMD-Vi: QEMU does not write the event log; the fault was seen in the IOMMU's PCI status (no address)\n") }
+    result("I-1", i0.mr(1) & 1 == 1 && (amd_noaddr || (i1.mr(2) > f0 && i1.mr(3) == 0x1000_0000)), "SR-03: the IOMMU blocks a device DMA outside the driver's IOSpace")
 
     // N-7（T-05 の NIC 版）：ネットドライバを強制終了 → root task が 1 秒以内に再起動し、TCP の通信が再開する
     let r0 = sys.call(CAP_ROOT, kura_abi.ROOT_STATUS, 1, [VNET_ID, 0, 0, 0]).mr(1)

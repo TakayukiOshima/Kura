@@ -141,9 +141,10 @@ extern "C" fn _start(info: u64) -> ! {
             // (1)・(2) はカーネルの表に合わない（送信元の不一致・項目なし）ので届かない。(0) は実機では CFI = 0 で拒否されるが、
             // QEMU の intel-iommu は互換形式を拒否しない（CFI を実装していない）ため、結果は記録するだけ
             let (c0, t0) = msi_attempt(&d, &mut qs[1], &mut tx_free, 0xFEE0_0000 | (sys.apic_id() << 12), inf.dev_vector)
-            let own = (inf.dev_msi_addr >> 5) & 0x7FFF
-            let (c1, t1) = msi_attempt(&d, &mut qs[1], &mut tx_free, 0xFEE0_0000 | ((own ^ 1) << 5) | 0x10, 0)
-            let (c2, t2) = msi_attempt(&d, &mut qs[1], &mut tx_free, 0xFEE0_0000 | (255 << 5) | 0x10, 0)
+            let (a1, v1) = virtio.forged_msi(1)
+            let (c1, t1) = msi_attempt(&d, &mut qs[1], &mut tx_free, a1, v1)
+            let (a2, v2) = virtio.forged_msi(2)
+            let (c2, t2) = msi_attempt(&d, &mut qs[1], &mut tx_free, a2, v2)
             // 元に戻す（この間に落ちた割込みの分は、次の周回で受信・送信の完了を回収する）
             w32(d.msix_table, inf.dev_msi_addr)
             w32(d.msix_table + 8, inf.dev_msi_data)

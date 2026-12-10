@@ -8,6 +8,14 @@ pub fn inb(port: u16) -> u8 {
     // SAFETY: I/O ポートからの読出し
     unsafe { asm("inb %dx, %al", "={al},{dx}", port) as u8 }
 }
+pub fn outl(port: u16, v: u32) {
+    // SAFETY: I/O ポートへの 32 ビットの書込み。呼出し元は PCI の構成空間（0xCF8・0xCFC）など既知のポートのみを渡す
+    unsafe { asm("outl %eax, %dx", "{eax},{dx}", v, port) }
+}
+pub fn inl(port: u16) -> u32 {
+    // SAFETY: I/O ポートからの 32 ビットの読出し
+    unsafe { asm("inl %dx, %eax", "={eax},{dx}", port) as u32 }
+}
 pub fn rdmsr(msr: u64) -> u64 {
     // SAFETY: 読み出す MSR は呼出し元が CPU の対応を確認したもの
     unsafe { asm("rdmsr\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},{rcx},~{rdx}", msr) }
