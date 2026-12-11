@@ -3,6 +3,8 @@
 //!   - \kura\KEK.upd：KEK に X.509 の証明書を足す（PK の鍵の署名）
 //!   - \kura\KEK.set：KEK を X.509 の証明書の並びで置き換える（PK の鍵の署名。追記でない書込みなので、時刻は今の KEK より新しいこと。
 //!     古い KEK を外す鍵の入れ替え）
+//!   - \kura\PK.set：PK を X.509 の証明書 1 つで置き換える（今の PK の鍵の署名。時刻は今の PK より新しいこと。プラットフォームの所有者の
+//!     鍵の入れ替え。ファームウェアはユーザモードのまま）
 //!   - \kura\db.upd：db に X.509 の証明書か SHA-256 のハッシュを足す（KEK の鍵の署名。署名の鍵の入れ替え）
 //!   - \kura\dbx.upd：dbx に SHA-256（Authenticode）のハッシュか X.509 の証明書を足す（KEK の鍵の署名。ブートローダや古い鍵の失効）
 //! 署名を確かめるのはファームウェア（正しい鍵で署名されていなければ EFI_SECURITY_VIOLATION で拒む）。ブートローダは次を確かめる：
@@ -11,10 +13,10 @@
 //!   - dbx：動いているブートローダ（PCR 4 のイベントログの計測値）と ESP の \EFI\BOOT\BOOTX64.EFI のハッシュ、BOOTX64.EFI の署名に
 //!     含まれる証明書を失効させないこと（自分を失効させると次から起動できない）
 //!   - すでに全部入っていれば何もしない（同じ更新を何度置いても同じ）
-//! 3 つとも PCR 7 に計測されるので、TPM があれば、イベントログのその変数の計測（UEFI_VARIABLE_DATA の SHA-256）が今の値から
+//! どれも PCR 7 に計測されるので、TPM があれば、イベントログのその変数の計測（UEFI_VARIABLE_DATA の SHA-256）が今の値から
 //! 計算した値と一致することを確かめ、更新後の値の計測で PCR 7 を予測してもう一方の置き場に封印し直してから SetVariable する
 //! （ファームウェアが拒めば新しい封印は消す）。書いた後で読み直し、予測と違えば実際の値で封印し直す。封印し直せる置き場は 1 つなので、
-//! 1 回の起動で更新するのは 1 つ（KEK・db・dbx の順）で、残りは次の起動に回す。
+//! 1 回の起動で更新するのは 1 つ（KEK・db・dbx・PK の順）で、残りは次の起動に回す。
 //! また、新しいブートローダ（署名の鍵が変わるもの）に入れ替えるときの PCR 7 の予測（authority_pcr7）もここで行う。
 
 use kura_boot.efi
@@ -31,18 +33,24 @@ pub const V_KEK: usize = 0
 pub const V_KEK_SET: usize = 1
 pub const V_DB: usize = 2
 pub const V_DBX: usize = 3
-pub const NVAR: usize = 4
+pub const V_PK_SET: usize = 4
+pub const NVAR: usize = 5
 pub const DBX_PATH: &str = "\\kura\\dbx.upd"
 pub const DB_PATH: &str = "\\kura\\db.upd"
 pub const KEK_PATH: &str = "\\kura\\KEK.upd"
 pub const KEK_SET_PATH: &str = "\\kura\\KEK.set"
+pub const PK_SET_PATH: &str = "\\kura\\PK.set"
 
-pub fn path(v: usize) -> &'static str { if v == V_KEK { KEK_PATH } else if v == V_KEK_SET { KEK_SET_PATH } else if v == V_DB { DB_PATH } else { DBX_PATH } }
+pub fn path(v: usize) -> &'static str { if v == V_KEK { KEK_PATH } else if v == V_KEK_SET { KEK_SET_PATH } else if v == V_DB { DB_PATH } else if v == V_PK_SET { PK_SET_PATH } else { DBX_PATH } }
+/// 置き換え（追記でない書込み）
+fn replace(v: usize) -> bool { v == V_KEK_SET || v == V_PK_SET }
 /// 変数（KEK.set も変数は KEK）
 fn var(v: usize) -> usize { if v == V_KEK_SET { V_KEK } else { v } }
-pub fn name(v: usize) -> &'static str { if var(v) == V_KEK { "KEK" } else if v == V_DB { "db" } else { "dbx" } }
-fn subst(v: usize) -> u64 { if var(v) == V_KEK { tpm.SUBST_KEK } else if v == V_DB { tpm.SUBST_DB } else { tpm.SUBST_DBX } }
-fn signer(v: usize) -> &'static str { if var(v) == V_KEK { "the PK" } else { "a KEK" } }
+pub fn name(v: usize) -> &'static str { if var(v) == V_KEK { "KEK" } else if v == V_DB { "db" } else if v == V_PK_SET { "PK" } else { "dbx" } }
+fn subst(v: usize) -> u64 { if var(v) == V_KEK { tpm.SUBST_KEK } else if v == V_DB { tpm.SUBST_DB } else if v == V_PK_SET { tpm.SUBST_PK } else { tpm.SUBST_DBX } }
+fn signer(v: usize) -> &'static str { if var(v) == V_KEK || v == V_PK_SET { "the PK" } else { "a KEK" } }
+/// 証明書だけを入れる変数（KEK・PK）
+fn x509_only(v: usize) -> bool { var(v) == V_KEK || v == V_PK_SET }
 
 /// 1 回の更新・今の変数から読む項目の数の上限
 const MAX_ENTRIES: usize = 512
@@ -79,15 +87,15 @@ fn guid_is(a: u64, d1: u32, d2: u16, d3: u16, d4: [8]u8) -> bool {
     efi.guid_eq(a, gp)
 }
 
-/// 変数の GUID：db・dbx は EFI_IMAGE_SECURITY_DATABASE_GUID、KEK は EFI_GLOBAL_VARIABLE
+/// 変数の GUID：db・dbx は EFI_IMAGE_SECURITY_DATABASE_GUID、KEK・PK は EFI_GLOBAL_VARIABLE
 fn var_guid(v: usize, gp: u64) {
-    if var(v) == V_KEK { efi.guid(gp, 0x8be4df61, 0x93ca, 0x11d2, [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]) }
+    if x509_only(v) { efi.guid(gp, 0x8be4df61, 0x93ca, 0x11d2, [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]) }
     else { efi.guid(gp, 0xd719b2cb, 0x3d3a, 0x4596, [0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f]) }
 }
 
 /// 変数の名前（UTF-16、NUL 終端）と文字数
 fn var_name(v: usize) -> ([4]u16, u64) {
-    if var(v) == V_KEK { ([0x4B, 0x45, 0x4B, 0], 3) } else if v == V_DB { ([0x64, 0x62, 0, 0], 2) } else { ([0x64, 0x62, 0x78, 0], 3) }
+    if var(v) == V_KEK { ([0x4B, 0x45, 0x4B, 0], 3) } else if v == V_PK_SET { ([0x50, 0x4B, 0, 0], 2) } else if v == V_DB { ([0x64, 0x62, 0, 0], 2) } else { ([0x64, 0x62, 0x78, 0], 3) }
 }
 
 /// EFI_SIGNATURE_LIST の種類
@@ -200,7 +208,7 @@ fn write_var(e: &Efi, v: usize, a: u64, len: u64) -> u64 {
     var_guid(v, gp)
     // EFI_RUNTIME_SERVICES の SetVariable（+88）
     let sv = rd(rd(e.st + 88) + 88)
-    call5(sv, &n as *const [4]u16 as u64, gp, if v == V_KEK_SET { SET_ATTRS } else { APPEND_ATTRS }, len, a)
+    call5(sv, &n as *const [4]u16 as u64, gp, if replace(v) { SET_ATTRS } else { APPEND_ATTRS }, len, a)
 }
 
 /// ファームウェアが PCR 7 に記録する変数 v の計測値：UEFI_VARIABLE_DATA（VariableName の GUID、名前の文字数、データの長さ、
@@ -332,10 +340,12 @@ pub fn apply(e: &Efi, v: usize, a: u64, n: u64, sb: u64, loader: Option[(u64, u6
     let da = a + 16 + wlen
     let dn = n - 16 - wlen
     let mut add = Sigs.new()
-    let allow: u64 = if var(v) == V_KEK { 1 << T_X509 } else { (1 << T_X509) | (1 << T_SHA256) }
+    let allow: u64 = if x509_only(v) { 1 << T_X509 } else { (1 << T_X509) | (1 << T_SHA256) }
     if !collect(da, dn, &mut add, allow) || add.n == 0 {
-        return refused(v, if var(v) == V_KEK { "the data is not a list of X.509 certificates" } else { "the data is not a list of X.509 certificates or SHA-256 (Authenticode) hashes" })
+        return refused(v, if x509_only(v) { "the data is not a list of X.509 certificates" } else { "the data is not a list of X.509 certificates or SHA-256 (Authenticode) hashes" })
     }
+    // PK はプラットフォームの所有者の鍵 1 つ
+    if v == V_PK_SET && add.n != 1 { return refused(v, "the PK must be exactly one X.509 certificate") }
     let mut running: Option[[32]u8] = None
     match t {
         Some(tp) => {
@@ -382,8 +392,8 @@ fn apply2(e: &Efi, v: usize, da: u64, dn: u64, a: u64, n: u64, add: &Sigs, runni
     let mut i: usize = 0
     while i < add.n { if !have.has(add.tg[i], add.at[i], add.sz[i], false) { fresh += 1 }; i += 1 }
     // 置き換え：同じ中身なら何もしない
-    let same = v == V_KEK_SET && cn == dn && fresh == 0 && have.n == add.n
-    if v == V_KEK_SET && !same { fresh = add.n }
+    let same = replace(v) && cn == dn && fresh == 0 && have.n == add.n
+    if replace(v) && !same { fresh = add.n }
     if fresh == 0 {
         serial.puts("KURA-BOOT: ")
         serial.puts(name(v))
@@ -396,15 +406,15 @@ fn apply2(e: &Efi, v: usize, da: u64, dn: u64, a: u64, n: u64, add: &Sigs, runni
     }
     // 追記した後の値の予測（ファームウェアは、今の値にある項目（SignatureOwner も含めて同じもの）を新しいリストから除いて後ろに足す）。
     // 置き換えなら新しいデータそのもの
-    let mut pn = if v == V_KEK_SET { 0 } else { cn }
+    let mut pn = if replace(v) { 0 } else { cn }
     i = 0
     while i < pn as usize { efi.wr8(pred + i as u64, b8(cur + i as u64)); i += 1 }
-    if v == V_KEK_SET {
+    if replace(v) {
         let mut j: u64 = 0
         while j < dn { efi.wr8(pred + j, b8(da + j)); j += 1 }
         pn = dn
     }
-    let mut p: u64 = if v == V_KEK_SET { dn } else { 0 }
+    let mut p: u64 = if replace(v) { dn } else { 0 }
     while p < dn {
         let lsize = rd32(da + p + 16) as u64
         let hsize = rd32(da + p + 20) as u64
@@ -475,7 +485,7 @@ fn apply2(e: &Efi, v: usize, da: u64, dn: u64, a: u64, n: u64, add: &Sigs, runni
     serial.puts("KURA-BOOT: ")
     serial.puts(name(v))
     serial.puts(" updated: ")
-    if v == V_KEK_SET {
+    if replace(v) {
         serial.puts("replaced by ")
         serial.dec(add.count(T_X509))
         serial.puts(" certificate(s)")
