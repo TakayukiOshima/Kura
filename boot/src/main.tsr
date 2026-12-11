@@ -195,6 +195,25 @@ fn secure_boot_state(e: &Efi) -> u64 {
 const UPDATE_SIG: &str = "\\kura\\update\\loader.sig"
 const UPDATE_EFI: &str = "\\kura\\update\\BOOTX64.EFI"
 const LOADER_PATH: &str = "\\EFI\\BOOT\\BOOTX64.EFI"
+/// shim（Microsoft の UEFI CA で署名された一段目）から起動されたときの、このブートローダのファイル（shim の既定の二段目）
+const SHIM_LOADER_PATH: &str = "\\EFI\\BOOT\\grubx64.efi"
+/// shim から起動された（SHIM_LOCK のプロトコルがある）
+static mut UNDER_SHIM: bool = false
+
+/// このブートローダのファイル（更新で書き換え、dbx の更新で失効させないことを確かめるもの）。shim の下では BOOTX64.EFI は shim
+fn loader_path() -> &'static str {
+    // SAFETY: ブートローダは単一スレッド
+    if unsafe { UNDER_SHIM } { SHIM_LOADER_PATH } else { LOADER_PATH }
+}
+
+/// shim の SHIM_LOCK プロトコル（605dab50-e046-4300-abb6-3dd810dd8b23）があるか（LocateProtocol、EFI_BOOT_SERVICES の +320）
+fn shim_present(e: &Efi) -> bool {
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    efi.guid(gp, 0x605dab50, 0xe046, 0x4300, [0xab, 0xb6, 0x3d, 0xd8, 0x10, 0xdd, 0x8b, 0x23])
+    let mut iface: u64 = 0
+    call3(rd(e.bs + 320), gp, 0, &mut iface as *mut u64 as u64) == efi.EFI_SUCCESS && iface != 0
+}
 
 fn update_refused(root: u64, why: &str) -> u64 {
     serial.puts("KURA-BOOT: boot loader update refused: ")
@@ -253,7 +272,7 @@ fn loader_update(e: &Efi, root: u64, t: Option[&mut tpm.Tpm], key: &[32]u8, slot
         }
         None => {}
     }
-    if !write_file(root, LOADER_PATH, fa, fl) {
+    if !write_file(root, loader_path(), fa, fl) {
         // 封印し直した置き場は残る（次の起動で、動いたブートローダが使わない方を消す）
         serial.puts("KURA-BOOT: boot loader update: writing \\EFI\\BOOT\\BOOTX64.EFI failed\n")
         return flags
@@ -397,7 +416,7 @@ fn sbvar_update(e: &Efi, root: u64, sb: u64, t: Option[&mut tpm.Tpm], key: &[32]
                 serial.puts(", ")
                 serial.dec(n)
                 serial.puts(" bytes)\n")
-                let (f, remove) = sbvar.apply(e, v, a, n, sb, read_file(e, root, LOADER_PATH), t, key, slot)
+                let (f, remove) = sbvar.apply(e, v, a, n, sb, read_file(e, root, loader_path()), t, key, slot)
                 if remove { delete_file(root, sbvar.path(v)); }
                 if sbvar_pending(e, root) { serial.puts("KURA-BOOT: the other Secure Boot key variable update(s) are postponed to the next boot\n") }
                 return f
@@ -493,6 +512,11 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     let sb = secure_boot_state(&e)
     // SAFETY: ブートローダは単一スレッド
     unsafe { SECURE_BOOT = sb }
+    // shim から起動されたなら、このブートローダは shim が db か MokList（Machine Owner Key）で確かめたもの
+    let shim = shim_present(&e)
+    // SAFETY: 同上
+    unsafe { UNDER_SHIM = shim }
+    if shim { serial.puts("KURA-BOOT: started by shim (this boot loader was verified by shim against db or MokList; shim was verified by the firmware)\n") }
     serial.puts(if sb & boot.SB_ENABLED != 0 { "KURA-BOOT: UEFI Secure Boot: enabled (this boot loader was verified by the firmware)\n" }
         else if sb & boot.SB_SETUP_MODE != 0 { "KURA-BOOT: UEFI Secure Boot: setup mode (no platform key; the boot loader was not verified)\n" }
         else { "KURA-BOOT: UEFI Secure Boot: disabled (the boot loader was not verified by the firmware)\n" })

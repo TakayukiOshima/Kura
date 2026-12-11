@@ -46,6 +46,8 @@ pub const SUBST_DBX: u64 = 2
 pub const SUBST_DB: u64 = 3
 pub const SUBST_KEK: u64 = 4
 pub const SUBST_AUTHORITY: u64 = 5
+/// 変数 PK（EV_EFI_VARIABLE_DRIVER_CONFIG）
+pub const SUBST_PK: u64 = 6
 const EV_EFI_VARIABLE_AUTHORITY: u64 = 0x8000_00E0
 
 pub struct Tpm {
@@ -353,7 +355,7 @@ impl Tpm {
     }
 
     /// ログを辿って PCR pcr を再生する。subst = SUBST_LAST_APP なら最後に起動したアプリ（このブートローダ）の、
-    /// SUBST_DBX・SUBST_DB・SUBST_KEK なら変数 dbx・db・KEK（EV_EFI_VARIABLE_DRIVER_CONFIG）の、SUBST_AUTHORITY なら db の証明書で
+    /// SUBST_DBX・SUBST_DB・SUBST_KEK・SUBST_PK なら変数 dbx・db・KEK・PK（EV_EFI_VARIABLE_DRIVER_CONFIG）の、SUBST_AUTHORITY なら db の証明書で
     /// 検証した記録（EV_EFI_VARIABLE_AUTHORITY、名前 db）の計測値を d に差し替えた値も計算する（どれもログに 1 つだけのはず）。
     /// 戻り値：(ログどおりの値、差し替えた値、差し替えたイベントのログの計測値)。差し替える相手がなければ None
     pub fn replay(&mut self, pcr: u64, subst: u64, d: &[32]u8) -> Option[([32]u8, [32]u8, [32]u8)] {
@@ -374,6 +376,7 @@ impl Tpm {
                     else if subst == SUBST_DBX { ev.typ == EV_EFI_VARIABLE_DRIVER_CONFIG && is_var(ev.data, ev.dlen, VAR_DBX) }
                     else if subst == SUBST_DB { ev.typ == EV_EFI_VARIABLE_DRIVER_CONFIG && is_var(ev.data, ev.dlen, VAR_DB) }
                     else if subst == SUBST_KEK { ev.typ == EV_EFI_VARIABLE_DRIVER_CONFIG && is_var(ev.data, ev.dlen, VAR_KEK) }
+                    else if subst == SUBST_PK { ev.typ == EV_EFI_VARIABLE_DRIVER_CONFIG && is_var(ev.data, ev.dlen, VAR_PK) }
                     else if subst == SUBST_AUTHORITY { ev.typ == EV_EFI_VARIABLE_AUTHORITY && is_var(ev.data, ev.dlen, VAR_DB) } else { false }
                 n += 1
             }
@@ -458,11 +461,13 @@ pub fn parse_event(f: &LogFmt, p: u64) -> Option[Event] {
 const VAR_DBX: u64 = 0
 const VAR_DB: u64 = 1
 const VAR_KEK: u64 = 2
+const VAR_PK: u64 = 3
 
 /// UEFI_VARIABLE_DATA（VariableName の GUID・名前の文字数・データの長さ・名前）が変数 dbx・db（EFI_IMAGE_SECURITY_DATABASE）か
 /// KEK（EFI_GLOBAL_VARIABLE）のものか（GUID は先頭の 4 バイトで見分ける）
 fn is_var(a: u64, n: u64, which: u64) -> bool {
     if n < 32 + 6 { return false }
+    if which == VAR_PK { return rd32(a) == 0x8be4df61 && rd(a + 16) == 2 && rd32(a + 32) == 0x004B_0050 }
     if which == VAR_KEK { return rd32(a) == 0x8be4df61 && rd(a + 16) == 3 && rd32(a + 32) == 0x0045_004B && (rd32(a + 36) & 0xFFFF) == 0x4B }
     if rd32(a) != 0xd719b2cb { return false }
     if which == VAR_DB { return rd(a + 16) == 2 && rd32(a + 32) == 0x0062_0064 }

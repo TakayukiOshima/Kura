@@ -218,6 +218,86 @@ def enroll(template, out, k):
     open(out, "wb").write(bytes(d))
 
 
+def add_var(store, out, name, guid, attrs, data):
+    """変数ストア store（鍵がすでに入っているもの、例：Microsoft の鍵を登録した OVMF_VARS_4M.ms.fd）の最後の変数の後ろに、
+    認証のない変数 name を足して out に書く（例：shim の MokList。ファームウェアの外で書くので、RT のない NV | BS の変数も作れる）"""
+    d = bytearray(open(store, "rb").read())
+    hlen = struct.unpack_from("<H", d, 48)[0]
+    assert uuid.UUID(bytes_le=bytes(d[hlen:hlen + 16])) == AUTH_STORE, "unexpected variable store"
+    size = struct.unpack_from("<I", d, hlen + 16)[0]
+    p = hlen + 28
+    while struct.unpack_from("<H", d, p)[0] == 0x55AA:
+        nsz, dsz = struct.unpack_from("<II", d, p + 36)
+        p += 60 + nsz + dsz
+        p += -p % 4
+    v = _var(name, guid, attrs, data)
+    assert p + len(v) <= hlen + size and all(b == 0xFF for b in d[p:p + len(v)]), "no room in the variable store"
+    d[p:p + len(v)] = v
+    open(out, "wb").write(bytes(d))
+
+
+def list_vars(store):
+    """変数ストアの (名前, GUID, 属性, データの長さ) の並び（状態が VAR_ADDED のもの）"""
+    d = open(store, "rb").read()
+    hlen = struct.unpack_from("<H", d, 48)[0]
+    p = hlen + 28
+    out = []
+    while struct.unpack_from("<H", d, p)[0] == 0x55AA:
+        state, attrs = struct.unpack_from("<BxI", d, p + 2)
+        nsz, dsz = struct.unpack_from("<II", d, p + 36)
+        g = uuid.UUID(bytes_le=bytes(d[p + 44:p + 60]))
+        name = d[p + 60:p + 60 + nsz].decode("utf-16le").rstrip("\0")
+        if state == 0x3F:
+            out.append((name, g, attrs, dsz))
+        p += 60 + nsz + dsz
+        p += -p % 4
+    return out
+
+
+# shim（Microsoft の UEFI CA で署名された一段目のブートローダ）の MokList（Machine Owner Key）の GUID
+SHIM_LOCK = uuid.UUID("605dab50-e046-4300-abb6-3dd810dd8b23")
+
+# SBAT（shim が二段目に求める、失効の世代の表。CSV）
+SBAT = (b"sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md\n"
+        b"kura.boot,1,Kura,kura-boot,0.1,https://github.com/TakayukiOshima/Kura\n")
+
+
+def add_sbat(pe, sbat=SBAT):
+    """署名前の PE に .sbat 節（SBAT の CSV）を足す。shim 15.3 以降は Secure Boot の下で .sbat のない二段目を拒むので、
+    shim から起動できるようにブートローダに入れておく（ファームウェアが直接起動するときは使われない）。中身のない節の位置も直す"""
+    d = bytearray(pe)
+    off = struct.unpack_from("<I", d, 0x3C)[0]
+    nsec = struct.unpack_from("<H", d, off + 6)[0]
+    optsz = struct.unpack_from("<H", d, off + 20)[0]
+    opt = off + 24
+    sa, fa = struct.unpack_from("<II", d, opt + 32)
+    soh = struct.unpack_from("<I", d, opt + 60)[0]
+    secs = opt + optsz
+    names = [bytes(d[secs + 40 * i:secs + 40 * i + 8]).rstrip(b"\0") for i in range(nsec)]
+    if b".sbat" in names:
+        return bytes(d)
+    # 中身のない節（.bss のような .data）のファイルの位置 0 を、ヘッダの後ろにする（shim の PE ローダは位置 0 の節を
+    # 「ヘッダの中にある節」として拒む。中身がないので Authenticode のハッシュもファームウェアの読込みも変わらない）
+    for i in range(nsec):
+        sh = secs + 40 * i
+        if struct.unpack_from("<I", d, sh + 16)[0] == 0 and struct.unpack_from("<I", d, sh + 20)[0] == 0:
+            struct.pack_into("<I", d, sh + 20, soh)
+    assert struct.unpack_from("<I", d, opt + 112 + 4 * 8 + 4)[0] == 0, "add .sbat before signing"
+    hdr = secs + 40 * nsec
+    assert hdr + 40 <= soh and all(b == 0 for b in d[hdr:hdr + 40]), "no room for another section header"
+    end_va = max(struct.unpack_from("<I", d, secs + 40 * i + 12)[0] + struct.unpack_from("<I", d, secs + 40 * i + 8)[0] for i in range(nsec))
+    va = (end_va + sa - 1) // sa * sa
+    d += b"\0" * (-len(d) % fa)
+    raw = len(d)
+    body = sbat + b"\0" * (-len(sbat) % fa)
+    d += body
+    d[hdr:hdr + 40] = struct.pack("<8sIIIIIIHHI", b".sbat", len(sbat), va, len(body), raw, 0, 0, 0, 0, 0x40000040)
+    struct.pack_into("<H", d, off + 6, nsec + 1)
+    struct.pack_into("<I", d, opt + 56, (va + len(sbat) + sa - 1) // sa * sa)
+    struct.pack_into("<I", d, opt + 8, struct.unpack_from("<I", d, opt + 8)[0] + len(body))
+    return bytes(d)
+
+
 # ---------------- dbx（失効リスト）の更新 ----------------
 
 EFI_CERT_SHA256 = uuid.UUID("c1c41626-504c-4092-aca9-41f936934328")
@@ -282,6 +362,11 @@ def kek_auth(certs, key, cert, when=None):
 def kek_set_auth(certs, key, cert, when=None):
     """KEK を certs（X.509）で置き換える更新（\\kura\\KEK.set、追記でない書込み）。署名する鍵は PK。時刻は今の KEK より新しいこと"""
     return auth_var(b"".join(esl(c) for c in certs), key, cert, "KEK", EFI_GLOBAL, when, NV | BS | RT | TIME_AUTH)
+
+
+def pk_set_auth(cert, key, pk_cert, when=None):
+    """PK を cert（X.509 1 つ）で置き換える更新（\\kura\\PK.set）。署名する鍵は今の PK。時刻は今の PK より新しいこと"""
+    return auth_var(esl(cert), key, pk_cert, "PK", EFI_GLOBAL, when, NV | BS | RT | TIME_AUTH)
 
 
 # ---------------- 鍵の運用：外部の署名器と鍵の追加 ----------------
@@ -350,9 +435,9 @@ def main():
     import argparse
     import importlib
     import sys
-    ap = argparse.ArgumentParser(description="Secure Boot の鍵の運用：KEK・db・dbx の更新（ESP の \\kura\\KEK.upd・KEK.set・db.upd・dbx.upd）、"
+    ap = argparse.ArgumentParser(description="Secure Boot の鍵の運用：PK・KEK・db・dbx の更新（ESP の \\kura\\PK.set・KEK.upd・KEK.set・db.upd・dbx.upd）、"
                                  "ブートローダの署名、鍵の追加")
-    ap.add_argument("cmd", choices=["dbx", "db", "kek", "kek-set", "sign", "newkey"])
+    ap.add_argument("cmd", choices=["dbx", "db", "kek", "kek-set", "pk-set", "sign", "newkey"])
     ap.add_argument("--keys", help="PK・KEK・db の鍵のディレクトリ（dbx・db は KEK、kek は PK、sign は db で署名する）")
     ap.add_argument("--sign-key", help="署名する鍵（PEM）。--keys の代わり")
     ap.add_argument("--sign-cmd", help="外部の署名器のコマンド（標準入力の内容に RSA PKCS#1 v1.5・SHA-256 で署名して標準出力に書く）")
@@ -383,7 +468,11 @@ def main():
     ds = [bytes.fromhex(h) for h in a.hash] + [auth(open(p, "rb").read()) for p in a.efi]
     assert all(len(d) == 32 for d in ds), "hashes are SHA-256"
     cs = [load_cert(p) for p in a.cert]
-    if a.cmd in ("kek", "kek-set"):
+    if a.cmd == "pk-set":
+        assert len(cs) == 1 and not ds, "pk-set takes exactly one --cert (the new PK)"
+        k, c = signer_from(a, "PK")
+        data = pk_set_auth(cs[0], k, c, when)
+    elif a.cmd in ("kek", "kek-set"):
         assert cs and not ds, "kek and kek-set take --cert only"
         k, c = signer_from(a, "PK")
         data = (kek_auth if a.cmd == "kek" else kek_set_auth)(cs, k, c, when)
@@ -393,7 +482,7 @@ def main():
         data = dbx_auth(ds, k, c, when, certs=cs) if a.cmd == "dbx" else db_auth(cs, k, c, when, digests=ds)
     open(a.out, "wb").write(data)
     print("%s update with %d hash(es) and %d certificate(s) signed by %s: %s" % (
-        {"kek": "KEK", "kek-set": "KEK replacement"}.get(a.cmd, a.cmd), len(ds), len(cs), c.subject.rfc4514_string(), a.out))
+        {"kek": "KEK", "kek-set": "KEK replacement", "pk-set": "PK replacement"}.get(a.cmd, a.cmd), len(ds), len(cs), c.subject.rfc4514_string(), a.out))
 
 
 if __name__ == "__main__":

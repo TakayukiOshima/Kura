@@ -165,18 +165,28 @@ dbx に足し ktest・遠隔証明が通ること、次の起動で新しい置�
 こと、KEK でない鍵（db）で署名した更新・自分を失効させる更新・すでに入っている更新を拒む（何もしない）ことを確かめる。
 
 Secure Boot の鍵の運用（FR-01）：dbx と同じ仕組み（`boot/src/sbvar.tsr`）で、ESP の次のファイルを 1 回の起動に 1 つ（`KEK.upd`・`KEK.set`・
-`db.upd`・`dbx.upd` の順。封印し直せる置き場は 1 つなので残りは次の起動）、PCR 7 を予測して封印し直してから SetVariable で書く：
+`db.upd`・`dbx.upd`・`PK.set` の順。封印し直せる置き場は 1 つなので残りは次の起動）、PCR 7 を予測して封印し直してから SetVariable で書く：
 `\kura\KEK.upd`（KEK に X.509 の証明書を追記、PK の署名。`secureboot.py kek`）、`\kura\KEK.set`（KEK を置き換えて古い KEK を外す、
 PK の署名、時刻は今の KEK より新しいこと。`secureboot.py kek-set`）、`\kura\db.upd`（db に X.509 の証明書かハッシュを追記、KEK の署名。
 `secureboot.py db`）、`\kura\dbx.upd`（ハッシュに加えて X.509 の証明書も失効できる。`secureboot.py dbx --cert`。BOOTX64.EFI の署名に
-含まれる証明書は失効させない）。署名の鍵を入れ替えたブートローダへの更新では、ブートローダが db の X.509 の項目のうち新しいブートローダの
+含まれる証明書は失効させない）、`\kura\PK.set`（PK（プラットフォームの所有者の鍵）を X.509 の証明書 1 つで置き換える、今の PK の署名、
+時刻は今の PK より新しいこと。ファームウェアはユーザモードのまま。`secureboot.py pk-set`）。署名の鍵を入れ替えたブートローダへの更新では、ブートローダが db の X.509 の項目のうち新しいブートローダの
 署名にそのまま含まれる最初のもの（ファームウェアが試す順）を探し、db にない・ハッシュか証明書が dbx にあるもの（ファームウェアに拒まれて
 起動できなくなるもの）は断る。その項目の EV_EFI_VARIABLE_AUTHORITY の計測値でイベントログの PCR 7 を再生し、PCR 4 とあわせて予測して封印し直す。
 秘密鍵を手元に置かない署名：`secureboot.py` の `--sign-cmd`（署名する内容を標準入力で渡し、RSA PKCS#1 v1.5・SHA-256 の署名を標準出力で
 受け取る。HSM・PKCS#11 の道具など。署名は証明書の公開鍵で確かめてから使う）と `--sign-cert`、ブートローダのビルドでは
 `KURA_SB_SIGN_CMD`・`KURA_SB_SIGN_CERT`。新しい鍵は `secureboot.py newkey`。入れ替えの手順は `test-sb-rotate` のとおり：
-(1) `kek-set` で KEK を新しい鍵に置き換え、(2) 新しい KEK の署名で新しい db の証明書を足し、(3) 新しい db の鍵で署名したブートローダに更新し、
-(4) 古い db の証明書を dbx で失効させる。
+(0) `pk-set` で PK を新しい鍵に置き換え（古い PK の署名）、(1) `kek-set` で KEK を新しい鍵に置き換え（新しい PK の署名）、(2) 新しい KEK の署名で
+新しい db の証明書を足し、(3) 新しい db の鍵で署名したブートローダに更新し、(4) 古い db の証明書を dbx で失効させる。
+
+Microsoft の鍵との共存（shim）：Microsoft の鍵だけを登録した PC（db に Microsoft の UEFI CA）では、Microsoft が署名した shim（Ubuntu の
+shim-signed 15.8）を `\EFI\BOOT\BOOTX64.EFI` に、Kura のブートローダを `\EFI\BOOT\grubx64.efi` に置き、Kura の db の証明書を
+shim の MokList（Machine Owner Key。`mokutil --import` で登録するもの）に入れる。ファームウェアの db は変えない。ブートローダは署名の前に
+`.sbat` 節（shim が二段目に求める SBAT の世代、`secureboot.add_sbat`）を持ち、中身のない節のファイルの位置をヘッダの後ろにする
+（shim の PE ローダが位置 0 の節を拒むため）。ブートローダは SHIM_LOCK のプロトコルで shim から起動されたことを知り、自分のファイルを
+`grubx64.efi` として更新・dbx の検査に使う（BOOTX64.EFI の shim を書き換えない）。遠隔証明の検証器は、PCR 4 の最後のアプリが Kura の
+ブートローダで、その前が shim であることを確かめる。`test-shim` は Ubuntu の `OVMF_VARS_4M.ms.fd`（Microsoft の PK・KEK・db）に MokList を
+足した変数ストアで確かめる。
 
 TPM の遠隔証明（SR-07）：ブートローダはファームウェアのイベントログ（TCG2 の crypto agile の形式）を ExitBootServices の前に写し、
 その後で最終イベントの表（EFI_TCG2_FINAL_EVENTS_TABLE）に足された記録（ExitBootServices の PCR 5 の記録など）を後ろに足して、
@@ -462,7 +472,8 @@ SMP の試験（FR-10）：
 | test-tpm-seal | 鍵の封印 | 合格（ESP に鍵がなくても 2 回目に /data を読める。ブートローダを 1 バイト変えると TPM が鍵を出さず、ストレージは使えない） |
 | test-rollback | ディスク全体の差戻し・古い版のイメージ | 合格（ブロックサーバが「ROLLBACK DETECTED」として拒む。版 2 の後の版 1 はブートローダが拒む） |
 | AT-1〜AT-5 | TPM の遠隔証明（SR-07） | 合格（AT-1：ブートローダが渡したイベントログ（約 8.5 KiB、40 件、ExitBootServices の記録を含む）を再生した PCR 0〜9 が TPM の値とすべて一致。AT-2：nonce を入れた Quote の extraData と pcrDigest が正しい。AT-3：遠隔証明の権限のない送信権では Quote もログも拒まれる。AT-4：ホストの検証者が TCP で AK と EK の結び付き（ActivateCredential）・Quote の署名と nonce・ログの再生・参照値・EK の証明書（swtpm_localca の根の CA ← 中間の CA ← EK の証明書、公開鍵が EK と一致、偽の証明書は拒む）を確かめ、合格と通知する（`ATTEST-CHECK: PASS`）。AT-5：製造者が NV に入れた EK の証明書（1016 バイトの DER）を少しずつ読め、権限のない送信権では拒まれる） |
-| test-sb-rotate | Secure Boot の鍵の入れ替え（KEK・db）と古い鍵の失効 | 合格（6 回の起動：KEK を PK の署名で置き換え → 新しい KEK の署名で db に新しい証明書 → 新しい db の鍵で外部の署名器（openssl、秘密鍵を Python に読ませない）が署名したブートローダに更新し、PCR 4 と PCR 7（検証する db の証明書の記録）を予測して封印し直す → 新しいブートローダが鍵を取り出し、古い db の証明書を dbx で失効 → 入れ替え後も鍵が出て ktest・遠隔証明が合格。古い鍵のブートローダは Access Denied。古い KEK・db の鍵、KEK の鍵で署名した KEK の更新はファームウェアが拒み、動いているブートローダの証明書の失効と、失効した鍵で署名したブートローダへの更新はブートローダが断る） |
+| test-sb-rotate | Secure Boot の鍵の入れ替え（PK・KEK・db）と古い鍵の失効 | 合格（7 回の起動：PK を古い PK の署名で置き換え（PCR 7 を予測して封印し直す）→ KEK を新しい PK の署名で置き換え → 新しい KEK の署名で db に新しい証明書 → 新しい db の鍵で外部の署名器（openssl、秘密鍵を Python に読ませない）が署名したブートローダに更新し、PCR 4 と PCR 7（検証する db の証明書の記録）を予測して封印し直す → 新しいブートローダが鍵を取り出し、古い db の証明書を dbx で失効 → 入れ替え後も鍵が出て ktest・遠隔証明が合格。古い鍵のブートローダは Access Denied。古い KEK・db の鍵、KEK の鍵で署名した KEK の更新、古い PK で署名した KEK の追記と PK の置き換えはファームウェアが拒み、2 つの証明書の PK はブートローダが断り、動いているブートローダの証明書の失効と、失効した鍵で署名したブートローダへの更新はブートローダが断る） |
+| test-shim | Microsoft の鍵との共存（shim） | 合格（Microsoft の PK・KEK・db だけを登録したファームウェアで、Microsoft が署名した shim 15.8 → MokList の Kura の証明書で確かめた Kura のブートローダ → ktest がすべて合格し、遠隔証明の検証器が PCR 4 の shim と Kura のブートローダを確かめる。Kura のブートローダを直接起動するとファームウェアが Access Denied、MokList がなければ shim が Verification failed） |
 | test-dbx | Secure Boot の dbx の更新 | 合格（KEK の署名の更新で、ブートローダが PCR 7 を予測して置き場 B に封印し直してから dbx に足し、次の起動は置き場 B から鍵が出て A を消す。失効させたブートローダはファームウェアが Access Denied。db の鍵の署名の更新はファームウェアが拒み、自分を失効させる更新はブートローダが拒み、同じ更新の再適用は何もしない） |
 | test-fw-update | ファームウェアの更新（PCR 0） | 合格（署名した申込みで、置き場 B に「次の 1 回の起動だけ PCR 0 を見ない」封印を作る。版の文字列を変えた OVMF で起動すると窓から鍵が出て、置き場 A に新しい PCR 0 で封印し直し、B を消す。古いファームウェアの申込みと署名の壊れた申込みは拒む。窓を開いた後に鍵を使わない起動を挟むと、TPM のリセットの回数が合わず鍵は出ない） |
 | test-fw-ref | ファームウェアの更新（ベンダの参照値による PCR 0 の予測） | 合格（参照機（使い捨ての TPM）で計測した更新後のファームウェアの PCR 0 のイベントの並びは、extend すると表示された PCR 0 になる。開発用の鍵で署名した偽の参照値は拒む。ベンダの参照値（SVN 2）で置き場 B に予測した PCR 0 で封印し（窓は開かない）、新しいファームウェアでは置き場 B から通常のポリシーで鍵が出て置き場 A を消す（ktest・遠隔証明も合格）。古いファームウェアの参照値（SVN 1）は TPM の記録で拒む。ファームウェアを戻すと鍵は出ない） |
@@ -519,7 +530,7 @@ SMP の試験（FR-10）：
 
 | 要件 | 状態 | 内容 |
 |---|---|---|
-| FR-01 | ○ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 による計測ブートと鍵の封印に対応（SR-07）。UEFI Secure Boot：ブートローダは db の鍵で Authenticode 署名され（`tools/secureboot.py`）、ファームウェアが確かめてから動く。信頼の連鎖はファームウェア → ブートローダ（Authenticode、RSA 2048・SHA-256）→ カーネル・initrd（Ed25519）→ root task。ブートローダは変数 SecureBoot・SetupMode を読んで状態を Handoff・BootInfo・ServerInfo で渡し（SB-1）、Secure Boot の下では署名のない新しいブートローダへの更新を拒む。ファームウェアが未署名・改ざん・db にない鍵のブートローダを拒むことは `test-secureboot` で確かめる。鍵は開発用（`keys/secureboot/`）。dbx（失効）の更新：KEK の鍵で署名した更新（`tools/secureboot.py dbx`）をブートローダが確かめて（自分を失効させない、すでにあれば何もしない）SetVariable で追記し、TPM の封印は PCR 7 を予測して封印し直す（`test-dbx`）。鍵の入れ替え：KEK の追記・置き換え（PK の署名）、db の追記（KEK の署名）、dbx での証明書の失効、署名の鍵を変えたブートローダへの更新（PCR 4・7 を予測）、外部の署名器（HSM）での署名（`test-sb-rotate`）。PK の入れ替えと、Microsoft の鍵との共存（shim）はない |
+| FR-01 | ○ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 による計測ブートと鍵の封印に対応（SR-07）。UEFI Secure Boot：ブートローダは db の鍵で Authenticode 署名され（`tools/secureboot.py`）、ファームウェアが確かめてから動く。信頼の連鎖はファームウェア → ブートローダ（Authenticode、RSA 2048・SHA-256）→ カーネル・initrd（Ed25519）→ root task。ブートローダは変数 SecureBoot・SetupMode を読んで状態を Handoff・BootInfo・ServerInfo で渡し（SB-1）、Secure Boot の下では署名のない新しいブートローダへの更新を拒む。ファームウェアが未署名・改ざん・db にない鍵のブートローダを拒むことは `test-secureboot` で確かめる。鍵は開発用（`keys/secureboot/`）。dbx（失効）の更新：KEK の鍵で署名した更新（`tools/secureboot.py dbx`）をブートローダが確かめて（自分を失効させない、すでにあれば何もしない）SetVariable で追記し、TPM の封印は PCR 7 を予測して封印し直す（`test-dbx`）。鍵の入れ替え：KEK の追記・置き換え（PK の署名）、db の追記（KEK の署名）、dbx での証明書の失効、署名の鍵を変えたブートローダへの更新（PCR 4・7 を予測）、外部の署名器（HSM）での署名、PK の置き換え（今の PK の署名。`test-sb-rotate`）。Microsoft の鍵との共存：Microsoft が署名した shim から、MokList の Kura の証明書で確かめたブートローダを起動できる（`.sbat` 節つき。`test-shim`） |
 | FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
 | FR-03 | ○ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）、CPU アフィニティの指定（policy.toml の core、TCB の SetAffinity） |
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
@@ -642,7 +653,7 @@ GitHub Actions のランナー（KVM。ランナー自体が仮想マシンな�
 ## 今後の作業
 
 ロックのさらなる細分化（PR-10：IPC・割込みの経路をオブジェクトごとのロックへ。今はロックを持つ時間を短くし、時刻の読取りと yield をロックの外に出したところまで）、ノードをまたぐスレッドの移動に合わせたメモリの移動、AMD-Vi の 128 ビットの割込みの項目（x2APIC で APIC ID が 255 を超えるコアへの割込み）、
-Secure Boot の PK の入れ替えと shim（Microsoft の UEFI CA との共存）、NIC のマルチキュー（RSS）、
+NIC のマルチキュー（RSS）、
 Linux 互換（AVX-512 の状態（XSAVE の領域が TCB に収まらないため有効にしていない））、Isabelle/HOL・Coq による証明、実機（入れ子でない仮想化を含む）での性能測定と、システムコール・IPC の経路の短縮（PR-01〜PR-03 は GitHub Actions の KVM で未達）。
 
 ## 履歴

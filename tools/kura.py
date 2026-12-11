@@ -61,7 +61,8 @@ def use_secureboot():
 
 def sign_loader(pe):
     """ブートローダを Secure Boot の db の鍵で署名する（Authenticode）。KURA_SB_SIGN_CMD と KURA_SB_SIGN_CERT があれば、
-    秘密鍵を手元に置かない外部の署名器（HSM など、secureboot.ExternalKey）で署名する"""
+    秘密鍵を手元に置かない外部の署名器（HSM など、secureboot.ExternalKey）で署名する。署名の前に .sbat 節を足す（shim から起動できるように）"""
+    pe = secureboot.add_sbat(pe)
     cmd = os.environ.get("KURA_SB_SIGN_CMD")
     if cmd:
         c = secureboot.load_cert(os.environ["KURA_SB_SIGN_CERT"])
@@ -2027,6 +2028,26 @@ def uuid_le(b):
     return str(uuid.UUID(bytes_le=bytes(b)))
 
 
+OVMF_VARS_MS = os.environ.get("KURA_OVMF_VARS_MS", "/usr/share/OVMF/OVMF_VARS_4M.ms.fd")
+
+
+def shim_image():
+    """Microsoft の UEFI CA で署名された shim（Ubuntu の shim-signed）。KURA_SHIM、なければ apt-get download で取ってきて展開する"""
+    p = os.environ.get("KURA_SHIM")
+    if p:
+        return open(p, "rb").read()
+    d = os.path.join(BUILD, "shim")
+    for f in ("shimx64.efi.dualsigned", "shimx64.efi.signed.latest", "shimx64.efi.signed"):
+        q = os.path.join(d, "x", "usr", "lib", "shim", f)
+        if os.path.exists(q):
+            return open(q, "rb").read()
+    os.makedirs(d, exist_ok=True)
+    subprocess.run(["apt-get", "download", "shim-signed"], cwd=d, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deb = [f for f in os.listdir(d) if f.endswith(".deb")][0]
+    subprocess.run(["dpkg-deb", "-x", os.path.join(d, deb), os.path.join(d, "x")], check=True)
+    return shim_image()
+
+
 def probe_vars(name, vars_from):
     p = os.path.join(BUILD, "sb", name + "-vars.fd")
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -2365,6 +2386,7 @@ def main():
         k = secureboot.keys(SB_KEYS)
         kd = os.path.join(BUILD, "sb-rotate-keys")
         shutil.rmtree(kd, ignore_errors=True)
+        pk2 = secureboot.new_key(kd, "PK2", "Kura Secure Boot PK (rotated)")
         kek2 = secureboot.new_key(kd, "KEK2", "Kura Secure Boot KEK (rotated)")
         db2 = secureboot.new_key(kd, "db2", "Kura Secure Boot db (rotated)")
         # 新しい db の鍵の署名は外部の署名器（ここでは openssl。本番では HSM）で行い、Python には秘密鍵を読ませない
@@ -2376,8 +2398,11 @@ def main():
             fat_build(files, ESP_IMAGE)
             outs.append(qemu(timeout=t)[1])
             # KEK は置き換える（古い KEK を外す。追記でない書込みなので、登録時（2026-01-01）より新しい時刻）
-            steps = [("KURA/KEK.SET", secureboot.kek_set_auth([kek2[1]], *k["PK"], when=datetime.datetime(2026, 7, 1)),
-                      "a KEK replacement with a new KEK (signed by the PK)"),
+            # PK（プラットフォームの所有者の鍵）を置き換え、以後の KEK の変更は新しい PK で署名する
+            steps = [("KURA/PK.SET", secureboot.pk_set_auth(pk2[1], *k["PK"], when=datetime.datetime(2026, 6, 15)),
+                      "a PK replacement with a new PK (signed by the old PK)"),
+                     ("KURA/KEK.SET", secureboot.kek_set_auth([kek2[1]], *pk2, when=datetime.datetime(2026, 7, 1)),
+                      "a KEK replacement with a new KEK (signed by the new PK)"),
                      ("KURA/DB.UPD", secureboot.db_auth([db2[1]], *kek2), "a new db certificate (signed by the new KEK)")]
             for name, data, what in steps:
                 files = fat_read(ESP_IMAGE)
@@ -2411,7 +2436,7 @@ def main():
             fat_build(files, ESP_IMAGE)
             outs.append(qemu(timeout=t)[1])
             # 確かめ：古い鍵のブートローダは拒まれ、新しいものは動く。拒む更新
-            until = rb"(KEK|db|dbx) update (refused|: all)[^\n]*\n|(KEK|db|dbx) updated[^\n]*\n"
+            until = rb"(PK|KEK|db|dbx) update (refused|: all)[^\n]*\n|(PK|KEK|db|dbx) updated[^\n]*\n"
             o1 = sb_probe("rot-old", v1, vars_from=vars_fd)
             o2 = sb_probe("rot-new", v2, vars_from=vars_fd)
             other = hashlib.sha256(b"kura: rotate").digest()
@@ -2419,7 +2444,14 @@ def main():
             o4 = sb_probe("rot-kek-forged", v2, stage={"kura/KEK.upd": secureboot.kek_auth([db2[1]], *kek2)}, vars_from=vars_fd, until=until)
             o5 = sb_probe("rot-dbx-self", v2, stage={"kura/dbx.upd": secureboot.dbx_auth([], *kek2, certs=[db2[1]])}, vars_from=vars_fd, until=until)
             o6 = sb_probe("rot-old-kek", v2, stage={"kura/db.upd": secureboot.db_auth([], *k["KEK"], digests=[other])}, vars_from=vars_fd, until=until)
-            o8 = sb_probe("rot-kek-append", v2, stage={"kura/KEK.upd": secureboot.kek_auth([k["KEK"][1]], *k["PK"])}, vars_from=vars_fd, until=until)
+            o8 = sb_probe("rot-kek-append", v2, stage={"kura/KEK.upd": secureboot.kek_auth([k["KEK"][1]], *pk2)}, vars_from=vars_fd, until=until)
+            # 古い PK はもう効かない：古い PK で署名した KEK の追記・PK の置き換えはファームウェアが拒む。PK に 2 つの証明書はブートローダが断る
+            o9 = sb_probe("rot-old-pk-kek", v2, stage={"kura/KEK.upd": secureboot.kek_auth([db2[1]], *k["PK"])}, vars_from=vars_fd, until=until)
+            o10 = sb_probe("rot-old-pk-pk", v2, stage={"kura/PK.set": secureboot.pk_set_auth(k["PK"][1], *k["PK"], when=datetime.datetime(2026, 8, 1))},
+                           vars_from=vars_fd, until=until)
+            two = secureboot.auth_var(secureboot.esl(k["PK"][1]) + secureboot.esl(pk2[1]), pk2[0], pk2[1], "PK", secureboot.EFI_GLOBAL,
+                                      datetime.datetime(2026, 8, 1), secureboot.NV | secureboot.BS | secureboot.RT | secureboot.TIME_AUTH)
+            o11 = sb_probe("rot-pk-two", v2, stage={"kura/PK.set": two}, vars_from=vars_fd, until=until)
             # 古い db の鍵で署名した版 3 への更新は、ブートローダが断る（ファームウェアに拒まれて起動できなくなるため）
             v3 = secureboot.sign(secureboot.strip(v2), k["db"][0], k["db"][1], authenticode)
             st = {}
@@ -2429,11 +2461,13 @@ def main():
         finally:
             ESP_IMAGE = None
             KEEP_VARS = False
-        out1, out2, out3, out4, out5, out6 = outs
+        out1, out1b, out2, out3, out4, out5, out6 = outs
         ok1 = "sealed to PCR 0, 2, 4, 7, 8 in slot A" in out1 and "KTEST: ALL PASSED" in out1
-        ok2 = ("KEK updated: replaced by 1 certificate(s) (signed by the PK" in out2 and "for the new KEK (predicted PCR 7" in out2
-               and "KTEST: ALL PASSED" in out2)
-        ok3 = ("machine key unsealed from slot B" in out3 and "db updated: 1 certificate(s) and 0 hash(es) added (signed by a KEK" in out3
+        okpk = ("PK updated: replaced by 1 certificate(s) (signed by the PK" in out1b and "for the new PK (predicted PCR 7" in out1b
+                and "KTEST: ALL PASSED" in out1b)
+        ok2 = ("machine key unsealed from slot B" in out2 and "KEK updated: replaced by 1 certificate(s) (signed by the PK" in out2
+               and "for the new KEK (predicted PCR 7" in out2 and "KTEST: ALL PASSED" in out2)
+        ok3 = ("machine key unsealed from slot" in out3 and "db updated: 1 certificate(s) and 0 hash(es) added (signed by a KEK" in out3
                and "for the new db (predicted PCR 7" in out3 and "KTEST: ALL PASSED" in out3)
         ok4 = ("signed by another db certificate; PCR 7 will change" in out4 and "for the new boot loader (predicted PCR 4" in out4
                and ", PCR 7 " in out4 and "boot loader version 2 installed" in out4 and installed and "KTEST: ALL PASSED" in out4)
@@ -2447,11 +2481,14 @@ def main():
                and "dbx update refused: it revokes the certificate that signs" in o5
                and "db update refused: the firmware rejected it: security violation" in o6
                and "KEK updated: 1 certificate(s) and 0 hash(es) added (signed by the PK" in o8
-               and "boot loader update refused: the certificate that signs the new boot loader is revoked in dbx" in o7)
-        print("\nkura: provision %s / new KEK %s / new db certificate %s / loader signed by the new key (PCR 4+7 predicted) %s"
+               and "boot loader update refused: the certificate that signs the new boot loader is revoked in dbx" in o7
+               and "KEK update refused: the firmware rejected it: security violation" in o9
+               and "PK update refused: the firmware rejected it: security violation" in o10
+               and "PK update refused: the PK must be exactly one X.509 certificate" in o11)
+        print("\nkura: provision %s / new PK %s / new KEK %s / new db certificate %s / loader signed by the new key (PCR 4+7 predicted) %s"
               " / old db certificate revoked %s / unseal after rotation %s / old-key loader denied %s / bad updates refused %s"
-              % tuple("ok" if x else "NG" for x in (ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8)))
-        ok = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7 and ok8
+              % tuple("ok" if x else "NG" for x in (ok1, okpk, ok2, ok3, ok4, ok5, ok6, ok7, ok8)))
+        ok = ok1 and okpk and ok2 and ok3 and ok4 and ok5 and ok6 and ok7 and ok8
         print("kura: Secure Boot key rotation", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-fw-update":
@@ -2694,6 +2731,54 @@ def main():
             " ".join(sorted(workers)) or "none", " ".join(sorted(served)) or "none", "ok" if wk else "NOT the workers"))
         ok = ok and wk
         print("\nkura: T-12 (nginx)", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "test-shim":
+        # FR-01（運用）：Microsoft の鍵だけを登録した PC（db に Microsoft の UEFI CA）で、Microsoft の署名つきの shim を一段目にして
+        # Kura のブートローダを起動する。Kura の db の証明書はファームウェアの db には入れず、shim の MokList（Machine Owner Key）にだけ置く。
+        # ファームウェアは shim を、shim は MokList で Kura のブートローダ（.sbat 節つき）を確かめる。Kura のブートローダを直接起動すると
+        # ファームウェアが拒み、MokList がなければ shim が拒む
+        if not use_secureboot():
+            sys.exit("kura: test-shim needs the Secure Boot OVMF")
+        build()
+        new_disk()
+        t = int(os.environ.get("KURA_TIMEOUT", "600"))
+        shim = shim_image()
+        k = secureboot.keys(SB_KEYS)
+        L = "EFI/BOOT/BOOTX64.EFI"
+        loader = esp_files()[L]
+        msv = os.path.join(BUILD, "OVMF_VARS_ms.fd")
+        mokv = os.path.join(BUILD, "OVMF_VARS_mok.fd")
+        shutil.copy(OVMF_VARS_MS, msv)
+        # MokList は NV | BS（RT のある MokList を shim は信用しない）。中身は Kura の db の証明書の EFI_SIGNATURE_LIST
+        secureboot.add_var(OVMF_VARS_MS, mokv, "MokList", secureboot.SHIM_LOCK, secureboot.NV | secureboot.BS, secureboot.esl(k["db"][1]))
+        ms_db = [n for n, g, _, _ in secureboot.list_vars(msv) if n == "db"]
+        vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
+        shutil.copy(mokv, vars_fd)
+        ESP_IMAGE = os.path.join(BUILD, "esp.img")
+        KEEP_VARS = True
+        try:
+            files = esp_files()
+            files[L] = shim
+            files["EFI/BOOT/GRUBX64.EFI"] = loader
+            fat_build(files, ESP_IMAGE)
+            out = qemu(timeout=t)[1]
+        finally:
+            ESP_IMAGE = None
+            KEEP_VARS = False
+        until = rb"Verification failed[^\n]*\n|signature OK \(Ed25519\)"
+        o1 = sb_probe("shim-direct", loader, vars_from=msv)
+        o2 = sb_probe("shim-no-mok", shim, stage={"EFI/BOOT/grubx64.efi": loader}, vars_from=msv, until=until)
+        o3 = sb_probe("shim-mok", shim, stage={"EFI/BOOT/grubx64.efi": loader}, vars_from=mokv, until=until)
+        ok1 = ("started by shim" in out and "UEFI Secure Boot: enabled" in out and "signature OK (Ed25519)" in out
+               and "KTEST: ALL PASSED" in out and bool(ms_db))
+        ok2 = "Access Denied" in o1 and "KURA-BOOT" not in o1
+        ok3 = "Verification failed" in o2 and "signature OK (Ed25519)" not in o2
+        ok4 = "started by shim" in o3 and "signature OK (Ed25519)" in o3
+        print("\nkura: boot through shim with the Kura key in MokList (full boot, ktest) %s / Kura loader without shim denied by the"
+              " Microsoft-keyed firmware %s / shim refuses the loader without MokList %s / probe through shim %s"
+              % tuple("ok" if x else "NG" for x in (ok1, ok2, ok3, ok4)))
+        ok = ok1 and ok2 and ok3 and ok4
+        print("kura: shim (Microsoft UEFI CA coexistence)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-secureboot":
         # FR-01：ファームウェア（OVMF、Secure Boot 有効、PK・KEK・db は keys/secureboot の鍵）が、db の鍵で署名したブートローダだけを動かすこと。
