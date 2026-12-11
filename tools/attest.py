@@ -289,8 +289,15 @@ def reference(esp, authenticode=None):
         if isinstance(esp, dict):
             return esp[rel.upper()]
         return open(os.path.join(esp, rel), "rb").read()
-    return {"kernel": hashlib.sha256(rd("kura/kernel.elf")).digest(), "initrd": hashlib.sha256(rd("kura/initrd.img")).digest(),
-            "sig": hashlib.sha256(rd("kura/boot.sig")).digest(), "loader": authenticode(rd("EFI/BOOT/BOOTX64.EFI"))}
+    def has(rel):
+        return rel.upper() in esp if isinstance(esp, dict) else os.path.exists(os.path.join(esp, rel))
+    ref = {"kernel": hashlib.sha256(rd("kura/kernel.elf")).digest(), "initrd": hashlib.sha256(rd("kura/initrd.img")).digest(),
+           "sig": hashlib.sha256(rd("kura/boot.sig")).digest(), "loader": authenticode(rd("EFI/BOOT/BOOTX64.EFI")), "shim": None}
+    # shim から起動する ESP（BOOTX64.EFI が shim、Kura のブートローダは grubx64.efi）：PCR 4 は shim の後に Kura のブートローダ
+    if has("EFI/BOOT/GRUBX64.EFI"):
+        ref["shim"] = ref["loader"]
+        ref["loader"] = authenticode(rd("EFI/BOOT/GRUBX64.EFI"))
+    return ref
 
 
 def check_ek_cert(der, ek, cas, check):
@@ -406,6 +413,8 @@ def verify(host, port, ref, report, secure_boot=None, negative=True, ek_cas=None
         check(ipl == [ref["kernel"], ref["initrd"], ref["sig"]], "PCR 9: kernel.elf, initrd.img, boot.sig are the expected images")
         apps = [d for p, t, d, x in events if p == 4 and t == EV_EFI_BOOT_SERVICES_APPLICATION]
         check(apps and apps[-1] == ref["loader"], "PCR 4: the boot loader is the expected one (Authenticode %s..)" % ref["loader"].hex()[:16])
+        if ref.get("shim") is not None:
+            check(len(apps) >= 2 and apps[-2] == ref["shim"], "PCR 4: started by the expected shim (Authenticode %s..)" % ref["shim"].hex()[:16])
         check(any(p == 8 and x == b"kura: boot loader done" for p, t, d, x in events), "PCR 8: the boot loader closed the sealed secrets")
         sb = [uefi_var(x)[1] for p, t, d, x in events if p == 7 and t == EV_EFI_VARIABLE_DRIVER_CONFIG and uefi_var(x)[0] == "SecureBoot"]
         state = sb[0] == b"\x01" if sb else False

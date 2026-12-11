@@ -264,7 +264,7 @@ SBAT = (b"sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SB
 
 def add_sbat(pe, sbat=SBAT):
     """署名前の PE に .sbat 節（SBAT の CSV）を足す。shim 15.3 以降は Secure Boot の下で .sbat のない二段目を拒むので、
-    shim から起動できるようにブートローダに入れておく（ファームウェアが直接起動するときは使われない）"""
+    shim から起動できるようにブートローダに入れておく（ファームウェアが直接起動するときは使われない）。中身のない節の位置も直す"""
     d = bytearray(pe)
     off = struct.unpack_from("<I", d, 0x3C)[0]
     nsec = struct.unpack_from("<H", d, off + 6)[0]
@@ -276,6 +276,12 @@ def add_sbat(pe, sbat=SBAT):
     names = [bytes(d[secs + 40 * i:secs + 40 * i + 8]).rstrip(b"\0") for i in range(nsec)]
     if b".sbat" in names:
         return bytes(d)
+    # 中身のない節（.bss のような .data）のファイルの位置 0 を、ヘッダの後ろにする（shim の PE ローダは位置 0 の節を
+    # 「ヘッダの中にある節」として拒む。中身がないので Authenticode のハッシュもファームウェアの読込みも変わらない）
+    for i in range(nsec):
+        sh = secs + 40 * i
+        if struct.unpack_from("<I", d, sh + 16)[0] == 0 and struct.unpack_from("<I", d, sh + 20)[0] == 0:
+            struct.pack_into("<I", d, sh + 20, soh)
     assert struct.unpack_from("<I", d, opt + 112 + 4 * 8 + 4)[0] == 0, "add .sbat before signing"
     hdr = secs + 40 * nsec
     assert hdr + 40 <= soh and all(b == 0 for b in d[hdr:hdr + 40]), "no room for another section header"
