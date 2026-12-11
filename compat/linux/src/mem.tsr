@@ -601,16 +601,33 @@ pub fn mmap_anon(len: u64, prot: u64) -> i64 {
     // 表に入る数より多いページは作れない
     if len > (NP as u64) * 4096 { return -12 }
     let n = (len + 0xFFF) & !0xFFF
-    // SAFETY: 同上
-    let base = unsafe { MMAP_NEXT }
+    let base = take_range(n)
+    if base == 0 { return -12 }
     let mut va = base
     while va < base + n {
         if !new_page(va, if prot == 0 { PROT_READ } else { prot }) { return -12 }
         va += 4096
     }
-    // SAFETY: 同上（範囲の間に未マップのページを 1 つ置く）
-    unsafe { MMAP_NEXT = base + n + 4096 }
     base as i64
+}
+
+/// MMAP_NEXT から n バイトの空いた範囲を取り、MMAP_NEXT を進める（範囲の後に未マップのページを 1 つ置く）。
+/// MAP_FIXED で置いたページがあれば、その先から探し直す（そのまま返すと既にあるページを新しい領域として渡し、
+/// 読むだけのページに書いて互換レイヤが落ちた。ファジングで見つけた）。取れなければ 0
+fn take_range(n: u64) -> u64 {
+    // SAFETY: 互換レイヤは単一スレッド
+    let mut base = unsafe { MMAP_NEXT }
+    let mut va = base
+    while va < base + n {
+        if !app_range(base, n) { return 0 }
+        if find(va).is_some() {
+            base = va + 4096
+        }
+        va += 4096
+    }
+    // SAFETY: 同上
+    unsafe { MMAP_NEXT = base + n + 4096 }
+    base
 }
 
 /// [addr, addr+len) にアプリのページを置いてよいか（互換レイヤの領域・スタックの上と重ならない）
@@ -943,12 +960,8 @@ pub fn reserve(len: u64) -> i64 {
     if len == 0 { return -22 }
     if len > (NP as u64) * 4096 { return -12 }
     let n = (len + 0xFFF) & !0xFFF
-    // SAFETY: 同上
-    unsafe {
-        let base = MMAP_NEXT
-        MMAP_NEXT = base + n + 4096
-        base as i64
-    }
+    let base = take_range(n)
+    if base == 0 { -12 } else { base as i64 }
 }
 
 // ---------------- /data・/tmp のファイルのページキャッシュ ----------------
