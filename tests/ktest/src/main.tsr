@@ -2214,7 +2214,7 @@ fn net_ring_tests() {
 /// ホストのエコーサーバへ 16 本の TCP の接続を張って閉じる（接続ごとに自分のポートが違う）。それまでの通信と合わせて、
 /// 両方のキューでフレームを受け、デバイスが書き戻したハッシュ・種類・キューがドライバの計算（Toeplitz・振り分けの表）とすべて一致すること
 fn net_rss_test() {
-    let (_, _, on) = tcp_stats(6)
+    let (_, on, _) = tcp_stats(6)
     if on == 0 {
         io.puts("KTEST: N-18 SKIP the NIC has one receive queue (RSS needs the e1000e driver with two MSI-X vectors: tools/kura.py test-drivers)\n")
         return
