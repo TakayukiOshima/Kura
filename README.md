@@ -247,7 +247,7 @@ QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`p
 `move_pages`（ページのノードの問合せと 1 ページずつの移動）と `getcpu`（コアとノード）も扱う。互換レイヤ自身のメモリとページテーブルは動かさない。
 
 単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
-形式検証：`python3 verify/z3/check.py`、TLA+ は `verify/README.md` を参照。
+形式検証：`python3 verify/z3/check.py`、Coq の証明は `verify/coq/check.sh`（`coqc` が要る）、TLA+ は `verify/README.md` を参照。
 
 ## CI とファジング（NR-03）
 
@@ -265,7 +265,7 @@ tools/ci.sh integration
 tools/ci.sh fuzz
 ```
 
-- `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）、ケイパビリティを複製する操作がカーネルにないことの検査（`python3 tools/kura.py check-cap`、LR-05）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
+- `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）、ケイパビリティを複製する操作がカーネルにないことの検査（`python3 tools/kura.py check-cap`、LR-05）、Coq の証明の検査（`verify/coq/check.sh`、SR-12：すべての証明が通り、主な定理が公理に頼っていないこと）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
 - `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・`test-drivers`・`test-iommu`・1 コアの `test-ipc-stress`（6 回）・1 コアと 2 コアの `test`。
@@ -399,7 +399,7 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む。TCP のソケットはネットワークサーバとの共有リングで運ぶ `compat/linux/src/ring.tsr`。ELF と動的リンカの読込み・execve は `exec.tsr`、fork したプロセスは `proc.tsr`。NUMA のページの移動は `mem.tsr`） | 4,159 |
 | `tests/ktest` | 結合テスト | 1,019 |
 | `tests/linux` | 互換レイヤの試験用の Linux 実行ファイル（C、libc なし。Linux 上と Kura 上で同じ結果になる）：`hello.c`（機能の試験）、`httpd.c`（HTTP サーバ）、`dyn.c`（musl と glibc で動的リンクする libc を使うプログラム） | — |
-| `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
+| `verify/` | Z3 の自動検証、Coq の証明（CDT・revoke・fastpath・権限の連鎖）、TLA+ の仕様とモデル検査 | — |
 | `tools/kura.py` | ビルド・イメージ作成・署名・QEMU 実行・テスト判定 | — |
 | `tools/attest.py` | 遠隔証明の検証者（EK の証明書のチェーンと EK との一致、MakeCredential、Quote の署名と nonce、イベントログの再生、参照値の照合） | — |
 | `tools/secureboot.py` | Secure Boot の鍵・Authenticode 署名・OVMF の変数ストアへの登録・KEK・db・dbx の更新・外部の署名器（HSM） | — |
@@ -565,7 +565,7 @@ SMP の試験（FR-10）：
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
 | SR-10 | ○ | 鍵用のメモリ領域（`kernel/src/mm/keymem.tsr`）。カーネルは起動時に 2 MiB（2 MiB 境界）を切り出して 0 で埋め、自分の物理メモリの写像から外す（写像の 2 MiB ページを 1 枚消す。自己検査で確認）。カーネル自身が触るのは 0 で埋めるときと機械の秘密を置くときだけで、カーネル用の表にだけある 1 ページの窓に一時的にマップし、外したら TLB を全部（全 PCID・グローバル）消す。領域は鍵用の Untyped（`SLOT_KEY_UNTYPED`）として root task に渡り、そこから作れるのは 4 KiB の Frame とより小さい鍵用の Untyped だけ（カーネルオブジェクトは置けない）。鍵用の Frame は複製（Copy・Mint・IPC）・DMA・物理アドレスの取得・実行可のマップ・IPC バッファへの使用ができず、移動だけができる。作るときと最後のケイパビリティが消えたとき（Delete・Revoke・サーバの再起動）に 0 で埋める（KM-1〜4）。機械の秘密はカーネルが鍵用の Frame（`SLOT_MACHINE_KEY`）に置き、BootInfo・root task のメモリには写さない。root task はポリシーの `key_kib` を持つサーバ（鍵管理サーバ）に、鍵用のページ（`KEY_VA`）とスタックを鍵用のメモリから与え、機械の秘密の Frame を読取専用でマップする。ブートローダは TPM のコマンド・応答の入れ物と手元の写しを 0 で埋め、カーネルはファームウェアが起動中に使ったメモリ（ファイルのキャッシュなど）を使う前に 0 で埋める。結合テストはゲストの物理メモリを QMP で書き出し、機械の秘密が鍵用の領域の外にないことを確かめる（`KEY-CHECK`）。ストレージの鍵を受け取ったブロックサーバ側の鍵は通常のメモリ、ファームウェアの実行時の領域・TPM の内部は対象外 |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記して /data/audit に永続化（FR-27）。サーバからのイベントは非同期の送信（nbsend）のため、監査サーバがディスクへ書いている間に届いたものは失われうる（カーネルの記録はリングを通るので失われず、追い越されたときは件数を記録） |
-| SR-12 | △ | Z3 で 12 性質、TLA+ で 2 モデルを検査（`verify/`）。Isabelle/HOL・Coq の証明は未着手 |
+| SR-12 | ○ | Z3 で 12 性質、TLA+ で 3 モデルを検査し、Coq で 18 定理を上限なしに証明（`verify/`）。Coq：CDT の挿入・取外し・Move が DFS 順と prev・next のリンクを保つこと（CTE の欄の書換えの水準で）、revoke のループが毎回子孫のない CTE だけを消して止まり子孫を残さないこと、fastpath が最も高い優先度のスレッドを動かし、同じ優先度の他のスレッドがなければ slowpath と結果が一致すること、derive を何回重ねても権限が増えず badge が変わらないこと。CI で毎回検査する。対象の関数は手作業で写している（Tsurugi からの自動の出力は LR-12）。Isabelle/HOL は使わない（Coq で代える） |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
 | LR-05 | ○ | Cap は Copy・Clone を持たない型で、新しいケイパビリティは `derive()`（権限を縮めた子）でしか作れない。複製の `dup()` は廃止した。読むだけのときは `CapView`（Copy だが Cap に戻せず、スロットに入れられない写し）を使い、移動は元を空にする `take()` で行う。CI（`tools/kura.py check-cap`）で、Cap に derive がないこと・`dup` がないこと・Cap を語から組み立てるのが `null`・`new`・`take` だけであること・CapView から Cap を作れないことを確かめる |
 | LR-08、LR-10、LR-12 | × | 非同期ランタイム、AArch64・RISC-V、検証用 IR の出力 |
@@ -660,7 +660,7 @@ GitHub Actions のランナー（KVM。ランナー自体が仮想マシンな�
 
 ロックのさらなる細分化（PR-10：IPC・割込みの経路をオブジェクトごとのロックへ。今はロックを持つ時間を短くし、時刻の読取りと yield をロックの外に出したところまで）、ノードをまたぐ移動での Linux 以外のサーバのメモリ・ページテーブルの移動と、使われ方を見て自動で移すこと（Linux の NUMA balancing にあたるもの）、AMD-Vi の 128 ビットの割込みの項目（x2APIC で APIC ID が 255 を超えるコアへの割込み）、
 NIC の受信キューごとのスレッドで並列に処理すること（RSS で振り分けた後も、ドライバとネットワークサーバはそれぞれ 1 本のスレッド）・virtio-net のマルチキュー、
-Linux 互換（AVX-512 の状態（XSAVE の領域が TCB に収まらないため有効にしていない））、Isabelle/HOL・Coq による証明、実機（入れ子でない仮想化を含む）での性能測定と、システムコール・IPC の経路の短縮（PR-01〜PR-03 は GitHub Actions の KVM で未達）。
+Linux 互換（AVX-512 の状態（XSAVE の領域が TCB に収まらないため有効にしていない））、実機（入れ子でない仮想化を含む）での性能測定と、システムコール・IPC の経路の短縮（PR-01〜PR-03 は GitHub Actions の KVM で未達）。
 
 ## 履歴
 
