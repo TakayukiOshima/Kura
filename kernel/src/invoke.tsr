@@ -97,7 +97,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
     let label = kura_abi.tag_label(tag)
     let len = kura_abi.tag_length(tag)
     let ncaps = kura_abi.tag_extra_caps(tag)
-    let c = cte(slot).cap.dup()
+    let c = cte(slot).cap.view()
     let typ = c.typ()
     // 種別と label の一致
     let (need, nargs, nextra) = match requirement(typ, label) {
@@ -118,7 +118,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
     while i < nextra {
         if buf == 0 { return kura_abi.E_TRUNCATED_MESSAGE }
         let cptr = phys.rd64(buf + kura_abi.IPCBUF_CAPS + 8 * i)
-        let s = match cspace.lookup(&t.cspace_root.cap, cptr) {
+        let s = match cspace.lookup(t.cspace_root.cap.view(), cptr) {
             Ok(s) => s
             Err(e) => return e
         }
@@ -133,13 +133,13 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
     let a3 = ipc.mr(t, 3)
     match (typ, label) {
         (kura_abi.OBJ_UNTYPED, _) => {
-            let cn = cte(extra[0]).cap.dup()
-            untyped.retype(slot, a0, a1, &cn, a2, a3)
+            let cn = cte(extra[0]).cap.view()
+            untyped.retype(slot, a0, a1, cn, a2, a3)
         }
         (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_COPY) | (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_MINT) | (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_MOVE) => {
-            let src_cn = cte(extra[0]).cap.dup()
-            let dst = match cspace.index(&c, a0) { Ok(s) => s, Err(e) => return e }
-            let src = match cspace.index(&src_cn, a1) { Ok(s) => s, Err(e) => return e }
+            let src_cn = cte(extra[0]).cap.view()
+            let dst = match cspace.index(c, a0) { Ok(s) => s, Err(e) => return e }
+            let src = match cspace.index(src_cn, a1) { Ok(s) => s, Err(e) => return e }
             if cte(src).cap.is_null() { return kura_abi.E_FAILED_LOOKUP }
             if label == kura_abi.L_CNODE_MOVE { return cnode.move_cap(src, dst) }
             let badge = if label == kura_abi.L_CNODE_MINT { Some(a3) } else { None }
@@ -148,10 +148,10 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             r
         }
         (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_DELETE) => {
-            match cspace.index(&c, a0) { Ok(s) => cnode.delete(s), Err(e) => e }
+            match cspace.index(c, a0) { Ok(s) => cnode.delete(s), Err(e) => e }
         }
         (kura_abi.OBJ_CNODE, kura_abi.L_CNODE_REVOKE) => {
-            match cspace.index(&c, a0) {
+            match cspace.index(c, a0) {
                 Ok(s) => {
                     audit.record(kura_abi.AUD_CAP_REVOKE, t.id, cte(s).cap.typ(), a0)
                     cnode.revoke(s, true)
@@ -163,7 +163,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             let tgt = tcb(c.obj())
             // fault_handler は呼出し元の CSpace の CPtr（0 なら設定しない）
             let fh = if a0 != 0 {
-                match cspace.lookup(&t.cspace_root.cap, a0) {
+                match cspace.lookup(t.cspace_root.cap.view(), a0) {
                     Ok(s) => if cte(s).cap.typ() != kura_abi.OBJ_ENDPOINT { return kura_abi.E_INVALID_CAPABILITY } else { s }
                     Err(e) => return e
                 }
@@ -405,8 +405,8 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             kura_abi.OK
         }
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => {
-            let vs = cte(extra[0]).cap.dup()
-            vspace.map_frame(slot, &vs, a0, a1)
+            let vs = cte(extra[0]).cap.view()
+            vspace.map_frame(slot, vs, a0, a1)
         }
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_UNMAP) => vspace.unmap_frame(slot)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_GET_ADDRESS) => {
@@ -417,15 +417,15 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             kura_abi.OK
         }
         (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_MAP) => {
-            let vs = cte(extra[0]).cap.dup()
-            vspace.map_table(slot, &vs, a0)
+            let vs = cte(extra[0]).cap.view()
+            vspace.map_table(slot, vs, a0)
         }
         (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_UNMAP) => vspace.unmap_table(slot)
         (kura_abi.OBJ_IRQ_CONTROL, kura_abi.L_IRQ_GET) => {
             // デバイス割込み（MSI / MSI-X）に使えるベクタは 0x30〜0xEF
             if a0 < 0x30 || a0 > 0xEF { return kura_abi.E_RANGE }
-            let cn = cte(extra[0]).cap.dup()
-            let dst = match cspace.index(&cn, a1) { Ok(s) => s, Err(e) => return e }
+            let cn = cte(extra[0]).cap.view()
+            let dst = match cspace.index(cn, a1) { Ok(s) => s, Err(e) => return e }
             if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }
             // SAFETY: ビッグカーネルロックの内側
             if unsafe { cnode.IRQ_ISSUED[a0 as usize] } != 0 { return kura_abi.E_ILLEGAL_OPERATION }
@@ -450,7 +450,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_ASSIGN) => {
             if c.w1 & kura_abi.IOS_CONTROL == 0 { return kura_abi.E_ILLEGAL_OPERATION }
             let tgt = extra[0]
-            let tc = cte(tgt).cap.dup()
+            let tc = cte(tgt).cap.view()
             // 未割当ての IOSpace の元のケイパビリティ（Untyped の子）だけ。割当ては 1 回きり
             if tc.obj() == 0 || tc.w1 != 0 || cdt.parent_of(tgt) == 0 || cte(cdt.parent_of(tgt)).cap.typ() != kura_abi.OBJ_UNTYPED { return kura_abi.E_INVALID_ARGUMENT }
             if a0 > 0xFFFF { return kura_abi.E_RANGE }
@@ -509,7 +509,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_MAP_DMA) => {
             if c.w1 & kura_abi.IOS_BOUND == 0 { return kura_abi.E_ILLEGAL_OPERATION }
             let fs = extra[0]
-            let f = cte(fs).cap.dup()
+            let f = cte(fs).cap.view()
             if f.size_bits() != 12 { return kura_abi.E_INVALID_ARGUMENT }
             if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
             // デバイスの領域（他のデバイスの MMIO）へのマップは許さない

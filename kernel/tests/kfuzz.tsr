@@ -15,7 +15,7 @@
 
 use kura_kernel.mm.phys
 use kura_kernel.object.types
-use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.types.{Cap, CapView, cte, tcb}
 use kura_kernel.object.cdt
 use kura_kernel.object.cspace
 use kura_kernel.object.cnode
@@ -39,7 +39,7 @@ const IPCBUF_VA: u64 = 0x1000_0000
 
 fn sl(i: u64) -> u64 { CNP + 32 * i }
 
-fn setup() -> Cap {
+fn setup() -> CapView {
     // SAFETY: 被験物は単一スレッド
     unsafe {
         phys.PHYS_OFFSET = &KF_ARENA as *const [8388608]u8 as u64
@@ -47,22 +47,22 @@ fn setup() -> Cap {
     }
     iommu.enable_for_test()
     phys.zero(CNP, NS * 32)
-    let cn = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 8, CNP, cspace.cnode_w1(56, 0))
     cte(sl(0)).cap = untyped.untyped_cap(UTP, 22, false)
     cdt.init_root(sl(0))
-    cte(sl(1)).cap = cn.dup()
+    cte(sl(1)).cap = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 8, CNP, cspace.cnode_w1(56, 0))
+    let cn = cte(sl(1)).cap.view()
     cdt.init_root(sl(1))
     cte(sl(2)).cap = Cap.new(kura_abi.OBJ_SCHED_CONTROL, kura_abi.R_ALL, 0, 0, 0)
     cdt.init_root(sl(2))
-    assert(untyped.retype(sl(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 3, 1) == kura_abi.OK)
-    assert(untyped.retype(sl(0), kura_abi.OBJ_NOTIFICATION, 0, &cn, 4, 1) == kura_abi.OK)
-    assert(untyped.retype(sl(0), kura_abi.OBJ_REPLY, 0, &cn, 5, 3) == kura_abi.OK)
+    assert(untyped.retype(sl(0), kura_abi.OBJ_ENDPOINT, 0, cn, 3, 1) == kura_abi.OK)
+    assert(untyped.retype(sl(0), kura_abi.OBJ_NOTIFICATION, 0, cn, 4, 1) == kura_abi.OK)
+    assert(untyped.retype(sl(0), kura_abi.OBJ_REPLY, 0, cn, 5, 3) == kura_abi.OK)
     let mut i: u64 = 0
     while i < 3 {
-        assert(untyped.retype(sl(0), kura_abi.OBJ_TCB, 0, &cn, 8 + i, 1) == kura_abi.OK)
-        assert(untyped.retype(sl(0), kura_abi.OBJ_SCHED_CONTEXT, 0, &cn, 11 + i, 1) == kura_abi.OK)
-        assert(untyped.retype(sl(0), kura_abi.OBJ_VSPACE, 0, &cn, 14 + i, 1) == kura_abi.OK)
-        assert(untyped.retype(sl(0), kura_abi.OBJ_FRAME, 12, &cn, 17 + i, 1) == kura_abi.OK)
+        assert(untyped.retype(sl(0), kura_abi.OBJ_TCB, 0, cn, 8 + i, 1) == kura_abi.OK)
+        assert(untyped.retype(sl(0), kura_abi.OBJ_SCHED_CONTEXT, 0, cn, 11 + i, 1) == kura_abi.OK)
+        assert(untyped.retype(sl(0), kura_abi.OBJ_VSPACE, 0, cn, 14 + i, 1) == kura_abi.OK)
+        assert(untyped.retype(sl(0), kura_abi.OBJ_FRAME, 12, cn, 17 + i, 1) == kura_abi.OK)
         let tp = cte(sl(8 + i)).cap.obj()
         let t = tcb(tp)
         assert(cnode.copy(sl(1), types.cte_pa(&t.cspace_root), kura_abi.R_ALL, None) == kura_abi.OK)

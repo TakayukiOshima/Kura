@@ -265,7 +265,7 @@ tools/ci.sh integration
 tools/ci.sh fuzz
 ```
 
-- `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
+- `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）、ケイパビリティを複製する操作がカーネルにないことの検査（`python3 tools/kura.py check-cap`、LR-05）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
 - `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・`test-drivers`・`test-iommu`・1 コアの `test-ipc-stress`（6 回）・1 コアと 2 コアの `test`。
@@ -567,7 +567,7 @@ SMP の試験（FR-10）：
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記して /data/audit に永続化（FR-27）。サーバからのイベントは非同期の送信（nbsend）のため、監査サーバがディスクへ書いている間に届いたものは失われうる（カーネルの記録はリングを通るので失われず、追い越されたときは件数を記録） |
 | SR-12 | △ | Z3 で 12 性質、TLA+ で 2 モデルを検査（`verify/`）。Isabelle/HOL・Coq の証明は未着手 |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
-| LR-05 | △ | Cap は Copy を持たない型で、派生は `derive()` だけ。カーネル内の受け渡し用 `dup()` は残る |
+| LR-05 | ○ | Cap は Copy・Clone を持たない型で、新しいケイパビリティは `derive()`（権限を縮めた子）でしか作れない。複製の `dup()` は廃止した。読むだけのときは `CapView`（Copy だが Cap に戻せず、スロットに入れられない写し）を使い、移動は元を空にする `take()` で行う。CI（`tools/kura.py check-cap`）で、Cap に derive がないこと・`dup` がないこと・Cap を語から組み立てるのが `null`・`new`・`take` だけであること・CapView から Cap を作れないことを確かめる |
 | LR-08、LR-10、LR-12 | × | 非同期ランタイム、AArch64・RISC-V、検証用 IR の出力 |
 | LR-11 | ○ | 再現可能ビルドの検証（`tools/kura.py repro`・`verify-image`、上記）。別の場所・別の環境で 2 回ビルドし直し、起動イメージが 1 バイトも違わないことを CI で毎回確かめる。コンパイラ・リンカの版の固定は対象外 |
 | NR-01 | ○ | 異常終了から 約 3 ms で再起動（T-05） |

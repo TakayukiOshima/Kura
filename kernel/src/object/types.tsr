@@ -33,9 +33,35 @@ impl Cap {
         }
         Cap.new(self.typ(), self.rights() & rights_mask, self.size_bits(), self.obj(), w1)
     }
-    /// 同じ内容の複製を作る（移動・カーネル内の受け渡し専用。CDT 上は別の操作で関係づける）
-    pub fn dup(&self) -> Cap { Cap { w0: self.w0, w1: self.w1 } }
+    /// 読むだけの写し（CapView）。CapView から Cap に戻す操作はないので、スロットに入れられる複製にはならない
+    pub fn view(&self) -> CapView { CapView { w0: self.w0, w1: self.w1 } }
+    /// 中身を取り出し、元を空にする（移動。2 つの場所に同じケイパビリティが残ることはない）
+    pub fn take(&mut self) -> Cap {
+        let c = Cap { w0: self.w0, w1: self.w1 }
+        self.w0 = 0
+        self.w1 = 0
+        c
+    }
     /// Frame・PageTable：マップ先（63:12 仮想アドレス、11:0 ASID）
+    pub fn mapped_asid(&self) -> u64 { self.w1 & 0xFFF }
+    pub fn mapped_vaddr(&self) -> u64 { self.w1 & !0xFFF }
+}
+
+/// ケイパビリティを読むための写し（LR-05）。種別・権限・オブジェクトを調べ、CSpace を辿るのに使う。
+/// Copy だが Cap ではない：スロット（Cte.cap）には Cap しか入らず、CapView から Cap を作る操作もない
+@derive(Clone, Copy)
+pub struct CapView {
+    pub w0: u64
+    pub w1: u64
+}
+
+impl CapView {
+    pub fn typ(&self) -> u64 { self.w0 >> 59 }
+    pub fn rights(&self) -> u64 { (self.w0 >> 54) & 31 }
+    pub fn size_bits(&self) -> u64 { (self.w0 >> 48) & 63 }
+    pub fn obj(&self) -> u64 { self.w0 & 0xFFFF_FFFF_FFFF }
+    pub fn is_null(&self) -> bool { self.typ() == kura_abi.OBJ_NULL }
+    pub fn has(&self, r: u64) -> bool { self.rights() & r == r }
     pub fn mapped_asid(&self) -> u64 { self.w1 & 0xFFF }
     pub fn mapped_vaddr(&self) -> u64 { self.w1 & !0xFFF }
 }

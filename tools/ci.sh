@@ -30,6 +30,8 @@ unit() {
     done
     echo "== kernel: no indirect branches (retpoline, Spectre v2)"
     python3 tools/kura.py check-indirect
+    echo "== kernel: capabilities cannot be duplicated (LR-05)"
+    python3 tools/kura.py check-cap
     echo "== tsr audit: every unsafe site has a SAFETY comment"
     # ブートローダは生成物の boot/src/pubkey.tsr（開発用の鍵の公開鍵、git に入れない）を使うので、きれいなチェックアウトでは先に作る
     python3 tools/kura.py key

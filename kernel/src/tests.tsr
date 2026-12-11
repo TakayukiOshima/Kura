@@ -4,7 +4,7 @@
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
 use kura_kernel.object.types
-use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.types.{Cap, CapView, cte, tcb}
 use kura_kernel.object.cdt
 use kura_kernel.object.cspace
 use kura_kernel.object.cnode
@@ -23,14 +23,14 @@ const CN_PA: u64 = 0x1000
 const UT_PA: u64 = 0x10_0000
 
 /// 試験用の環境：物理メモリの写像を ARENA に向け、64 スロットの CNode（スロット 0 に 1 MiB の Untyped）を作る
-fn setup() -> Cap {
+fn setup() -> CapView {
     // SAFETY: テストは1件ずつ別プロセスで動く
     unsafe {
         phys.PHYS_OFFSET = &ARENA as *const [4194304]u8 as u64
         sched.TSC_HZ = 1_000_000_000
     }
     phys.zero(CN_PA, 64 * 32)
-    let cn = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 6, CN_PA, cspace.cnode_w1(58, 0))
+    let cn = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 6, CN_PA, cspace.cnode_w1(58, 0)).view()
     cte(CN_PA).cap = untyped.untyped_cap(UT_PA, 20, false)
     cdt.init_root(CN_PA)
     cn
@@ -41,33 +41,33 @@ fn s(i: u64) -> u64 { CN_PA + 32 * i }
 @test
 fn cptr_resolution_with_guard() {
     let cn = setup()
-    assert(cspace.resolve(&cn, 5) == Ok(s(5)))
+    assert(cspace.resolve(cn, 5) == Ok(s(5)))
     // ガードが一致しない上位ビットは失敗
-    assert(cspace.resolve(&cn, (1u64 << 60) | 5) == Err(kura_abi.E_FAILED_LOOKUP))
-    assert(cspace.lookup(&cn, 7) == Err(kura_abi.E_FAILED_LOOKUP))
-    assert(cspace.lookup(&cn, 0) == Ok(s(0)))
+    assert(cspace.resolve(cn, (1u64 << 60) | 5) == Err(kura_abi.E_FAILED_LOOKUP))
+    assert(cspace.lookup(cn, 7) == Err(kura_abi.E_FAILED_LOOKUP))
+    assert(cspace.lookup(cn, 0) == Ok(s(0)))
 }
 
 @test
 fn retype_carves_inside_and_zero_fills() {
     let cn = setup()
     phys.wr64(UT_PA + 0x2000, 0xDEAD)
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 1, 4) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 1, 4) == kura_abi.OK)
     assert(cte(s(1)).cap.obj() == UT_PA && cte(s(4)).cap.obj() == UT_PA + 48)
     // 2 回目は前の続き（4 KiB 境界にそろえる）
-    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, &cn, 5, 2) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, cn, 5, 2) == kura_abi.OK)
     assert(cte(s(5)).cap.obj() == UT_PA + 0x1000)
     assert(phys.rd64(UT_PA + 0x2000) == 0)
     // 宛先が空でなければ DeleteFirst、足りなければ NotEnoughMemory
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 1, 1) == kura_abi.E_DELETE_FIRST)
-    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 21, &cn, 10, 1) == kura_abi.E_NOT_ENOUGH_MEMORY)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 1, 1) == kura_abi.E_DELETE_FIRST)
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 21, cn, 10, 1) == kura_abi.E_NOT_ENOUGH_MEMORY)
     assert(cdt.check_list(s(0)))
 }
 
 @test
 fn copy_mint_revoke_and_delete() {
     let cn = setup()
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 1, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 1, 1) == kura_abi.OK)
     assert(cnode.copy(s(1), s(2), kura_abi.R_WRITE, Some(77)) == kura_abi.OK)
     assert(cte(s(2)).cap.rights() == kura_abi.R_WRITE && cte(s(2)).cap.w1 == 77)
     // badge 付きからは badge を変えられず、権限も増えない
@@ -86,7 +86,7 @@ fn copy_mint_revoke_and_delete() {
     assert(cnode.copy(s(0), s(9), kura_abi.R_ALL, None) == kura_abi.E_ILLEGAL_OPERATION)
 }
 
-fn mk_thread(cn: &Cap, slot: u64, prio: u8) -> u64 {
+fn mk_thread(cn: CapView, slot: u64, prio: u8) -> u64 {
     assert(untyped.retype(s(0), kura_abi.OBJ_TCB, 0, cn, slot, 1) == kura_abi.OK)
     let tp = cte(s(slot)).cap.obj()
     let t = tcb(tp)
@@ -98,10 +98,10 @@ fn mk_thread(cn: &Cap, slot: u64, prio: u8) -> u64 {
 @test
 fn ipc_call_reply_and_badge() {
     let cn = setup()
-    let a = mk_thread(&cn, 1, 100)
-    let b = mk_thread(&cn, 2, 100)
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 3, 1) == kura_abi.OK)
-    assert(untyped.retype(s(0), kura_abi.OBJ_REPLY, 0, &cn, 4, 1) == kura_abi.OK)
+    let a = mk_thread(cn, 1, 100)
+    let b = mk_thread(cn, 2, 100)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 3, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_REPLY, 0, cn, 4, 1) == kura_abi.OK)
     let ep = cte(s(3)).cap.obj()
     let rp = cte(s(4)).cap.obj()
     // b が先に受信待ち
@@ -126,9 +126,9 @@ fn ipc_call_reply_and_badge() {
 @test
 fn ipc_timeout_expires_only_due_threads() {
     let cn = setup()
-    let a = mk_thread(&cn, 1, 10)
-    let b = mk_thread(&cn, 2, 10)
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 3, 1) == kura_abi.OK)
+    let a = mk_thread(cn, 1, 10)
+    let b = mk_thread(cn, 2, 10)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 3, 1) == kura_abi.OK)
     let ep = cte(s(3)).cap.obj()
     tcb(a).timeout_at = 100
     ipc.recv(a, ep, 0, true, 0)
@@ -147,9 +147,9 @@ fn ipc_timeout_expires_only_due_threads() {
 @test
 fn scheduler_picks_highest_and_enforces_budget() {
     let cn = setup()
-    let lo = mk_thread(&cn, 1, 10)
-    let hi = mk_thread(&cn, 2, 200)
-    assert(untyped.retype(s(0), kura_abi.OBJ_SCHED_CONTEXT, 0, &cn, 3, 2) == kura_abi.OK)
+    let lo = mk_thread(cn, 1, 10)
+    let hi = mk_thread(cn, 2, 200)
+    assert(untyped.retype(s(0), kura_abi.OBJ_SCHED_CONTEXT, 0, cn, 3, 2) == kura_abi.OK)
     let sc_lo = cte(s(3)).cap.obj()
     let sc_hi = cte(s(4)).cap.obj()
     sched.sc_configure(sc_lo, 10, 100, 0)
@@ -186,8 +186,8 @@ fn scheduler_picks_highest_and_enforces_budget() {
 @test
 fn notification_signal_and_wait() {
     let cn = setup()
-    let a = mk_thread(&cn, 1, 10)
-    assert(untyped.retype(s(0), kura_abi.OBJ_NOTIFICATION, 0, &cn, 2, 1) == kura_abi.OK)
+    let a = mk_thread(cn, 1, 10)
+    assert(untyped.retype(s(0), kura_abi.OBJ_NOTIFICATION, 0, cn, 2, 1) == kura_abi.OK)
     let n = cte(s(2)).cap.obj()
     ipc.signal(n, 4, 0)
     ipc.signal(n, 1, 0)
@@ -204,7 +204,7 @@ fn iospace_assign_map_unmap() {
     let cn = setup()
     iommu.enable_for_test()
     // IOSpace は 16 KiB（表 4 枚）、未割当て
-    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, &cn, 1, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, cn, 1, 1) == kura_abi.OK)
     let sp = cte(s(1)).cap.obj()
     assert(sp & 0x3FFF == 0 && cte(s(1)).cap.w1 == 0)
     // バス 0 の devfn 16 に割り当てる。同じデバイスへの 2 回目は失敗
@@ -213,7 +213,7 @@ fn iospace_assign_map_unmap() {
     assert(iommu.assign(sp, 16).is_none())
     // 3 段：表 1 → 表 2 → 表 3（最後の段）
     assert(phys.rd64(sp + 4096) == (sp + 8192) | 3 && phys.rd64(sp + 8192) == (sp + 12288) | 3)
-    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, &cn, 2, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, cn, 2, 1) == kura_abi.OK)
     let fp = cte(s(2)).cap.obj()
     assert(iommu.map(idx, 1, fp, true) == kura_abi.OK)
     assert(phys.rd64(sp + 12288 + 8) == fp | 3)
@@ -240,7 +240,7 @@ fn iospace_noncoherent_flushes() {
     iommu.enable_for_test()
     iommu.noncoherent_for_test()
     // 非コヒーレントな装置：表を書き換えるたびに、装置が読むメモリへ書き戻す（SR-03）
-    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, &cn, 1, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, cn, 1, 1) == kura_abi.OK)
     let sp = cte(s(1)).cap.obj()
     let idx = match iommu.assign(sp, 0x0208) { Some(i) => i, None => 999 }
     assert(idx == 0)
@@ -252,7 +252,7 @@ fn iospace_noncoherent_flushes() {
     }
     assert(iommu.context_flushed(0x0208) && iommu.root_flushed(2))
     // マップ・外すとき：書き換えたページテーブルの項目
-    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, &cn, 2, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, cn, 2, 1) == kura_abi.OK)
     let fp = cte(s(2)).cap.obj()
     iommu.flush_log_reset()
     assert(!iommu.flushed_pa(sp + 12288 + 5 * 8))
@@ -273,7 +273,7 @@ fn iospace_other_buses() {
     let cn = setup()
     iommu.enable_for_test()
     // バス 0 以外（PCIe のルートポート・スイッチの下）のデバイス：そのバスのコンテキスト表がルート表につながる
-    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, &cn, 1, 3) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, cn, 1, 3) == kura_abi.OK)
     let a = cte(s(1)).cap.obj()
     let b = cte(s(2)).cap.obj()
     let c = cte(s(3)).cap.obj()
@@ -307,7 +307,7 @@ fn amdvi_device_table_and_interrupts() {
     iommu.enable_amd_for_test(0x20_0000, true)
     // 割り当てのないデバイス：DMA は拒否（V・TV、モード 0、IR・IW なし）、割込みも拒否（IV、IntCtl = 0）
     assert(iommu.dte_word(0x0010, 0) == 3 && iommu.dte_word(0x0010, 2) == 1 && iommu.dte_word(0xFFFF, 0) == 3 && iommu.dte_word(0, 1) == 0)
-    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, &cn, 1, 3) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_IO_SPACE, 0, cn, 1, 3) == kura_abi.OK)
     let a = cte(s(1)).cap.obj()
     let b = cte(s(2)).cap.obj()
     let c = cte(s(3)).cap.obj()
@@ -416,7 +416,7 @@ fn fuzz_capability_operations() {
             0 => {
                 let t = types[(xs(&mut seed) % 7) as usize]
                 let bits = if t == kura_abi.OBJ_FRAME { 12 } else if t == kura_abi.OBJ_UNTYPED { 12 + xs(&mut seed) % 5 } else if t == kura_abi.OBJ_CNODE { 1 + xs(&mut seed) % 2 } else { 0 }
-                let _ = untyped.retype(s(src), t, bits, &cn, b, 1 + xs(&mut seed) % 3)
+                let _ = untyped.retype(s(src), t, bits, cn, b, 1 + xs(&mut seed) % 3)
             }
             1 => { let _ = cnode.copy(s(src), s(b), xs(&mut seed) & 31, if xs(&mut seed) % 2 == 0 { Some(xs(&mut seed) % 1000) } else { None }) }
             2 => { let _ = cnode.move_cap(s(a), s(b)) }
@@ -432,7 +432,7 @@ fn fuzz_capability_operations() {
     let mut i: u64 = 1
     while i < 64 { assert(cte(s(i)).cap.is_null()); i += 1 }
     assert(untyped.watermark(&cte(s(0)).cap) == 0)
-    assert(untyped.retype(s(0), kura_abi.OBJ_UNTYPED, 20 - 1, &cn, 1, 2) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_UNTYPED, 20 - 1, cn, 1, 2) == kura_abi.OK)
 }
 
 /// PCID（SR-06）：同じ VSpace へ戻るときは TLB を消さずに載せ、マップを変えた・作り直した VSpace は消して載せる
@@ -497,7 +497,7 @@ fn pcid_generations() {
 /// 鍵用のメモリ領域（SR-10）：ARENA の後半 2 MiB を鍵用の領域に見立て、スロット 10 に鍵用の Untyped を置く
 const KEY_PA: u64 = 0x20_0000
 
-fn key_setup() -> Cap {
+fn key_setup() -> CapView {
     let cn = setup()
     keymem.test_set(KEY_PA)
     cte(s(10)).cap = untyped.untyped_cap(KEY_PA, keymem.BITS, false)
@@ -509,21 +509,21 @@ fn key_setup() -> Cap {
 fn key_memory_holds_only_frames_and_untyped() {
     let cn = key_setup()
     // カーネルオブジェクト・2 MiB の Frame は作れない
-    assert(untyped.retype(s(10), kura_abi.OBJ_ENDPOINT, 0, &cn, 11, 1) == kura_abi.E_INVALID_ARGUMENT)
-    assert(untyped.retype(s(10), kura_abi.OBJ_TCB, 0, &cn, 11, 1) == kura_abi.E_INVALID_ARGUMENT)
-    assert(untyped.retype(s(10), kura_abi.OBJ_CNODE, 2, &cn, 11, 1) == kura_abi.E_INVALID_ARGUMENT)
-    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 21, &cn, 11, 1) == kura_abi.E_INVALID_ARGUMENT)
+    assert(untyped.retype(s(10), kura_abi.OBJ_ENDPOINT, 0, cn, 11, 1) == kura_abi.E_INVALID_ARGUMENT)
+    assert(untyped.retype(s(10), kura_abi.OBJ_TCB, 0, cn, 11, 1) == kura_abi.E_INVALID_ARGUMENT)
+    assert(untyped.retype(s(10), kura_abi.OBJ_CNODE, 2, cn, 11, 1) == kura_abi.E_INVALID_ARGUMENT)
+    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 21, cn, 11, 1) == kura_abi.E_INVALID_ARGUMENT)
     // 4 KiB の Frame は作れ、作るときに 0 で埋まる
     phys.wr64(KEY_PA + 8, 0x5EC2E7)
-    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 12, &cn, 11, 1) == kura_abi.OK)
+    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 12, cn, 11, 1) == kura_abi.OK)
     assert(keymem.contains(cte(s(11)).cap.obj()) && phys.rd64(KEY_PA + 8) == 0)
     // 子の Untyped も鍵用（そこから作る Frame も鍵用）
-    assert(untyped.retype(s(10), kura_abi.OBJ_UNTYPED, 14, &cn, 12, 1) == kura_abi.OK)
-    assert(untyped.retype(s(12), kura_abi.OBJ_NOTIFICATION, 0, &cn, 13, 1) == kura_abi.E_INVALID_ARGUMENT)
-    assert(untyped.retype(s(12), kura_abi.OBJ_FRAME, 12, &cn, 13, 1) == kura_abi.OK)
+    assert(untyped.retype(s(10), kura_abi.OBJ_UNTYPED, 14, cn, 12, 1) == kura_abi.OK)
+    assert(untyped.retype(s(12), kura_abi.OBJ_NOTIFICATION, 0, cn, 13, 1) == kura_abi.E_INVALID_ARGUMENT)
+    assert(untyped.retype(s(12), kura_abi.OBJ_FRAME, 12, cn, 13, 1) == kura_abi.OK)
     assert(keymem.contains(cte(s(13)).cap.obj()))
     // 通常の Untyped から作った Frame は鍵用ではない
-    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, &cn, 14, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, cn, 14, 1) == kura_abi.OK)
     assert(!keymem.contains(cte(s(14)).cap.obj()))
     assert(cdt.check_list(s(10)))
 }
@@ -531,21 +531,21 @@ fn key_memory_holds_only_frames_and_untyped() {
 @test
 fn key_frames_cannot_be_copied_only_moved() {
     let cn = key_setup()
-    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 12, &cn, 11, 1) == kura_abi.OK)
+    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 12, cn, 11, 1) == kura_abi.OK)
     assert(cnode.copy(s(11), s(12), kura_abi.R_ALL, None) == kura_abi.E_ILLEGAL_OPERATION)
     assert(cnode.copy(s(11), s(12), kura_abi.R_READ, Some(1)) == kura_abi.E_ILLEGAL_OPERATION)
     assert(cte(s(12)).cap.is_null())
     assert(cnode.move_cap(s(11), s(12)) == kura_abi.OK)
     assert(cte(s(11)).cap.is_null() && keymem.contains(cte(s(12)).cap.obj()))
     // 通常の Frame は複製できる
-    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, &cn, 13, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, cn, 13, 1) == kura_abi.OK)
     assert(cnode.copy(s(13), s(14), kura_abi.R_READ, None) == kura_abi.OK)
 }
 
 @test
 fn key_frames_are_wiped_when_freed() {
     let cn = key_setup()
-    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 12, &cn, 11, 2) == kura_abi.OK)
+    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 12, cn, 11, 2) == kura_abi.OK)
     let a = cte(s(11)).cap.obj()
     let b = cte(s(12)).cap.obj()
     let mut i: u64 = 0
@@ -564,6 +564,6 @@ fn key_frames_are_wiped_when_freed() {
     while i < 4096 { assert(phys.rd8(b + i) == 0); i += 1 }
     // SAFETY: 同上
     assert(unsafe { keymem.WIPED } >= w0 + 2)
-    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 12, &cn, 11, 1) == kura_abi.OK)
+    assert(untyped.retype(s(10), kura_abi.OBJ_FRAME, 12, cn, 11, 1) == kura_abi.OK)
     assert(cte(s(11)).cap.obj() == KEY_PA)
 }

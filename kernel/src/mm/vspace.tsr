@@ -2,7 +2,7 @@
 //! W と X を同時に持つページテーブルエントリは作らない（SR-04、検証項目 map_wx）。
 
 use kura_kernel.mm.phys
-use kura_kernel.object.types.{Cap, cte}
+use kura_kernel.object.types.{Cap, CapView, cte}
 use kura_kernel.arch.cpu
 use kura_kernel.arch.smp
 use kura_abi
@@ -116,7 +116,7 @@ pub fn pte_flags(perm: u64) -> u64 {
 }
 
 /// Frame の Map（6.3）。frame_slot は Frame のスロット、vs は VSpace のケイパビリティ
-pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm: u64) -> u64 {
+pub fn map_frame(frame_slot: u64, vs: CapView, vaddr: u64, perm: u64) -> u64 {
     let f = &cte(frame_slot).cap
     let size: u64 = 1u64 << f.size_bits()
     if vaddr & (size - 1) != 0 { return kura_abi.E_ALIGNMENT }
@@ -193,7 +193,7 @@ pub fn unmap_frame(frame_slot: u64) -> u64 {
 }
 
 /// PageTable の Map：vaddr を覆う最初の欠けた段に、この表を入れる。cap の size_bits に段（3=PDPT、2=PD、1=PT）を記録する
-pub fn map_table(pt_slot: u64, vs: &Cap, vaddr: u64) -> u64 {
+pub fn map_table(pt_slot: u64, vs: CapView, vaddr: u64) -> u64 {
     let p = &cte(pt_slot).cap
     if vaddr > kura_abi.USER_MAX { return kura_abi.E_RANGE }
     if p.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
