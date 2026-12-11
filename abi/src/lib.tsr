@@ -347,6 +347,8 @@ pub struct BootInfo {
 //   Rx      MR0 受信バッファの番号、MR1 フレームの長さ → MR1 送信待ちのフレームの数
 //   TxPull  MR0 空いている送信バッファの番号 → MR1 書いたフレームの長さ（0 ならなし）、MR2 残りの送信待ちの数
 pub const NETDRV_HELLO: u64 = 0x180
+/// Rx：MR0 バッファの番号、MR1 長さ、MR2 RSS のハッシュ、MR3 RSS の情報（bit 63 RSS を使う、bit 0 キュー、bits 8〜9 ドライバの照合
+/// （1 一致、2 不一致、0 確かめない）、bits 16〜19 種類）
 pub const NETDRV_RX: u64 = 0x181
 pub const NETDRV_TX_PULL: u64 = 0x182
 /// ネットワークサーバが受け付けるドライバの badge（ポート番号の範囲の外）
@@ -385,6 +387,8 @@ pub const NET_TEST: u64 = 0x10E
 /// TCP の統計：MR0 = 0 → MR1 再送タイマの満了・MR2 高速再送・MR3 抜けの送り直し。MR0 = 1 → MR1 順序の乱れたセグメント・MR2 受け取った SACK の範囲・MR3 わざと落とした数。
 /// MR0 = 3 → MR1 組み立てた IP データグラム・MR2 受け取った断片・MR3 送った断片
 /// MR0 = 4 → MR1 共有リングから送った UDP のデータグラム・MR2 断ったもの・MR3 受信領域に空きがなくて捨てた UDP のデータグラム
+/// MR0 = 5 → RSS（NIC の受信キューが 2 つ）：MR1 キュー 0 で受けたフレーム・MR2 キュー 1・MR3 ハッシュとキューがドライバの計算と一致したもの。
+/// MR0 = 6 → MR1 一致しなかったもの・MR2 RSS を使っているか（1）
 pub const NET_TCP_STATS: u64 = 0x10F
 /// Accept の MR3（相手のポート）に立つビット：相手は IPv6（アドレスは NET_PEER6 で得る）
 pub const NET_ACCEPT_V6: u64 = 1 << 16

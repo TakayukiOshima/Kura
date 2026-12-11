@@ -260,10 +260,17 @@ pub struct Grant {
     pub irq_slot: u64
     pub msi_addr: u64
     pub msi_data: u64
+    /// 2 つ目の割込み（policy の irq_vectors = 2、NIC の 2 つ目の受信キュー）：ベクタ（0 ならなし）・届けるコア・
+    /// 再マップがあれば root が持つ IRQHandler と MSI のアドレス・データ
+    pub vector2: u64
+    pub core2: u64
+    pub irq_slot2: u64
+    pub msi_addr2: u64
+    pub msi_data2: u64
 }
 
 pub fn empty_grant() -> Grant {
-    Grant { found: false, bus: 0, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 128], page_va: [0; 128], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], iommu: false, mmio: false, ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64], ios: 0, irq_slot: 0, msi_addr: 0, msi_data: 0 }
+    Grant { found: false, bus: 0, dev: 0, func: 0, vector: 0, npages: 0, page_slot: [0; 128], page_va: [0; 128], bar_va: [0; 6], bar_size: [0; 6], cfg: [0; 256], iommu: false, mmio: false, ndma: 0, dma_slot: [0; 64], dma_pa: [0; 64], ios: 0, irq_slot: 0, msi_addr: 0, msi_data: 0, vector2: 0, core2: 0, irq_slot2: 0, msi_addr2: 0, msi_data2: 0 }
 }
 
 /// TPM の locality 0 のレジスタ（4 KiB）を切り出して g に記録する（SR-07）。locality 1〜4 は渡さない
@@ -455,18 +462,32 @@ pub fn confine(g: &mut Grant) -> bool {
 /// デバイスの MSI を割込み再マップ表に結び付ける（SR-03）。ベクタの IRQHandler は root が持ち続け、サーバには複製を渡す。
 /// 項目は「このデバイス（送信元の番号）から・このベクタを・core のコアへ」だけを許す。再マップがなければ false
 pub fn bind_msi(g: &mut Grant, core: u64) -> bool {
-    if !g.found || g.mmio || g.ios == 0 { return false }
+    match bind_vector(g, g.vector, core) {
+        Some((h, a, d)) => { g.irq_slot = h; g.msi_addr = a; g.msi_data = d; true }
+        None => false
+    }
+}
+
+/// 2 つ目の割込み（g.vector2）を core のコアへ結び付ける（bind_msi と同じ規則）
+pub fn bind_msi2(g: &mut Grant) -> bool {
+    match bind_vector(g, g.vector2, g.core2) {
+        Some((h, a, d)) => { g.irq_slot2 = h; g.msi_addr2 = a; g.msi_data2 = d; true }
+        None => false
+    }
+}
+
+/// ベクタ v の IRQHandler を root に作り、割込み再マップ表の項目（このデバイスから・v を・core へ）に結び付ける。
+/// 戻り値は（IRQHandler のスロット、MSI のアドレス、データ）
+fn bind_vector(g: &Grant, v: u64, core: u64) -> Option[(u64, u64, u64)] {
+    if !g.found || g.mmio || g.ios == 0 || v == 0 { return None }
     let h = take()
-    if inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, g.vector, ROOT_CN, h) != kura_abi.OK { return false }
+    if inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, v, ROOT_CN, h) != kura_abi.OK { return None }
     let r = sys.call_caps(g.ios, kura_abi.L_IO_BIND_MSI, 1, [core, 0, 0, 0], &[h])
     if r.err() != kura_abi.OK {
         inv.delete(ROOT_CN, h)
-        return false
+        return None
     }
-    g.irq_slot = h
-    g.msi_addr = r.mr(0)
-    g.msi_data = r.mr(1)
-    true
+    Some((h, r.mr(0), r.mr(1)))
 }
 
 /// バスマスタの有効・無効（ドライバを止めている間は DMA を止める：解放したメモリにデバイスが書かないように）

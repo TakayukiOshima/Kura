@@ -6,6 +6,13 @@
 //! （NETDRV_RX_BUF_OFF・NETDRV_TX_BUF_OFF、各 2 KiB）で、フレームは NETDRV_HDR バイト後ろから置く（ゼロコピー）。
 //! デバイスが書く値（受信の長さ・状態）は範囲を確かめてから使う。割込みは MSI-X（IVAR で受信・送信・その他をベクタ 0 に）で、
 //! 届かなくても 10 ms ごとに記述子を見る。
+//!
+//! RSS（受信の振り分け）：root task が 2 つ目の割込み（policy の irq_vectors = 2）を渡したら、受信キューを 2 つにする。
+//! デバイスは IPv4・IPv6 のアドレス（TCP ならポートも）から Toeplitz のハッシュを計算し、振り分けの表（RETA、128 項目）で
+//! キューを選ぶ。キュー 1 の割込みは MSI-X の 2 番（別のコア）に届く。受信の記述子は拡張形式（16 バイト、ハッシュ・種類・キューを
+//! 書き戻す）。ドライバは受け取ったフレームのハッシュを自分でも計算して、デバイスの値・選ばれたキューと照らし合わせ、
+//! 結果をネットワークサーバに渡す（NETDRV_RX の MR2・MR3、統計は NET_TCP_STATS の 5・6）。バッファはキュー 0 が 0〜15、
+//! キュー 1 が 16〜31 で、ネットワークサーバから見た ABI は変わらない。
 
 use kura_libos.{io, sys, server, rt, inv, virtio}
 use kura_libos.virtio.{r32, w8, w32, va, dma}
@@ -17,8 +24,11 @@ fn on_panic(msg: &str, loc: &str) -> ! { rt.die_at(msg, loc) }
 const NQ: u64 = 32
 const NET: u64 = server.S_POLICY_CAPS
 const S_IRQ_NTFN: u64 = 64
+const S_IRQ2_NTFN: u64 = 65
 /// 記述子の輪（DMA 用メモリのページ 0 が受信、ページ 2 が送信）
 const RXR_OFF: u64 = 0
+/// キュー 1 の受信の記述子の輪（ページ 0 の後半）
+const RXR1_OFF: u64 = 0x800
 const TXR_OFF: u64 = 2 * 4096
 
 // レジスタ（BAR0）
@@ -44,6 +54,20 @@ const TDT: u64 = 0x3818
 const MTA: u64 = 0x5200
 const RAL0: u64 = 0x5400
 const RAH0: u64 = 0x5404
+const RXCSUM: u64 = 0x5000
+const RFCTL: u64 = 0x5008
+const MRQC: u64 = 0x5818
+const RETA: u64 = 0x5C00
+const RSSRK: u64 = 0x5C80
+/// RSS のハッシュの鍵（40 バイト、Microsoft の RSS の仕様の例の鍵）
+const RSS_KEY: [40]u8 = [
+    0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0,
+    0xd0, 0xca, 0x2b, 0xcb, 0xae, 0x7b, 0x30, 0xb4, 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30, 0xf2, 0x0c,
+    0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
+]
+/// 受信キューの数（1 か 2）と、1 つのキューの記述子の数
+static mut NRXQ: u64 = 1
+static mut QLEN: u64 = 32
 
 static mut REGS: u64 = 0
 
@@ -61,17 +85,79 @@ fn fail(what: &str) -> ! {
     loop { sys.wait(server.S_NTFN) }
 }
 
-fn rx_desc(i: u64) -> u64 { va(RXR_OFF + i * 16) }
+fn qlen() -> u64 {
+    // SAFETY: ドライバは単一スレッド
+    unsafe { QLEN }
+}
+fn rx_desc(q: u64, i: u64) -> u64 { va((if q == 0 { RXR_OFF } else { RXR1_OFF }) + i * 16) }
 fn tx_desc(i: u64) -> u64 { va(TXR_OFF + i * 16) }
+/// キュー q の記述子 i が使うバッファの番号（ネットワークサーバとの ABI の番号）
+fn rx_buf(q: u64, i: u64) -> u64 { q * qlen() + i }
 
-/// 受信の記述子 i を空にしてデバイスに渡せる形にする
-fn rx_arm(i: u64) {
-    let a = dma(kura_abi.NETDRV_RX_BUF_OFF + i * kura_abi.NETDRV_BUF_SIZE + kura_abi.NETDRV_HDR)
-    let d = rx_desc(i)
+/// 受信の記述子を空にしてデバイスに渡せる形にする（拡張形式の読み出しの形：バッファのアドレスと 0）
+fn rx_arm(q: u64, i: u64) {
+    let a = dma(kura_abi.NETDRV_RX_BUF_OFF + rx_buf(q, i) * kura_abi.NETDRV_BUF_SIZE + kura_abi.NETDRV_HDR)
+    let d = rx_desc(q, i)
     w32(d, a & 0xFFFF_FFFF)
     w32(d + 4, a >> 32)
     w32(d + 8, 0)
     w32(d + 12, 0)
+}
+
+/// Toeplitz のハッシュ（RSS）：鍵 RSS_KEY で、va から len バイトの入力を順に足し込む（h は途中の値、pos は入力の位置（バイト））
+fn toeplitz(h: u64, pos: u64, a: u64, len: u64) -> u64 {
+    let mut r = h
+    let mut i: u64 = 0
+    while i < len {
+        let byte = virtio.r8(a + i)
+        let mut b: u64 = 0
+        while b < 8 {
+            if byte & (0x80 >> b) != 0 {
+                // 鍵のビット位置 (pos + i) × 8 + b から 32 ビット
+                let bit = (pos + i) * 8 + b
+                let mut w: u64 = 0
+                let mut k: u64 = 0
+                while k < 32 {
+                    let kb = bit + k
+                    let v = if kb / 8 < 40 { (RSS_KEY[(kb / 8) as usize] as u64 >> (7 - kb % 8)) & 1 } else { 0 }
+                    w = (w << 1) | v
+                    k += 1
+                }
+                r ^= w
+            }
+            b += 1
+        }
+        i += 1
+    }
+    r & 0xFFFF_FFFF
+}
+
+/// 受け取ったフレーム（DMA 用メモリの a から len バイト）の RSS の種類とハッシュを自分で計算する。
+/// 種類は 82574L の MRQ の値（1 TCP/IPv4、2 IPv4、3 TCP/IPv6、5 IPv6、0 なし）。確かめられないもの（IPv6 の拡張ヘッダ）は None
+fn rss_expect(a: u64, len: u64) -> Option[(u64, u64)] {
+    if len < 14 { return Some((0, 0)) }
+    let et = (virtio.r8(a + 12) << 8) | virtio.r8(a + 13)
+    if et == 0x0800 && len >= 34 {
+        let ip = a + 14
+        let ihl = (virtio.r8(ip) & 15) * 4
+        let proto = virtio.r8(ip + 9)
+        let frag = ((virtio.r8(ip + 6) << 8) | virtio.r8(ip + 7)) & 0x3FFF
+        let h = toeplitz(0, 0, ip + 12, 8)
+        if proto == 6 && frag == 0 && ihl >= 20 && len >= 14 + ihl + 4 {
+            return Some((1, toeplitz(h, 8, ip + ihl, 4)))
+        }
+        return Some((2, h))
+    }
+    if et == 0x86DD && len >= 54 {
+        let ip = a + 14
+        let nh = virtio.r8(ip + 6)
+        let h = toeplitz(0, 0, ip + 8, 32)
+        if nh == 6 && len >= 58 { return Some((3, toeplitz(h, 32, ip + 40, 4))) }
+        // 拡張ヘッダ（0 中継点・43 経路・44 断片・60 宛先・51 AH・50 ESP・135 Mobility）があれば、デバイスの扱いに合わせきれないので見ない
+        if nh == 0 || nh == 43 || nh == 44 || nh == 60 || nh == 51 || nh == 50 || nh == 135 { return None }
+        return Some((5, h))
+    }
+    Some((0, 0))
 }
 
 /// 送信の記述子 i：DMA のアドレス a から len バイト（EOP・IFCS・RS）
@@ -94,6 +180,10 @@ extern "C" fn _start(info: u64) -> ! {
     unsafe { REGS = bar0 }
     let table = virtio.msix_find()
     if table == 0 { fail("MSI-X table not found") }
+    let rss = inf.dev_vector2 != 0
+    // SAFETY: ドライバは単一スレッド
+    unsafe { if rss { NRXQ = 2; QLEN = NQ / 2 } }
+    let nrxq: u64 = if rss { 2 } else { 1 }
     // リセットして割込みを止める
     w32(reg(IMC), 0xFFFF_FFFF)
     w32(reg(CTRL), r32(reg(CTRL)) | (1 << 26))
@@ -110,14 +200,34 @@ extern "C" fn _start(info: u64) -> ! {
     w32(reg(RAH0), (hi & 0xFFFF) | (1 << 31))
     let mut k: u64 = 0
     while k < 128 { w32(reg(MTA + k * 4), 0); k += 1 }
-    // 受信：記述子の輪とバッファ（2 KiB、ブロードキャストを受け、CRC は外す）
-    k = 0
-    while k < NQ { rx_arm(k); k += 1 }
-    w32(reg(RDBAL), dma(RXR_OFF) & 0xFFFF_FFFF)
-    w32(reg(RDBAH), dma(RXR_OFF) >> 32)
-    w32(reg(RDLEN), NQ * 16)
-    w32(reg(RDH), 0)
-    w32(reg(RDT), NQ - 1)
+    // 受信：記述子の輪とバッファ（2 KiB、ブロードキャストを受け、CRC は外す）。記述子は拡張形式（RFCTL.EXSTEN）
+    w32(reg(RFCTL), r32(reg(RFCTL)) | (1 << 15))
+    let mut q: u64 = 0
+    while q < nrxq {
+        k = 0
+        while k < qlen() { rx_arm(q, k); k += 1 }
+        let base = dma(if q == 0 { RXR_OFF } else { RXR1_OFF })
+        w32(reg(RDBAL + q * 0x100), base & 0xFFFF_FFFF)
+        w32(reg(RDBAH + q * 0x100), base >> 32)
+        w32(reg(RDLEN + q * 0x100), qlen() * 16)
+        w32(reg(RDH + q * 0x100), 0)
+        w32(reg(RDT + q * 0x100), qlen() - 1)
+        q += 1
+    }
+    if rss {
+        // RSS：ハッシュの鍵、振り分けの表（項目 j はキュー j mod 2：項目のビット 7 がキュー 1）、
+        // ハッシュの種類（TCP/IPv4・IPv4・TCP/IPv6・IPv6）。チェックサムの代わりにハッシュを書き戻させる（RXCSUM.PCSD）
+        k = 0
+        while k < 10 {
+            let b = (k * 4) as usize
+            w32(reg(RSSRK + k * 4), RSS_KEY[b] as u64 | ((RSS_KEY[b + 1] as u64) << 8) | ((RSS_KEY[b + 2] as u64) << 16) | ((RSS_KEY[b + 3] as u64) << 24))
+            k += 1
+        }
+        k = 0
+        while k < 32 { w32(reg(RETA + k * 4), 0x8000_8000); k += 1 }
+        w32(reg(RXCSUM), 1 << 13)
+        w32(reg(MRQC), 1 | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 20))
+    }
     // EN・MPE（マルチキャストをすべて受ける：IPv6 の近隣探索・DHCPv6）・BAM・SECRC
     w32(reg(RCTL), 2 | (1 << 4) | (1 << 15) | (1 << 26))
     // 送信
@@ -134,9 +244,21 @@ extern "C" fn _start(info: u64) -> ! {
     virtio.msix_route(table)
     if inv.mint(server.S_CNODE, S_IRQ_NTFN, server.S_CNODE, server.S_NTFN, kura_abi.R_ALL, 1) != kura_abi.OK { fail("mint irq notification") }
     if inv.irq_set_notification(server.S_IRQ, S_IRQ_NTFN) != kura_abi.OK { fail("irq set notification") }
-    w32(reg(IVAR), 8 | (8 << 8) | (8 << 16) | (1 << 31))
-    // 受信（RXT0）・送信の完了（TXDW）・リンクの変化（LSC）・キューごとの原因（RxQ0・TxQ0・その他）
-    w32(reg(IMS), 0x80 | 0x1 | 0x4 | (1 << 20) | (1 << 22) | (1 << 24))
+    if rss {
+        // キュー 1 の割込み：MSI-X の 1 番を、root task が決めたコアへ（再マップがあればその項目、なければ自分のコア）
+        if inv.mint(server.S_CNODE, S_IRQ2_NTFN, server.S_CNODE, server.S_NTFN, kura_abi.R_ALL, 32) != kura_abi.OK { fail("mint irq 2 notification") }
+        if inv.irq_set_notification(server.S_IRQ2, S_IRQ2_NTFN) != kura_abi.OK { fail("irq 2 set notification") }
+        let e1 = table + 16
+        w32(e1 + 12, 1)
+        if inf.dev_msi_addr2 != 0 { w32(e1, inf.dev_msi_addr2); w32(e1 + 8, inf.dev_msi_data2) }
+        else { w32(e1, 0xFEE0_0000 | (sys.apic_id() << 12)); w32(e1 + 8, inf.dev_vector2) }
+        w32(e1 + 4, 0)
+        w32(e1 + 12, 0)
+    }
+    // IVAR：RxQ0・TxQ0・その他はベクタ 0、RxQ1 はベクタ 1（RSS のとき）
+    w32(reg(IVAR), 8 | (if rss { 9 << 4 } else { 0 }) | (8 << 8) | (8 << 16) | (1 << 31))
+    // 受信（RXT0）・送信の完了（TXDW）・リンクの変化（LSC）・キューごとの原因（RxQ0・RxQ1・TxQ0・その他）
+    w32(reg(IMS), 0x80 | 0x1 | 0x4 | (1 << 20) | (if rss { 1 << 21 } else { 0 }) | (1 << 22) | (1 << 24))
     io.puts("e1000e: 82574L ready, MAC ")
     k = 0
     while k < 6 {
@@ -150,10 +272,21 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts(", MSI-X vector ")
     io.hex(inf.dev_vector)
     io.puts("\n")
+    if rss {
+        io.puts("e1000e: RSS on: 2 receive queues (Toeplitz hash of IPv4/IPv6 addresses and TCP ports, 128-entry redirection table); queue 0 -> vector ")
+        io.hex(inf.dev_vector)
+        io.puts(" on core ")
+        io.dec(inf.core)
+        io.puts(", queue 1 -> vector ")
+        io.hex(inf.dev_vector2)
+        io.puts(" on core ")
+        io.dec(inf.dev_core2)
+        io.puts(if inf.dev_msi_addr2 != 0 { " (remapped)\n" } else { " (no interrupt remapping: delivered to this core)\n" })
+    }
     let h = sys.call(NET, kura_abi.NETDRV_HELLO, 1, [mac, 0, 0, 0])
     if h.err() != kura_abi.OK || h.mr(0) != kura_abi.OK { fail("network server refused the driver") }
     // 受信：次に見る記述子。送信：次に使う記述子と、まだ完了していない最古の記述子
-    let mut rx_next: u64 = 0
+    let mut rx_next: [2]u64 = [0, 0]
     let mut tx_tail: u64 = 0
     let mut tx_clean: u64 = 0
     let mut tx_busy: u64 = 0
@@ -164,26 +297,51 @@ extern "C" fn _start(info: u64) -> ! {
             tx_clean = (tx_clean + 1) % NQ
             tx_busy -= 1
         }
-        // 受信したフレームを渡し、記述子を戻す
+        // 受信したフレームを渡し、記述子を戻す（キューごと）
         let mut got = false
-        loop {
-            let d = rx_desc(rx_next)
-            let st = r32(d + 12) & 0xFF
-            if st & 1 == 0 { break }
-            let len = r32(d + 8) & 0xFFFF
-            // 1 つのバッファに収まった完全なフレーム（EOP）で、エラーのないものだけ
-            if st & 2 != 0 && (r32(d + 12) >> 8) & 0xFF == 0 && len >= 14 && len <= kura_abi.NETDRV_BUF_SIZE - kura_abi.NETDRV_HDR {
-                let r = sys.call(NET, kura_abi.NETDRV_RX, 2, [rx_next, len, 0, 0])
-                if r.err() == kura_abi.OK && r.mr(0) == kura_abi.OK { pending += r.mr(1) }
-                if r.err() == kura_abi.OK && r.mr(0) == kura_abi.E_ILLEGAL_OPERATION {
-                    // ネットワークサーバが再起動した：もう一度 Hello を送る
-                    sys.call(NET, kura_abi.NETDRV_HELLO, 1, [mac, 0, 0, 0]);
+        let mut q: u64 = 0
+        while q < nrxq {
+            loop {
+                let i = rx_next[q as usize]
+                let d = rx_desc(q, i)
+                // 拡張形式の書き戻し：+0 MRQ（種類・キュー）、+4 RSS のハッシュ、+8 状態とエラー、+12 長さ
+                let st = r32(d + 8)
+                if st & 1 == 0 { break }
+                let len = r32(d + 12) & 0xFFFF
+                // 1 つのバッファに収まった完全なフレーム（EOP）で、エラー（CE・SE・SEQ・CXE・RXE）のないものだけ
+                if st & 2 != 0 && st & 0x9700_0000 == 0 && len >= 14 && len <= kura_abi.NETDRV_BUF_SIZE - kura_abi.NETDRV_HDR {
+                    let b = rx_buf(q, i)
+                    // RSS：デバイスのハッシュと選んだキューを、自分で計算した値と照らし合わせる（1 一致、2 不一致、0 確かめない）
+                    let mut info: u64 = 0
+                    let mut hash: u64 = 0
+                    if rss {
+                        let mrq = r32(d)
+                        hash = r32(d + 4)
+                        let typ = mrq & 15
+                        let dq = (mrq >> 8) & 15
+                        let check = match rss_expect(va(kura_abi.NETDRV_RX_BUF_OFF + b * kura_abi.NETDRV_BUF_SIZE + kura_abi.NETDRV_HDR), len) {
+                            Some((t, h)) => {
+                                // 種類がなければハッシュは 0 でキュー 0。あればキューは振り分けの表の項目（ハッシュの下位 7 ビット）の値
+                                let want_q = if t == 0 { 0 } else { h & 1 }
+                                if t == typ && (t == 0 || h == hash) && dq == q && want_q == q { 1 } else { 2 }
+                            }
+                            None => 0
+                        }
+                        info = (1u64 << 63) | q | (check << 8) | (typ << 16)
+                    }
+                    let r = sys.call(NET, kura_abi.NETDRV_RX, 4, [b, len, hash, info])
+                    if r.err() == kura_abi.OK && r.mr(0) == kura_abi.OK { pending += r.mr(1) }
+                    if r.err() == kura_abi.OK && r.mr(0) == kura_abi.E_ILLEGAL_OPERATION {
+                        // ネットワークサーバが再起動した：もう一度 Hello を送る
+                        sys.call(NET, kura_abi.NETDRV_HELLO, 1, [mac, 0, 0, 0]);
+                    }
                 }
+                rx_arm(q, i)
+                w32(reg(RDT + q * 0x100), i)
+                rx_next[q as usize] = (i + 1) % qlen()
+                got = true
             }
-            rx_arm(rx_next)
-            w32(reg(RDT), rx_next)
-            rx_next = (rx_next + 1) % NQ
-            got = true
+            q += 1
         }
         // 送るフレームを引き取る（記述子 i はバッファ i を使う）
         let mut sent = false
@@ -203,7 +361,7 @@ extern "C" fn _start(info: u64) -> ! {
         let _ = got
         // 割込み（badge 1）か、ネットワークサーバからの送信の知らせ（badge 2）を待つ。割込みが来なくても 10 ms で見直す
         let (_, bits) = sys.wait_timeout(server.S_NTFN, 10_000_000)
-        if bits & 1 != 0 { r32(reg(ICR)); }
+        if bits & (1 | 32) != 0 { r32(reg(ICR)); }
         if bits & 2 != 0 { pending = 1 }
         if bits & 8 != 0 && tx_busy < NQ - 1 {
             // 結合テスト（SR-03）：DMA 用メモリの外（IOVA 0x1000_0000）を読む送信をデバイスに渡す。IOMMU が読みを拒み、フォールトが記録される
