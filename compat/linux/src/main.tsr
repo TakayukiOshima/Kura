@@ -229,6 +229,7 @@ extern "C" fn _start(info: u64) -> ! {
     st.alloc_fd(con)
     st.alloc_fd(con)
     // 自分の Endpoint（アプリのスレッドの syscall を受ける）と Reply の置き場
+    k.reserve_node_slots()
     proc.init()
     let ep = k.make(kura_abi.OBJ_ENDPOINT, 0)
     // SAFETY: 起動時に一度だけ書く

@@ -35,6 +35,7 @@ enum {
     SYS_pwrite64 = 18, SYS_fsync = 74, SYS_ftruncate = 77, SYS_rename = 82, SYS_mkdir = 83, SYS_rmdir = 84, SYS_unlink = 87,
     SYS_vfork = 58, SYS_execve = 59, SYS_wait4 = 61, SYS_getppid = 110,
     SYS_dup = 32, SYS_sendmsg = 46, SYS_recvmsg = 47, SYS_getrlimit = 97,
+    SYS_sched_setaffinity = 203, SYS_sched_getaffinity = 204, SYS_getcpu = 309, SYS_move_pages = 279,
     SYS_stat = 4, SYS_lstat = 6, SYS_access = 21, SYS_symlink = 88, SYS_readlink = 89, SYS_chmod = 90, SYS_chown = 92,
 };
 #define AT_FDCWD (-100)
@@ -942,6 +943,76 @@ void _start_c(void) {
         i64 e1 = SC(SYS_execve, "/bin/none", argv2, envp2);
         i64 e2 = SC(SYS_execve, "/srv/www/index.html", argv2, envp2);
         result("execve errors (ENOENT, ENOEXEC)", e1 == -ENOENT && e2 == -8, 0);
+    }
+
+    {
+        /* NUMA：sched_setaffinity で別のノードのコアへ移ると、プロセスのページもそのノードへ移る（Kura の互換レイヤ）。
+         * ページのノードは move_pages（nodes = NULL）で、コアとノードは getcpu で確かめる。move_pages で 1 ページを元のノードへ移し、
+         * 最後に元のコアへ戻す（ページも戻る）。ノードが 1 つなら、ページが元のノードのまま中身も変わらないことだけを確かめる */
+        enum { NPG = 16 };
+        u32 cpu0 = 999, node0 = 999;
+        i64 g0 = SC(SYS_getcpu, &cpu0, &node0, 0);
+        u64 mask0[16];
+        memset_(mask0, 0, sizeof mask0);
+        i64 ga = SC(SYS_sched_getaffinity, 0, sizeof mask0, mask0);
+        u8 *buf = (u8 *)SC(SYS_mmap, 0, NPG * 4096, 3, 0x22, -1, 0);
+        void *pages[NPG];
+        i32 stv[NPG], nodes[NPG];
+        for (int i = 0; i < NPG; i++) { buf[i * 4096] = (u8)(i + 1); buf[i * 4096 + 4095] = (u8)(0xA0 + i); pages[i] = buf + i * 4096; }
+        int same = 1, intact = 1;
+        i64 q0 = SC(SYS_move_pages, 0, NPG, pages, 0, stv, 0);
+        for (int i = 0; i < NPG; i++) if (stv[i] != (i32)node0) same = 0;
+        /* 別のノードのコアを探す（許されたコアを順に試す） */
+        i64 other = -1;
+        u32 ocpu = 0, onode = 0;
+        for (int c = 0; c < 64 && other < 0; c++) {
+            if (!((mask0[0] >> c) & 1)) continue;
+            u64 m = 1ul << c;
+            if (SC(SYS_sched_setaffinity, 0, 8, &m) != 0) continue;
+            u32 cc = 999, nn = 999;
+            SC(SYS_getcpu, &cc, &nn, 0);
+            if (nn != node0) { other = c; ocpu = cc; onode = nn; }
+        }
+        if (other < 0) {
+            SC(SYS_sched_setaffinity, 0, sizeof mask0, mask0);
+            i64 q1 = SC(SYS_move_pages, 0, NPG, pages, 0, stv, 0);
+            for (int i = 0; i < NPG; i++) {
+                if (stv[i] != (i32)node0) same = 0;
+                if (buf[i * 4096] != (u8)(i + 1) || buf[i * 4096 + 4095] != (u8)(0xA0 + i)) intact = 0;
+            }
+            out("LINUX-TEST: info: NUMA: one node (cpu "); outn(cpu0); out(", node "); outn(node0); out(")\n");
+            result("NUMA: getcpu, sched_setaffinity and move_pages on one node", g0 == 0 && ga > 0 && q0 == 0 && q1 == 0 && same && intact, 0);
+        } else {
+            int moved = 1, back1 = 0, back = 1;
+            i64 q1 = SC(SYS_move_pages, 0, NPG, pages, 0, stv, 0);
+            for (int i = 0; i < NPG; i++) {
+                if (stv[i] != (i32)onode) moved = 0;
+                if (buf[i * 4096] != (u8)(i + 1) || buf[i * 4096 + 4095] != (u8)(0xA0 + i)) intact = 0;
+            }
+            /* 書いても新しいノードのページのまま */
+            for (int i = 0; i < NPG; i++) buf[i * 4096 + 1] = (u8)(0x50 + i);
+            /* move_pages で 1 ページ目だけを元のノードへ */
+            nodes[0] = (i32)node0;
+            i64 q2 = SC(SYS_move_pages, 0, 1, pages, nodes, stv, 0);
+            i32 s2 = stv[0];
+            i64 q3 = SC(SYS_move_pages, 0, NPG, pages, 0, stv, 0);
+            back1 = q2 == 0 && s2 == (i32)node0 && stv[0] == (i32)node0 && stv[1] == (i32)onode;
+            /* 元のコアへ戻る：ページも元のノードへ */
+            i64 rb = SC(SYS_sched_setaffinity, 0, sizeof mask0, mask0);
+            u32 cc = 999, nn = 999;
+            SC(SYS_getcpu, &cc, &nn, 0);
+            i64 q4 = SC(SYS_move_pages, 0, NPG, pages, 0, stv, 0);
+            for (int i = 0; i < NPG; i++) {
+                if (stv[i] != (i32)node0) back = 0;
+                if (buf[i * 4096] != (u8)(i + 1) || buf[i * 4096 + 1] != (u8)(0x50 + i) || buf[i * 4096 + 4095] != (u8)(0xA0 + i)) intact = 0;
+            }
+            out("LINUX-TEST: info: NUMA: cpu "); outn(cpu0); out(" (node "); outn(node0); out(") -> cpu "); outn(ocpu); out(" (node "); outn(onode);
+            out("): "); outn(NPG); out(" pages on node "); outn(onode); out(moved ? " after the move" : " NOT moved"); out(", back on cpu "); outn(cc);
+            out(" (node "); outn(nn); out(")\n");
+            result("NUMA: pages follow the process to a core on another node and back (sched_setaffinity, getcpu, move_pages)",
+                   g0 == 0 && ga > 0 && q0 == 0 && same && q1 == 0 && moved && intact && back1 && q3 == 0 && rb == 0 && cc == cpu0 && nn == node0 && q4 == 0 && back, 0);
+        }
+        SC(SYS_munmap, buf, NPG * 4096);
     }
 
     out("LINUX-TEST: done, "); outn(fails); out(" failure(s)\n");

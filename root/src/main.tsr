@@ -128,6 +128,99 @@ fn alloc_on_node(typ: u64, bits: u64, slot: u64, node: u64) -> (u64, u64) {
     (kura_abi.E_NOT_ENOUGH_MEMORY, 0)
 }
 
+/// NUMA の情報（コアのノード・物理メモリの範囲）と、policy の numa_mib のサーバには各ノードの Untyped（ページの移動用）を
+/// サーバの CNode の末尾のスロット（ノード n は 2^cbits - 1 - n）に置く。そのノードにメモリがなければ渡さない
+fn numa_info(info: &mut ServerInfo, p: &Server, b: &mut Builder, cn: u64, cbits: u64, i: u64) {
+    let bt = bi()
+    let mut k: u64 = 0
+    while k < 64 { info.core_node[k as usize] = bt.core_node[k as usize]; k += 1 }
+    // 物理メモリの範囲：起動時の Untyped（デバイスでないもの）を、並びの順に、続いていて同じノードなら 1 つにまとめる
+    let mut nr: u64 = 0
+    let mut u = bt.untyped_start
+    while u < bt.untyped_end {
+        let d = bt.untyped_desc[(u - bt.untyped_start) as usize]
+        if d.is_device == 0 {
+            let lo = d.paddr
+            let hi = d.paddr + (1u64 << d.size_bits)
+            let nd = d.numa_node as u64
+            let mut merged = false
+            let mut j: u64 = 0
+            while j < nr {
+                let x = (j * 3) as usize
+                if info.node_range[x + 2] == nd && (info.node_range[x + 1] == lo || info.node_range[x] == hi) {
+                    if info.node_range[x + 1] == lo { info.node_range[x + 1] = hi } else { info.node_range[x] = lo }
+                    merged = true
+                    break
+                }
+                j += 1
+            }
+            if !merged && nr < 16 {
+                let x = (nr * 3) as usize
+                info.node_range[x] = lo
+                info.node_range[x + 1] = hi
+                info.node_range[x + 2] = nd
+                nr += 1
+            }
+        }
+        u += 1
+    }
+    info.node_ranges = nr
+    k = 0
+    while k < 16 { info.node_untyped[k as usize] = 0; k += 1 }
+    if p.numa_mib == 0 || bt.numa_nodes < 2 { return }
+    let bits = bits_for_mib(p.numa_mib)
+    let mut nd: u64 = 0
+    while nd < bt.numa_nodes && nd < 16 {
+        let x = (i as usize) * 16 + nd as usize
+        // 元の Untyped は最初の起動で root のスロット（3000〜3071）に取って持ち続け、起動ごとに子を作って渡す
+        // （サーバを消すと destroy の revoke で子が消え、メモリが元に戻る）
+        // SAFETY: root task は単一スレッド
+        if unsafe { NODE_UT[x] } == 0 && unsafe { NODE_UT_NEXT } < 3072 {
+            // SAFETY: 同上
+            let rs = unsafe { NODE_UT_NEXT }
+            let (e, got) = alloc_on_node(kura_abi.OBJ_UNTYPED, bits, rs, nd)
+            if e == kura_abi.OK && got != nd { inv.delete(ROOT_CN, rs); }
+            if e == kura_abi.OK && got == nd {
+                // SAFETY: 同上
+                unsafe {
+                    NODE_UT[x] = rs
+                    NODE_UT_NEXT += 1
+                }
+            }
+        }
+        // SAFETY: 同上
+        let rs = unsafe { NODE_UT[x] }
+        if rs != 0 {
+            let s = b.take()
+            check(inv.retype(rs, kura_abi.OBJ_UNTYPED, bits, ROOT_CN, s, 1), "node untyped for a server")
+            let dst = (1u64 << cbits) - 1 - nd
+            check(inv.move_cap(cn, dst, ROOT_CN, s), "move node untyped")
+            info.node_untyped[nd as usize] = dst
+            io.puts("root: NUMA: ")
+            io.put_bytes(p.name)
+            io.puts(" gets ")
+            io.dec(p.numa_mib)
+            io.puts(" MiB on node ")
+            io.dec(nd)
+            io.puts(" for page migration\n")
+        }
+        nd += 1
+    }
+}
+/// サーバ i・ノード n のページの移動用の Untyped（root のスロット、0 ならまだない）と、次に使う root のスロット
+static mut NODE_UT: [256]u64 = [0; 256]
+static mut NODE_UT_NEXT: u64 = 3000
+/// サーバ i の各ノードの Untyped の子（サーバに渡したもの）を消す
+fn revoke_node_untyped(i: u64) {
+    let mut nd: usize = 0
+    while nd < 16 {
+        // SAFETY: root task は単一スレッド
+        let rs = unsafe { NODE_UT[(i as usize) * 16 + nd] }
+        if rs != 0 { check(inv.revoke(ROOT_CN, rs), "revoke node untyped") }
+        nd += 1
+    }
+}
+
 /// サーバを動かすコア（policy の core。起動していないコアなら 0）
 fn core_of(p: &Server) -> u64 { if p.core < bi().core_count as u64 { p.core } else { 0 } }
 
@@ -487,6 +580,7 @@ fn spawn(ps: &[16]Server, n: usize, i: u64) {
     info.node = bi().core_node[core_of(&p) as usize] as u64
     // SAFETY: root task は単一スレッド
     info.mem_node = unsafe { MEM_NODE[i as usize] }
+    numa_info(info, &p, &mut b, cn, cbits, i)
     // SAFETY: root task は単一スレッド
     let g = unsafe { &GRANTS[i as usize] }
     info.dev_found = if g.found { 1 } else { 0 }
@@ -711,6 +805,7 @@ fn destroy(i: u64) {
         unsafe { MK_MAPPED = 0 }
     }
     check(inv.revoke(ROOT_CN, slot_untyped(i)), "revoke server untyped")
+    revoke_node_untyped(i)
     let mut s = slot_base(i)
     while s < slot_end(i) {
         inv.delete(ROOT_CN, s)

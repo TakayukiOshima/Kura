@@ -7,6 +7,7 @@
 use kura_linux.st
 use kura_linux.mem
 use kura_linux.k
+use kura_libos.server
 
 pub const NPROC: usize = mem.NPROC
 /// 最初のプロセスの番号（Linux の pid）。新しいスレッド・プロセスには順に番号を振る
@@ -26,6 +27,8 @@ pub struct Proc {
     pub status: u64
     /// vfork の親のスレッド + 1（子が execve か終了するまで親を待たせる）
     pub vfork_parent: u64
+    /// スレッドを動かすコア（sched_setaffinity で変わる。新しいページはこのコアの NUMA ノードから取る）
+    pub core: u64
     // ---- 今のプロセスでないときに保存しておく状態 ----
     sa: [65]st.SigAct
     pub pending: u64
@@ -40,7 +43,7 @@ pub struct Proc {
 }
 
 static mut PROCS: [16]Proc = [Proc {
-    used: false, zombie: false, pid: 0, parent: 0, vs: 0, status: 0, vfork_parent: 0,
+    used: false, zombie: false, pid: 0, parent: 0, vs: 0, status: 0, vfork_parent: 0, core: 0,
     sa: [st.SigAct { handler: 0, flags: 0, mask: 0, restorer: 0 }; 65],
     pending: 0, alarm_at: 0, alarm_interval: 0, umask: 0, cwd: [0; 256], cwd_len: 0, brk_start: 0, brk: 0, mmap_next: 0
 }; 16]
@@ -64,6 +67,8 @@ pub fn init() {
     q.pid = PID0
     q.parent = 0
     q.vs = k.VS
+    q.core = server.info().core
+    mem.set_node(k.node_of_core(q.core))
 }
 
 /// 新しいスレッド・プロセスの番号
@@ -112,6 +117,7 @@ fn load(i: u64) {
         CUR = i
     }
     mem.set_proc(i, q.vs)
+    mem.set_node(k.node_of_core(q.core))
 }
 
 /// 今のプロセスを i にする

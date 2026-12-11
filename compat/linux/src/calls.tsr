@@ -1235,6 +1235,7 @@ fn uring_enter(i: i64, to_submit: u64) -> i64 {
 pub fn spawn_thread(idx: u64, regs: &[18]u64, tid: u64) -> bool {
     let th0 = *st.thr(idx)
     let core = server.info().core
+    let pcore = proc.p(proc.cur()).core
     let mut tcb = th0.tcb
     let mut ib = th0.ib
     let mut fe = th0.fe
@@ -1260,6 +1261,8 @@ pub fn spawn_thread(idx: u64, regs: &[18]u64, tid: u64) -> bool {
     } else if inv.tcb_configure(tcb, fe, 0, k.CN, proc.p(proc.cur()).vs, ib) != kura_abi.OK {
         return false
     }
+    // プロセスのコア（sched_setaffinity で変えたもの）へ。使い回すスレッドは前のプロセスのコアにいることもある
+    if pcore != core || th0.tcb != 0 { place_thread(tcb, st.thr(idx).sc, pcore) }
     sys.call(tcb, kura_abi.L_TCB_SET_FOREIGN_ABI, 1, [1, 0, 0, 0])
     // ページフォールトは互換レイヤが解決する（書込み時の複製など）ので、カーネルは記録しない。解決できずに終わらせたものは main が記録する
     sys.call(tcb, kura_abi.L_TCB_SET_AUDIT, 1, [kura_abi.AUDIT_QUIET_PAGE_FAULT, 0, 0, 0])
@@ -1285,6 +1288,64 @@ pub fn spawn_thread(idx: u64, regs: &[18]u64, tid: u64) -> bool {
         return false
     }
     true
+}
+
+/// sched_setaffinity などの pid（0 は自分）のプロセス：今のプロセスの pid・スレッドの tid か、その子
+fn aff_proc(pid: u64) -> Option[u64] {
+    let me = proc.cur()
+    if pid == 0 { return Some(me) }
+    let mut j: u64 = 0
+    while j < st.NTHR as u64 {
+        let t = st.thr(j)
+        if t.alive && t.tid == pid && (t.proc == me || proc.p(t.proc).parent == me) { return Some(t.proc) }
+        j += 1
+    }
+    match proc.find_pid(pid) {
+        Some(i) => if proc.live(i) && (i == me || proc.p(i).parent == me) { Some(i) } else { None }
+        None => None
+    }
+}
+
+/// スレッド（TCB と SchedContext）をコア core で動かす。SchedContext はそのコアの SchedControl で設定し直す
+fn place_thread(tcb: u64, sc: u64, core: u64) {
+    // カーネルは SchedContext もそのコアへ移す（予算と周期はそのまま）
+    let _ = sc
+    inv.tcb_set_affinity(tcb, core)
+}
+
+/// sched_setaffinity：プロセス pi のスレッドをすべてコア core へ移す。ノードが変われば、プロセスの私的なページを
+/// 新しいノードへ移し、以後のページもそのノードから取る（スレッドの移動に合わせたメモリの移動）
+fn move_process(pi: u64, core: u64) {
+    let old = proc.p(pi).core
+    proc.p(pi).core = core
+    let mut j: u64 = 0
+    while j < st.NTHR as u64 {
+        let t = st.thr(j)
+        if t.alive && t.proc == pi && t.tcb != 0 { place_thread(t.tcb, t.sc, core) }
+        j += 1
+    }
+    let (on, nn) = (k.node_of_core(old), k.node_of_core(core))
+    if on == nn || server.info().numa_nodes < 2 { return }
+    let me = proc.cur()
+    proc.switch_to(pi)
+    mem.set_node(nn)
+    let (moved, kept) = mem.migrate_all(nn)
+    proc.switch_to(me)
+    io.puts("linux: NUMA: pid ")
+    io.dec(proc.p(pi).pid)
+    io.puts(" moved from core ")
+    io.dec(old)
+    io.puts(" (node ")
+    io.dec(on)
+    io.puts(") to core ")
+    io.dec(core)
+    io.puts(" (node ")
+    io.dec(nn)
+    io.puts("): ")
+    io.dec(moved)
+    io.puts(" pages migrated, ")
+    io.dec(kept)
+    io.puts(" shared pages left in place\n")
 }
 
 pub static mut EP_SLOT: u64 = 0
@@ -1351,6 +1412,7 @@ fn fork(t: u64, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> Res {
     q.parent = me
     q.status = 0
     q.vfork_parent = 0
+    q.core = proc.p(me).core
     // 子には保留中のシグナルと alarm を引き継がない
     q.pending = 0
     q.alarm_at = 0
@@ -2441,14 +2503,67 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             if !mem.ok(a[1], 144, true) { -EFAULT } else { let mut z: u64 = 0; while z < 144 { mem.w64(a[1] + z, 0); z += 8 }; 0 }
         }
         204 => {
-            // sched_getaffinity：このプロセスはコア 1 つ
-            if a[1] < 8 || !mem.ok(a[2], 8, true) { -EINVAL } else { mem.w64(a[2], 1); 8 }
+            // sched_getaffinity：プロセスのスレッドはコア 1 つで動く（そのコアだけのマスク）
+            match aff_proc(a[0]) {
+                None => -ESRCH
+                Some(pi) => if a[1] < 8 || !mem.ok(a[2], 8, true) { -EINVAL } else { mem.w64(a[2], 1u64 << proc.p(pi).core); 8 }
+            }
         }
-        203 => 0
+        203 => {
+            // sched_setaffinity：マスクに今のコアがあればそのまま、なければマスクの最も小さいコアへプロセスごと移す
+            // （互換レイヤはプロセスのスレッドを 1 つのコアで動かす）。ノードが変わればページも移す
+            match aff_proc(a[0]) {
+                None => -ESRCH
+                Some(pi) => {
+                    let n = if a[1] < 8 { a[1] } else { 8 }
+                    let mut m: u64 = 0
+                    if n == 0 || !mem.ok(a[2], n, false) { return Res.Done(if n == 0 { -EINVAL } else { -EFAULT }) }
+                    let mut b: u64 = 0
+                    while b < n { m |= (mem.bytes(a[2] + b, 1)[0] as u64) << (8 * b); b += 1 }
+                    let cores = server.info().cores
+                    if cores < 64 { m &= (1u64 << cores) - 1 }
+                    if m == 0 { -EINVAL }
+                    else {
+                        let cur = proc.p(pi).core
+                        if m & (1u64 << cur) == 0 {
+                            let mut c: u64 = 0
+                            while m & (1u64 << c) == 0 { c += 1 }
+                            move_process(pi, c)
+                        }
+                        0
+                    }
+                }
+            }
+        }
         309 => {
-            if a[0] != 0 && mem.ok(a[0], 4, true) { mem.w32(a[0], 0) }
-            if a[1] != 0 && mem.ok(a[1], 4, true) { mem.w32(a[1], 0) }
+            // getcpu：プロセスのコアとその NUMA ノード
+            let c = proc.p(proc.cur()).core
+            if a[0] != 0 && mem.ok(a[0], 4, true) { mem.w32(a[0], c as u32) }
+            if a[1] != 0 && mem.ok(a[1], 4, true) { mem.w32(a[1], k.node_of_core(c) as u32) }
             0
+        }
+        279 => {
+            // move_pages(pid, count, pages, nodes, status, flags)：nodes が NULL ならページのノードを status に、
+            // そうでなければ各ページを nodes[i] へ移す（ノードがない・そのノードのメモリがなければ -ENODEV）
+            match aff_proc(a[0]) {
+                None => -ESRCH
+                Some(pi) => if pi != proc.cur() { -EPERM } else if a[1] > 4096 { -E2BIG }
+                    else if !mem.ok(a[2], a[1] * 8, false) || !mem.ok(a[4], a[1] * 4, true) || (a[3] != 0 && !mem.ok(a[3], a[1] * 4, false)) { -EFAULT }
+                    else if a[5] & !6 != 0 { -EINVAL }
+                    else {
+                        let mut j: u64 = 0
+                        while j < a[1] {
+                            let va = mem.r64(a[2] + j * 8)
+                            let r = if a[3] == 0 { mem.page_node(va) } else {
+                                let nd = mem.r32(a[3] + j * 4) as u64
+                                if k.node_ut(nd) == 0 { -19 } else { mem.migrate_page(va, nd) }
+                            }
+                            mem.w32(a[4] + j * 4, r as i32 as u32)
+                            j += 1
+                        }
+                        0
+                    }
+            }
         }
         201 => {
             let s = realtime() / 1_000_000_000
