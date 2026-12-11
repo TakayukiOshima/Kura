@@ -335,7 +335,8 @@ pub fn protect(addr: u64, len: u64, prot: u64) -> i64 {
             match find(v2) {
                 // SAFETY: 同上
                 Some(i) => { if unsafe { PSHM[i] } == 1 { return -13 } }
-                None => {}
+                // マップしていないページで下の処理が ENOMEM で止まるので、その先は見ない（巨大な長さでも回り続けない。ファジングで見つけた）
+                None => break
             }
             v2 += 4096
         }
@@ -1082,7 +1083,8 @@ fn fc_page(id: u64, ix: u64, j: usize) -> u64 {
     while d < 4096 {
         let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [h, ix * 4096 + d, 0, 4096 - d])
         if r.mr(0) != kura_abi.OK { bad = true; break }
-        let got = r.mr(1)
+        // 返事の長さは信用しない（求めた長さまで）
+        let got = if r.mr(1) > 4096 - d { 4096 - d } else { r.mr(1) }
         let mut i: u64 = 0
         // SAFETY: SCRATCH は読み書き可でマップした 4 KiB（d + got <= 4096）
         while i < got { unsafe { *((SCRATCH + d + i) as *mut u8) = sys.get_byte(i) }; i += 1 }
