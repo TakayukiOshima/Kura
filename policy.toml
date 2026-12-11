@@ -205,6 +205,8 @@ memory_mib = 64
 core = 3
 initrd = true
 linux_app = "hello-linux"
+# NUMA（ノードが 2 つ以上のとき）：各ノードから 16 MiB を受け取り、sched_setaffinity で別のノードのコアへ移ったプロセスのページを移す
+numa_mib = 16
 caps = [
   { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3033 },
   { to = "net",   kind = "endpoint", rights = "W", badge = 0x11F90 },

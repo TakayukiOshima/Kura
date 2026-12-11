@@ -242,6 +242,9 @@ caps の `kind = "notification"`（相手のサーバの Notification への sig
 ゲストからの外向きの試験の相手として、`tools/kura.py` はホストの 17007 番（TCP）・17008 番（UDP）でエコーサーバを動かす。
 
 QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`python3 tools/kura.py test-numa` は 4 コア・2 NUMA ノード（各 512 MiB）で起動して T-13 を確かめる。サーバを動かすコアは `policy.toml` の `core` で指定する。
+ポリシーの `numa_mib`（Linux 互換レイヤ）：ノードが 2 つ以上なら、root task が各ノードから `numa_mib` MiB の Untyped を取って持ち続け、起動のたびに半分ずつの子 2 つをサーバの CNode の末尾に渡す（ServerInfo の `node_untyped`・`node_untyped2`。コアのノードと物理メモリの範囲も `core_node`・`node_range` で渡す）。
+互換レイヤはプロセスの新しいページをそのスレッドが動くコアのノードから取り、`sched_setaffinity` でプロセスが別のノードのコアへ移ると、プロセスの私的なページ（他のプロセス・ページキャッシュ・MAP_SHARED と共有していないもの）を新しいノードの Frame に写して同じ場所・同じ権限でマップし直す。
+`move_pages`（ページのノードの問合せと 1 ページずつの移動）と `getcpu`（コアとノード）も扱う。互換レイヤ自身のメモリとページテーブルは動かさない。
 
 単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
 形式検証：`python3 verify/z3/check.py`、TLA+ は `verify/README.md` を参照。
@@ -380,7 +383,7 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `boot/` | UEFI ブートローダ（TCG2 による計測ブート・鍵の封印・版の記録 `boot/src/tpm.tsr`） | 907 |
 | `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 の署名と検証（カーネルには入れない、SR-09） | 735 |
 | `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力・virtio の PCI デバイスと virtqueue・ネットワークサーバとの共有リング `libos/src/netring.tsr`） | 881 |
-| `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動・PCI デバイスの割当て `root/src/dev.tsr`・アプリとネットワークサーバの共有リングの割当て・割込みの再マップの項目の作成） | 1,363 |
+| `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動・PCI デバイスの割当て `root/src/dev.tsr`・アプリとネットワークサーバの共有リングの割当て・割込みの再マップの項目の作成・NUMA のノードごとの Untyped） | 1,450 |
 | `servers/net` | TCP/IP スタック：Ethernet・ARP・IPv4・IPv6（近隣探索・SLAAC・重複アドレス検出）・ICMP・ICMPv6・UDP・TCP（ウィンドウスケール・タイムスタンプ・SACK・NewReno・RFC 6298 の再送タイマ）・IP の断片化と組立て・DHCP と DHCPv6 のクライアント、ソケットの権限検査、ループバック、アプリとの共有リング（ソケットの送受信バッファ） | 4,360 |
 | `servers/vnet` | virtio-net ドライバ（virtio 1.0 の PCI、MSI-X、VIRTIO_F_ACCESS_PLATFORM、DMA 用メモリの共有でゼロコピー） | 145 |
 | `servers/vblk` | virtio-blk ドライバ（読み・書き・Flush、ファイルサーバとは DMA 用メモリの共有でデータを受け渡す） | 108 |
@@ -393,7 +396,7 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `servers/attest` | 証明のエージェント：TCP 7700 番で遠隔の検証者の要求を TPM サーバに取り次ぐ（秘密は持たない、SR-07） | 212 |
 | `servers/ntp` | NTP サーバ：SNTP のクライアント（問い合わせごとの nonce、最小遅延の測定、大きな差の拒否）、`/srv/etc/ntp.conf` の読込み、カーネルの実時間の時計を合わせる唯一のサーバ（FR-26） | 412（うちテスト 41） |
 | `servers/` の他 | audit・keys・drv | 208 |
-| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む。TCP のソケットはネットワークサーバとの共有リングで運ぶ `compat/linux/src/ring.tsr`。ELF と動的リンカの読込み・execve は `exec.tsr`、fork したプロセスは `proc.tsr`） | 3,922 |
+| `compat/linux` | Linux 互換レイヤ（アプリと同じアドレス空間で動き、Linux の syscall を各サーバへの IPC に変換する。シグナル・パイプ・UDP・AF_INET6 を含む。TCP のソケットはネットワークサーバとの共有リングで運ぶ `compat/linux/src/ring.tsr`。ELF と動的リンカの読込み・execve は `exec.tsr`、fork したプロセスは `proc.tsr`。NUMA のページの移動は `mem.tsr`） | 4,142 |
 | `tests/ktest` | 結合テスト | 1,019 |
 | `tests/linux` | 互換レイヤの試験用の Linux 実行ファイル（C、libc なし。Linux 上と Kura 上で同じ結果になる）：`hello.c`（機能の試験）、`httpd.c`（HTTP サーバ）、`dyn.c`（musl と glibc で動的リンクする libc を使うプログラム） | — |
 | `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
@@ -431,7 +434,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | KEYS-SIGN | 鍵管理サーバの Ed25519 の署名 | 合格（64 バイトの署名が公開鍵で検証に通り、同じメッセージなら同じ署名。1 バイト変えたメッセージ・署名は拒まれ、512 バイトを越えるメッセージは Range。ホストの `SIGN-CHECK` が Python の cryptography で独立に検証し、公開鍵が機械の秘密から導いたものと一致することも確かめる） |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
 | T-12 | io_uring を使う nginx | 合格（`test-nginx`：上流の nginx 1.24.0 を musl で静的リンクしたものが、ホストからの HTTP 要求に virtio-net と TCP/IP スタック経由で答え（静的ファイル・sendfile・keep-alive・範囲の要求・404）、/data にアクセスログを書き、SIGTERM で正しく終わる。master と 2 つの worker のプロセスで動き、要求は worker が処理する。上流の nginx は io_uring を使わず epoll を使うため、io_uring は次の静的実行ファイルで確かめる。`tests/linux/hello.c`：ファイル・ソケット・epoll・sendfile・io_uring の読取り・clone と futex。`tests/linux/httpd.c`：ホストからの HTTP 要求に virtio-net と TCP/IP スタック経由で答え、256 KiB のファイルを壊さずに返す（TCG で 約 300 KiB/s）。対象外の io_uring の操作は -ENOSYS となり監査に記録される） |
-| T-13 | 64 コア・2 NUMA ノード | 一部合格（4 コア・2 ノードで `test-numa`：全コアでスレッドが動き、各コアのカーネルデータとサーバのメモリがそのコアのノードにある。コア数は 8 まで確認） |
+| T-13 | 64 コア・2 NUMA ノード | 一部合格（4 コア・2 ノードで `test-numa`：全コアでスレッドが動き、各コアのカーネルデータとサーバのメモリがそのコアのノードにある。Linux のプロセスが `sched_setaffinity` で別のノードのコアへ移るとページ（334 ページ）もそのノードへ移り、中身が変わらず、`move_pages` で 1 ページを戻せ、元のコアへ戻るとページも戻る。コア数は 8 まで確認） |
 | K-1 | ユーザのスレッドが CPU の入口の領域を読む（KPTI、SR-06） | 合格（カーネル専用の非公開のページは Not Present のフォールト（エラーコード 0x4）、入口のページは保護違反（0x5）。ユーザ用の表にカーネルの非公開のページがないことを確かめる） |
 
 SMP の試験（FR-10）：
@@ -540,7 +543,7 @@ SMP の試験（FR-10）：
 | FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成する（パケットは DMA 用メモリの共有、ソケットのデータは `kind = "ring"` の共有リング） |
 | FR-08 | ○ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI / MSI-X 用ベクタ 0x30〜0xEF）。virtio-net の MSI-X で使っている |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
-| FR-10 | ○ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック（チケットロック。コアごとに取った回数・待ち・保持の時間を数える。カーネルのオブジェクトに触れない時刻の読取りと、ほかに動かすスレッドのない yield の syscall はロックを取らない。ユーザへ戻るときの CR3・IBPB・FS・CET・タイマの書込みと再スケジュールの IPI はロックを放した後に行う、PR-10）、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA：SRAT を読み、各コアのカーネルデータ（スケジューラの状態・コアごとの領域・スタック）をそのコアのノードに置き、Untyped をノードの境界で分けてノード番号付きで渡す。root task はサーバのメモリをそのサーバのコアのノードから取る |
+| FR-10 | ○ | 最大 64 コア（MADT で列挙し、INIT・STARTUP の IPI で起動）。ビッグカーネルロック（チケットロック。コアごとに取った回数・待ち・保持の時間を数える。カーネルのオブジェクトに触れない時刻の読取りと、ほかに動かすスレッドのない yield の syscall はロックを取らない。ユーザへ戻るときの CR3・IBPB・FS・CET・タイマの書込みと再スケジュールの IPI はロックを放した後に行う、PR-10）、コアごとの実行キュー・タイマ・カーネルスタック、再スケジュール・TLB シュートダウン・スレッドの退避の IPI。NUMA：SRAT を読み、各コアのカーネルデータ（スケジューラの状態・コアごとの領域・スタック）をそのコアのノードに置き、Untyped をノードの境界で分けてノード番号付きで渡す。root task はサーバのメモリをそのサーバのコアのノードから取る。スレッドの移動に合わせたメモリの移動：Linux 互換レイヤは各ノードの Untyped（policy の `numa_mib`）を受け取り、`sched_setaffinity` で別のノードのコアへ移ったプロセスの私的なページをそのノードへ写し替える（`move_pages`・`getcpu` も扱う） |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | ○ | ELF のロード、フォールトの検知と再起動。ウォッチドッグ（`watchdog_ms`：計算したまま syscall をしない時間で止まったとみなす）、頼るサーバに続く再起動（`restart_with`）、再起動をまたぐ状態のページ（`state_kib`）（W-1〜W-3） |
 | FR-22 | ○ | virtio-net（`servers/vnet`）・virtio-blk（`servers/vblk`）・virtio-console（`servers/vcon`）・NVMe（`servers/nvme`）・Intel 82574L（`servers/e1000e`）のドライバ（非特権、virtio 1.0 の PCI・MSI-X、共通部分は `libos/src/virtio.tsr`）。PCI の構成空間は root task だけが触り、ドライバには BAR（キャッシュ無効でマップ）・MSI-X のベクタ・DMA 用メモリだけを渡す。ポリシーの `alt_pci`・`alt_image` で代わりのデバイスを指定でき、virtio-blk がなければ NVMe、virtio-net がなければ e1000e のドライバを同じ名前・同じ権限・同じ ABI で動かす（`test-drivers`：NVMe と e1000e で ktest・DISK-CHECK・HOST-HTTP がすべて通る。I-1・I-2・T-05 も e1000e で合格）。virtio-console はホストの端末と 1 行をやり取りする（CON-1）。実機での確認はしていない |
@@ -653,7 +656,7 @@ GitHub Actions のランナー（KVM。ランナー自体が仮想マシンな�
 
 ## 今後の作業
 
-ロックのさらなる細分化（PR-10：IPC・割込みの経路をオブジェクトごとのロックへ。今はロックを持つ時間を短くし、時刻の読取りと yield をロックの外に出したところまで）、ノードをまたぐスレッドの移動に合わせたメモリの移動、AMD-Vi の 128 ビットの割込みの項目（x2APIC で APIC ID が 255 を超えるコアへの割込み）、
+ロックのさらなる細分化（PR-10：IPC・割込みの経路をオブジェクトごとのロックへ。今はロックを持つ時間を短くし、時刻の読取りと yield をロックの外に出したところまで）、ノードをまたぐ移動での Linux 以外のサーバのメモリ・ページテーブルの移動と、使われ方を見て自動で移すこと（Linux の NUMA balancing にあたるもの）、AMD-Vi の 128 ビットの割込みの項目（x2APIC で APIC ID が 255 を超えるコアへの割込み）、
 NIC の受信キューごとのスレッドで並列に処理すること（RSS で振り分けた後も、ドライバとネットワークサーバはそれぞれ 1 本のスレッド）・virtio-net のマルチキュー、
 Linux 互換（AVX-512 の状態（XSAVE の領域が TCB に収まらないため有効にしていない））、Isabelle/HOL・Coq による証明、実機（入れ子でない仮想化を含む）での性能測定と、システムコール・IPC の経路の短縮（PR-01〜PR-03 は GitHub Actions の KVM で未達）。
 

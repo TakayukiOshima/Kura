@@ -51,6 +51,61 @@ pub fn make(t: u64, bits: u64) -> u64 {
     s
 }
 
+/// ノード node の Untyped（root task が policy の numa_mib で渡したもの。互換レイヤのメモリのノードなら UT）。なければ 0
+pub fn node_ut(node: u64) -> u64 {
+    let i = server.info()
+    if node >= 16 || node >= i.numa_nodes { return 0 }
+    if i.node_untyped[node as usize] != 0 { return i.node_untyped[node as usize] }
+    if node == i.mem_node { UT } else { 0 }
+}
+
+/// 起動時：root task がノードの Untyped を置いた末尾のスロットを使用中にする（slot() が返さないように）
+pub fn reserve_node_slots() {
+    let mut n: u64 = 0
+    while n < 16 {
+        let i = server.info()
+        let mut h = 0
+        while h < 2 {
+            let s = if h == 0 { i.node_untyped[n as usize] } else { i.node_untyped2[n as usize] }
+            // SAFETY: 互換レイヤは単一スレッド
+            if s != 0 && s < NSLOTS { unsafe { USED[(s / 64) as usize] |= 1u64 << (s % 64) } }
+            h += 1
+        }
+        n += 1
+    }
+}
+
+/// ノード node の Untyped から Frame（4 KiB）を作る。そのノードの Untyped がないか尽きていれば UT から。失敗なら 0
+pub fn frame_on(node: u64) -> u64 {
+    let u = node_ut(node)
+    if u != 0 && u != UT {
+        let s = slot()
+        if s == 0 { return 0 }
+        if inv.retype(u, kura_abi.OBJ_FRAME, 12, CN, s, 1) == kura_abi.OK { return s }
+        let u2 = server.info().node_untyped2[node as usize]
+        if u2 != 0 && inv.retype(u2, kura_abi.OBJ_FRAME, 12, CN, s, 1) == kura_abi.OK { return s }
+        // SAFETY: 同上
+        unsafe { USED[(s / 64) as usize] &= !(1u64 << (s % 64)) }
+    }
+    make(kura_abi.OBJ_FRAME, 12)
+}
+
+/// Frame のある NUMA ノード（物理アドレスを root task が渡した範囲で引く）。分からなければ互換レイヤのメモリのノード
+pub fn node_of_frame(f: u64) -> u64 {
+    let i = server.info()
+    let pa = inv.frame_address(f)
+    let mut j: u64 = 0
+    while j < i.node_ranges && j < 16 {
+        let x = (j * 3) as usize
+        if pa >= i.node_range[x] && pa < i.node_range[x + 1] { return i.node_range[x + 2] }
+        j += 1
+    }
+    i.mem_node
+}
+
+/// コア c のノード
+pub fn node_of_core(c: u64) -> u64 { if c < 64 { server.info().core_node[c as usize] as u64 } else { 0 } }
+
 /// Frame を自分（とアプリ）の空間にマップする。途中の表がなければ作る
 pub fn map(frame: u64, va: u64, perm: u64) -> u64 {
     let mut k = 0

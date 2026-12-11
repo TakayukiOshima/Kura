@@ -85,7 +85,14 @@ const SCRATCH: u64 = 0x0000_0009_0000_0000
 /// 使い回す Frame（マップしていない、内容は残っている）
 const NFREE: usize = 2048
 static mut FREE: [2048]u64 = [0; 2048]
+/// 使い回す Frame の NUMA ノード（取っておくときに 1 度だけ調べる）
+static mut FREE_N: [2048]u8 = [0; 2048]
 static mut NFREE_USED: usize = 0
+
+/// NUMA：新しいページを取るノード（今のプロセスのスレッドが動くコアのノード。proc が切り替える）
+static mut ALLOC_NODE: u64 = 0
+/// ノードをまたいで移したページの数（試験の表示用）
+pub static mut MIGRATED: u64 = 0
 
 /// プロセスごとに作ったページテーブル（VSpace と一緒に使い回すので数えるだけ）
 pub const NPROC: usize = 16
@@ -238,13 +245,34 @@ fn zero_at(va: u64) {
     while o < 4096 { unsafe { intrinsics.volatile_store((va + o) as *mut u64, 0) }; o += 8 }
 }
 
-/// 新しいゼロの Frame（使い回せるものがあればゼロにして使う）
-fn frame() -> u64 {
+/// 新しいページを取るノードを n にする
+pub fn set_node(n: u64) {
+    // SAFETY: 互換レイヤは単一スレッド
+    unsafe { ALLOC_NODE = n }
+}
+pub fn node() -> u64 {
+    // SAFETY: 同上
+    unsafe { ALLOC_NODE }
+}
+
+/// 新しいゼロの Frame（今のノードのもの。使い回せるものがあればゼロにして使う）
+fn frame() -> u64 { frame_node(node()) }
+
+/// ノードが 1 つだけか（使い回す Frame のノードを調べなくてよい）
+fn one_node() -> bool { server.info().numa_nodes < 2 }
+
+/// ノード nd の新しいゼロの Frame。使い回す Frame はそのノードのものだけを使う
+fn frame_node(nd: u64) -> u64 {
     // SAFETY: 同上
     unsafe {
-        while NFREE_USED > 0 {
+        let mut j = NFREE_USED
+        while j > 0 {
+            j -= 1
+            let f = FREE[j]
+            if FREE_N[j] as u64 != nd { continue }
             NFREE_USED -= 1
-            let f = FREE[NFREE_USED]
+            FREE[j] = FREE[NFREE_USED]
+            FREE_N[j] = FREE_N[NFREE_USED]
             if scratch(f, 0) {
                 zero_at(SCRATCH)
                 inv.frame_unmap(f)
@@ -253,7 +281,7 @@ fn frame() -> u64 {
             k.free_slot(f)
         }
     }
-    k.make(kura_abi.OBJ_FRAME, 12)
+    if one_node() { k.make(kura_abi.OBJ_FRAME, 12) } else { k.frame_on(nd) }
 }
 
 /// Frame を外して取っておく（置き場がいっぱいなら捨てる）
@@ -263,6 +291,7 @@ fn release(f: u64) {
     unsafe {
         if NFREE_USED < NFREE {
             FREE[NFREE_USED] = f
+            FREE_N[NFREE_USED] = if one_node() { node() } else { k.node_of_frame(f) } as u8
             NFREE_USED += 1
             return
         }
@@ -705,19 +734,37 @@ fn unshare(i: usize, va: u64) -> bool {
     }
     // 窓には古い内容の複製があるので捨てる
     win_reset()
-    let f = frame()
+    let f = copy_of(g, va, node())
     if f == 0 { return false }
-    if !scratch(f, 0) { release(f); return false }
+    let ng = pg_new(f)
+    if ng == 0 { release(f); return false }
+    drop_map(i)
+    // SAFETY: 同上
+    unsafe {
+        PSLOT[i] = f
+        PPG[i] = ng as u16
+        PCOW[i] = false
+        COW_COPIED += 1
+    }
+    map_page(f, va & !0xFFF, perm_of(prot)) == kura_abi.OK
+}
+
+/// 物理ページの記録 g（今のプロセスの va にあるページ）の内容を写した、ノード nd の新しい Frame（マップしていない）。失敗なら 0。
+/// 窓は呼出し側が先に空にしておく
+fn copy_of(g: u64, va: u64, nd: u64) -> u64 {
+    let f = frame_node(nd)
+    if f == 0 { return 0 }
+    if !scratch(f, 0) { release(f); return 0 }
     // 写し元：0 番のプロセスなら互換レイヤの空間の va（読めるマップ）、他は元の Frame の複製を SCRATCH の 2 ページ目に
     let mut tmp: u64 = 0
     if proc() != 0 {
         tmp = k.slot()
-        // SAFETY: 同上
+        // SAFETY: 互換レイヤは単一スレッド
         let m = unsafe { PG_M[g as usize] }
         if tmp == 0 || inv.copy(k.CN, tmp, k.CN, m, kura_abi.R_READ) != kura_abi.OK || k.map(tmp, SCRATCH + 4096, kura_abi.MAP_R) != kura_abi.OK {
             if tmp != 0 { k.free_slot(tmp) }
             release(f)
-            return false
+            return 0
         }
     }
     let from = if tmp == 0 { va & !0xFFF } else { SCRATCH + 4096 }
@@ -732,17 +779,66 @@ fn unshare(i: usize, va: u64) -> bool {
         k.free_slot(tmp)
     }
     inv.frame_unmap(f)
-    let ng = pg_new(f)
-    if ng == 0 { release(f); return false }
-    drop_map(i)
+    f
+}
+
+// ---------------- NUMA：ページの移動 ----------------
+
+/// 今のプロセスの va のページのノード。ページがなければ -ENOENT（move_pages の status）
+pub fn page_node(va: u64) -> i64 {
+    match find(va) {
+        // SAFETY: 互換レイヤは単一スレッド
+        Some(i) => k.node_of_frame(unsafe { PG_M[PPG[i] as usize] }) as i64
+        None => -2
+    }
+}
+
+/// 今のプロセスの va のページをノード nd へ移す（新しい Frame に写して差し替える）。戻り値は移したなら MOVED、もとから nd にあれば nd、
+/// ページがなければ -ENOENT、他のプロセス・ページキャッシュ・MAP_SHARED と共有しているページは -EACCES（Linux の
+/// move_pages で MPOL_MF_MOVE_ALL なしの共有ページと同じ）、メモリ不足は -ENOMEM
+pub fn migrate_page(va: u64, nd: u64) -> i64 {
+    let i = match find(va) { Some(i) => i, None => return -2 }
+    // SAFETY: 互換レイヤは単一スレッド
+    let (s, prot, g, cow, shm) = unsafe { (PSLOT[i], PPROT[i] as u64, PPG[i] as u64, PCOW[i], PSHM[i]) }
+    // SAFETY: 同上
+    let (m, refs, c) = unsafe { (PG_M[g as usize], PG_REF[g as usize], PG_C[g as usize]) }
+    if k.node_of_frame(m) == nd { return nd as i64 }
+    if refs != 1 || c != 0 || shm != 0 { return -13 }
+    win_reset()
+    let f = copy_of(g, va, nd)
+    if f == 0 { return -12 }
+    // 元の Frame（記録が持つ）と、マップしていた複製を外して、新しい Frame を同じ権限で同じ場所にマップする
+    inv.frame_unmap(s)
+    if s != m { k.free_slot(s) }
+    release(m)
     // SAFETY: 同上
     unsafe {
+        PG_M[g as usize] = f
         PSLOT[i] = f
-        PPG[i] = ng as u16
-        PCOW[i] = false
-        COW_COPIED += 1
+        MIGRATED += 1
     }
-    map_page(f, va & !0xFFF, perm_of(prot)) == kura_abi.OK
+    if map_page(f, va & !0xFFF, if cow { ro_perm(prot) } else { perm_of(prot) }) != kura_abi.OK { return -12 }
+    MOVED
+}
+/// migrate_page：移した
+pub const MOVED: i64 = 1 << 32
+
+/// 今のプロセスのページのうち、ノード nd にない私的なページをすべて nd へ移す。戻り値は（移した数、共有のため残した数）
+pub fn migrate_all(nd: u64) -> (u64, u64) {
+    let mut moved: u64 = 0
+    let mut kept: u64 = 0
+    let mut i: usize = 0
+    while i < NP {
+        match mine(i) {
+            Some(va) => {
+                let r = migrate_page(va, nd)
+                if r == MOVED { moved += 1 } else if r != nd as i64 { kept += 1 }
+            }
+            None => {}
+        }
+        i += 1
+    }
+    (moved, kept)
 }
 
 /// 互換レイヤがアプリのメモリ [addr, addr+len) へ書く前に、共有中のページを私的にする

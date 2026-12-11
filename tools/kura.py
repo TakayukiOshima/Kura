@@ -2183,8 +2183,11 @@ def main():
         build()
         new_disk()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")), extra=NUMA_ARGS, mem="1G", smp="4")
+        # ページの移動：Linux 互換レイヤのプロセスが別のノードのコアへ移るとページも移り、元のコアへ戻ると戻る
         ok = ("KTEST: ALL PASSED" in out and "2 NUMA node(s)" in out and "HOST-HTTP: PASS" in out and "per-core data placement OK" in out
-              and "NUMA MISMATCH" not in out)
+              and "NUMA MISMATCH" not in out and "LINUX-TEST: done, 0 failure(s)" in out
+              and "LINUX-TEST: NUMA: pages follow the process to a core on another node and back (sched_setaffinity, getcpu, move_pages) ok" in out
+              and "for page migration" in out and re.search(r"linux: NUMA: pid \d+ moved from core \d+ \(node 1\) to core \d+ \(node 0\): [1-9]\d* pages migrated", out) is not None)
         print("\nkura: T-13 (NUMA, 4 cores / 2 nodes)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-persist":
