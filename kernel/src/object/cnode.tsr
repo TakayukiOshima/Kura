@@ -5,7 +5,7 @@ use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
 use kura_kernel.mm.keymem
 use kura_kernel.object.types
-use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.types.{Cap, CapView, cte, tcb}
 use kura_kernel.object.cdt
 use kura_kernel.object.cspace
 use kura_kernel.object.untyped
@@ -245,10 +245,8 @@ pub fn move_cap(src: u64, dst: u64) -> u64 {
     if cte(src).cap.is_null() { return kura_abi.E_FAILED_LOOKUP }
     if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }
     if src == dst { return kura_abi.OK }
-    let c = cte(src).cap.dup()
-    cte(dst).cap = c
+    cte(dst).cap = cte(src).cap.take()
     cdt.replace(src, dst)
-    cte(src).cap = Cap.null()
     kura_abi.OK
 }
 
@@ -267,4 +265,4 @@ pub fn install(src: u64, dst: u64) -> bool {
     true
 }
 
-pub fn get_index(cn: &Cap, i: u64) -> Result[u64, u64] { cspace.index(cn, i) }
+pub fn get_index(cn: CapView, i: u64) -> Result[u64, u64] { cspace.index(cn, i) }

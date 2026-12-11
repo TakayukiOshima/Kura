@@ -165,11 +165,11 @@ pub extern "C" fn kura_syscall() {
     match num {
         kura_abi.SYS_SEND | kura_abi.SYS_NBSEND | kura_abi.SYS_CALL => {
             let cptr = t.ctx[ipc.RDI]
-            let slot = match cspace.lookup(&t.cspace_root.cap, cptr) {
+            let slot = match cspace.lookup(t.cspace_root.cap.view(), cptr) {
                 Ok(s) => s
                 Err(e) => { t.ctx[ipc.RAX] = e; return }
             }
-            let c = cte(slot).cap.dup()
+            let c = cte(slot).cap.view()
             match c.typ() {
                 kura_abi.OBJ_ENDPOINT => {
                     if !c.has(kura_abi.R_WRITE) {
@@ -278,7 +278,7 @@ pub extern "C" fn kura_syscall() {
                         (l[3], l[5], unsafe { smp.NCORES }, 0)
                     }
                     // 3：RSI の Untyped（とそこから作ったもの）の（大きさ、使っている量）
-                    3 => match cspace.lookup(&t.cspace_root.cap, t.ctx[ipc.RSI]) {
+                    3 => match cspace.lookup(t.cspace_root.cap.view(), t.ctx[ipc.RSI]) {
                         Ok(sl) => if cte(sl).cap.typ() == kura_abi.OBJ_UNTYPED && !untyped.is_device(&cte(sl).cap) {
                             let size = 1u64 << cte(sl).cap.size_bits()
                             let free = stats.subtree_free(sl)
@@ -318,7 +318,7 @@ pub extern "C" fn kura_syscall() {
 fn do_reply(tp: u64, now: u64) -> u64 {
     let t = tcb(tp)
     let rc = t.ctx[ipc.R12]
-    let slot = match cspace.lookup(&t.cspace_root.cap, rc) {
+    let slot = match cspace.lookup(t.cspace_root.cap.view(), rc) {
         Ok(s) => s
         Err(e) => return e
     }
@@ -329,7 +329,7 @@ fn do_reply(tp: u64, now: u64) -> u64 {
 /// tp が R12 で指す Reply の呼出し元（Reply でなければ 0）
 fn reply_caller(tp: u64) -> u64 {
     let t = tcb(tp)
-    match cspace.lookup(&t.cspace_root.cap, t.ctx[ipc.R12]) {
+    match cspace.lookup(t.cspace_root.cap.view(), t.ctx[ipc.R12]) {
         Ok(s) => if cte(s).cap.typ() == kura_abi.OBJ_REPLY { types.reply(cte(s).cap.obj()).caller } else { 0 }
         Err(_) => 0
     }
@@ -351,11 +351,11 @@ fn direct_switch(ci: u64, tp: u64) {
 fn do_recv(tp: u64, blocking: bool, now: u64) {
     let t = tcb(tp)
     let cptr = t.ctx[ipc.RDI]
-    let slot = match cspace.lookup(&t.cspace_root.cap, cptr) {
+    let slot = match cspace.lookup(t.cspace_root.cap.view(), cptr) {
         Ok(s) => s
         Err(e) => { t.ctx[ipc.RAX] = e; return }
     }
-    let c = cte(slot).cap.dup()
+    let c = cte(slot).cap.view()
     if !c.has(kura_abi.R_READ) {
         t.ctx[ipc.RAX] = deny(tp, 0, cptr)
         return
@@ -364,7 +364,7 @@ fn do_recv(tp: u64, blocking: bool, now: u64) {
         kura_abi.OBJ_ENDPOINT => {
             let rc = t.ctx[ipc.R12]
             let rpl = if rc == 0 { 0 } else {
-                match cspace.lookup(&t.cspace_root.cap, rc) {
+                match cspace.lookup(t.cspace_root.cap.view(), rc) {
                     Ok(s) => if cte(s).cap.typ() == kura_abi.OBJ_REPLY { cte(s).cap.obj() } else { t.ctx[ipc.RAX] = kura_abi.E_INVALID_CAPABILITY; return }
                     Err(e) => { t.ctx[ipc.RAX] = e; return }
                 }

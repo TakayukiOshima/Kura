@@ -6,7 +6,7 @@ use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
 use kura_kernel.mm.keymem
 use kura_kernel.object.types
-use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.types.{Cap, CapView, cte, tcb}
 use kura_kernel.object.cdt
 use kura_kernel.object.cspace
 use kura_abi
@@ -72,7 +72,7 @@ fn free_asids() -> u64 {
 
 /// Retype：untyped_slot の Untyped から、型 t のオブジェクトを count 個作り、dst_cnode の dst_index から順に置く。
 /// 4.2 の順に検査し、すべて通るまで状態を変えない
-pub fn retype(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_index: u64, count: u64) -> u64 {
+pub fn retype(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: CapView, dst_index: u64, count: u64) -> u64 {
     let u = &cte(untyped_slot).cap
     let device = is_device(u)
     // 引数の範囲

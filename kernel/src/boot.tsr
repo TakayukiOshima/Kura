@@ -5,7 +5,7 @@ use kura_kernel.mm.phys
 use kura_kernel.arch.cpu
 use kura_kernel.mm.vspace
 use kura_kernel.object.types
-use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.types.{Cap, CapView, cte, tcb}
 use kura_kernel.object.cdt
 use kura_kernel.object.cspace
 use kura_kernel.object.cnode
@@ -39,15 +39,15 @@ static mut BOOT_SLOTS: [32]u64 = [0; 32]
 struct Ctx {
     kvirt: u64
     kphys: u64
-    root_cn: Cap
-    vs: Cap
+    root_cn: CapView
+    vs: CapView
     next: u64
     boot_ut: u64
 }
 
 impl Ctx {
     fn kpa(&self, va: u64) -> u64 { va - self.kvirt + self.kphys }
-    fn slot(&self, i: u64) -> u64 { cspace.slot_pa(&self.root_cn, i) }
+    fn slot(&self, i: u64) -> u64 { cspace.slot_pa(self.root_cn, i) }
     fn take(&mut self) -> u64 {
         let s = self.next
         self.next += 1
@@ -55,7 +55,7 @@ impl Ctx {
     }
     /// 起動用 Untyped から型 t のオブジェクトを1つ作り、root の CNode のスロット i に置く
     fn make(&self, t: u64, bits: u64, i: u64) -> u64 {
-        let r = untyped.retype(self.boot_ut, t, bits, &self.root_cn, i, 1)
+        let r = untyped.retype(self.boot_ut, t, bits, self.root_cn, i, 1)
         if r != kura_abi.OK {
             console.puts("kura: boot retype failed: ")
             console.puts(kura_abi.error_name(r))
@@ -68,7 +68,7 @@ impl Ctx {
     fn map(&mut self, frame_slot: u64, va: u64, perm: u64) {
         let mut tries = 0
         loop {
-            let r = vspace.map_frame(frame_slot, &self.vs, va, perm)
+            let r = vspace.map_frame(frame_slot, self.vs, va, perm)
             if r == kura_abi.OK { return }
             if r != kura_abi.E_FAILED_LOOKUP || tries > 3 {
                 console.puts("kura: boot map failed: ")
@@ -78,7 +78,7 @@ impl Ctx {
             }
             let s = self.take()
             self.make(kura_abi.OBJ_PAGE_TABLE, 0, s)
-            let r2 = vspace.map_table(self.slot(s), &self.vs, va)
+            let r2 = vspace.map_table(self.slot(s), self.vs, va)
             if r2 != kura_abi.OK { panic("cannot map a page table for the root task") }
             tries += 1
         }
@@ -159,13 +159,13 @@ pub fn init(h: &Handoff) {
     let mut cx = Ctx {
         kvirt: h.kernel_virt,
         kphys: h.kernel_phys,
-        root_cn: Cap.null(),
-        vs: Cap.null(),
+        root_cn: Cap.null().view(),
+        vs: Cap.null().view(),
         next: 0,
         boot_ut: 0,
     }
     let bs = cx.kpa(boot_slots)
-    let boot_cn = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 3, bs, 0)
+    let boot_cn = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 3, bs, 0).view()
 
     // ---- 起動用 Untyped：最大の空き領域の先頭 16 MiB（2 MiB 境界） ----
     let mut best: usize = 0
@@ -194,17 +194,17 @@ pub fn init(h: &Handoff) {
     cdt.init_root(bs)
 
     // ---- root の CNode（8192 スロット）。ガードで 64 ビットの CPtr がそのままスロット番号になる ----
-    let r = untyped.retype(bs, kura_abi.OBJ_CNODE, ROOT_CNODE_BITS, &boot_cn, 1, 1)
+    let r = untyped.retype(bs, kura_abi.OBJ_CNODE, ROOT_CNODE_BITS, boot_cn, 1, 1)
     if r != kura_abi.OK { panic("cannot create the root CNode") }
-    let cn_slot_boot = cspace.slot_pa(&boot_cn, 1)
+    let cn_slot_boot = cspace.slot_pa(boot_cn, 1)
     cte(cn_slot_boot).cap.w1 = cspace.cnode_w1(64 - ROOT_CNODE_BITS, 0)
-    cx.root_cn = cte(cn_slot_boot).cap.dup()
+    cx.root_cn = cte(cn_slot_boot).cap.view()
     cnode.move_cap(cn_slot_boot, cx.slot(kura_abi.SLOT_CNODE))
 
     // ---- 固定スロット ----
     let tcb_pa = cx.make(kura_abi.OBJ_TCB, 0, kura_abi.SLOT_TCB)
     cx.make(kura_abi.OBJ_VSPACE, 0, kura_abi.SLOT_VSPACE)
-    cx.vs = cte(cx.slot(kura_abi.SLOT_VSPACE)).cap.dup()
+    cx.vs = cte(cx.slot(kura_abi.SLOT_VSPACE)).cap.view()
     cte(cx.slot(kura_abi.SLOT_IRQ_CONTROL)).cap = Cap.new(kura_abi.OBJ_IRQ_CONTROL, kura_abi.R_ALL, 0, 0, 0)
     cdt.init_root(cx.slot(kura_abi.SLOT_IRQ_CONTROL))
     let ipcbuf = cx.make(kura_abi.OBJ_FRAME, 12, kura_abi.SLOT_IPC_BUFFER)
@@ -237,7 +237,7 @@ pub fn init(h: &Handoff) {
     }
     if h.has_machine_key == 1 {
         let hk = phys.pa_of(&h.machine_key as *const [32]u8 as u64)
-        if keymem.base() != 0 && untyped.retype(cx.slot(kura_abi.SLOT_KEY_UNTYPED), kura_abi.OBJ_FRAME, 12, &cx.root_cn, kura_abi.SLOT_MACHINE_KEY, 1) == kura_abi.OK {
+        if keymem.base() != 0 && untyped.retype(cx.slot(kura_abi.SLOT_KEY_UNTYPED), kura_abi.OBJ_FRAME, 12, cx.root_cn, kura_abi.SLOT_MACHINE_KEY, 1) == kura_abi.OK {
             keymem.write_from(cte(cx.slot(kura_abi.SLOT_MACHINE_KEY)).cap.obj(), hk, 32)
             bi.has_machine_key = 1
         } else {

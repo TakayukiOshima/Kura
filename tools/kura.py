@@ -394,6 +394,37 @@ def check_indirect(elf):
     return "INDIRECT-CHECK: PASS no indirect call or jmp in the kernel (retpoline build, Spectre v2)"
 
 
+def check_cap():
+    """LR-05：ケイパビリティを複製する操作がカーネルにないことを、ソースで確かめる"""
+    import glob
+    errs = []
+    types = open(os.path.join(KURA, "kernel/src/object/types.tsr")).read()
+    m = re.search(r"(@derive\([^)]*\)\s*)?(@repr\(C\)\s*)?(@derive\([^)]*\)\s*)?pub struct Cap \{", types)
+    if not m:
+        errs.append("struct Cap not found")
+    elif m.group(1) or m.group(3):
+        errs.append("Cap has a derive (Clone / Copy)")
+    # Cap の中身を直に組み立てるのは null・new・take の 3 か所だけ（他はすべて Cap.new か derive を通る）
+    lits = []
+    for f in glob.glob(os.path.join(KURA, "kernel/**/*.tsr"), recursive=True):
+        if "/target/" in f:
+            continue
+        for i, l in enumerate(open(f).read().split("\n")):
+            if re.search(r"\bCap \{ *w0", l):
+                lits.append("%s:%d" % (os.path.relpath(f, KURA), i + 1))
+            if re.search(r"\.dup\(\)|fn dup\(", l):
+                errs.append("dup at %s:%d" % (os.path.relpath(f, KURA), i + 1))
+    if len(lits) != 3 or any(not x.startswith("kernel/src/object/types.tsr") for x in lits):
+        errs.append("Cap built from its words outside null/new/take: " + ", ".join(lits))
+    # CapView から Cap を作る操作がない
+    v = re.search(r"impl CapView \{(.*?)\n\}", types, re.S)
+    if not v or re.search(r"->\s*Cap\b", v.group(1)):
+        errs.append("CapView can be turned back into a Cap")
+    if errs:
+        return "CAP-CHECK: FAIL " + "; ".join(errs)
+    return "CAP-CHECK: PASS Cap has no Copy / Clone and no dup(); reading uses CapView, moving uses take() (LR-05)"
+
+
 def build(tamper=False, fuzz=False, nginx=False, stress=0):
     k = key()
     kernel = os.path.join(build_pkg("kernel"), "kura_kernel")
@@ -2189,6 +2220,10 @@ def main():
         print("REPRO: expected PCR 9 of the image built from this source:", expected_pcr9(other))
         print("\nkura: image", theirs, "IS" if same else "IS NOT", "reproduced from this source")
         sys.exit(0 if same else 1)
+    elif cmd == "check-cap":
+        r = check_cap()
+        print(r)
+        sys.exit(0 if "PASS" in r else 1)
     elif cmd == "check-indirect":
         elf = os.path.join(build_pkg("kernel"), "kura_kernel")
         r = check_indirect(elf)

@@ -157,9 +157,9 @@ pub fn transfer(sp: u64, rp: u64, badge: u64) {
         let cptr = phys.rd64(sb + kura_abi.IPCBUF_CAPS)
         let rcn = phys.rd64(rb + kura_abi.IPCBUF_RECV_CNODE)
         let ridx = phys.rd64(rb + kura_abi.IPCBUF_RECV_INDEX)
-        match (cspace.lookup(&s.cspace_root.cap, cptr), cspace.lookup(&r.cspace_root.cap, rcn)) {
+        match (cspace.lookup(s.cspace_root.cap.view(), cptr), cspace.lookup(r.cspace_root.cap.view(), rcn)) {
             (Ok(src), Ok(cn)) => {
-                match cspace.index(&cte(cn).cap, ridx) {
+                match cspace.index(cte(cn).cap.view(), ridx) {
                     Ok(dst) => {
                         // Untyped と鍵用の Frame（SR-10）は送れない
                         let secret = cte(src).cap.typ() == kura_abi.OBJ_FRAME && keymem.contains(cte(src).cap.obj())
