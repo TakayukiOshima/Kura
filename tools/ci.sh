@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Kura の CI（NR-03）。GitHub Actions（.github/workflows/ci.yml）と手元の両方で同じものを動かす。
 #   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号。ファジング 3 種を含む）、カーネルに間接分岐がないことの検査と unsafe の監査、
+#                            Coq の証明の検査（verify/coq/check.sh、coqc が要る）、
 #                            再現可能ビルドの検証（LR-11：別の場所・別の環境で 2 回ビルドし直し、起動イメージが 1 バイトも違わないこと）
 #   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・TPM の封印と巻き戻し・ブートローダの更新・nginx・1 コア・2 コア）
 #   tools/ci.sh fuzz         QEMU でのファジング（カーネル・IPC・サーバと Linux 互換レイヤ）と、ホストでのカバレッジに導かれたファジング
@@ -32,6 +33,8 @@ unit() {
     python3 tools/kura.py check-indirect
     echo "== kernel: capabilities cannot be duplicated (LR-05)"
     python3 tools/kura.py check-cap
+    echo "== formal proofs (Coq, SR-12)"
+    verify/coq/check.sh
     echo "== tsr audit: every unsafe site has a SAFETY comment"
     # ブートローダは生成物の boot/src/pubkey.tsr（開発用の鍵の公開鍵、git に入れない）を使うので、きれいなチェックアウトでは先に作る
     python3 tools/kura.py key

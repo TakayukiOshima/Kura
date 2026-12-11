@@ -26,6 +26,8 @@ jobs:
         with: { path: kura }
       - uses: ./kura/.github/actions/setup
         with: { tsurugi-token: "${{ secrets.TSURUGI_TOKEN }}" }
+      - name: Coq (formal proofs in verify/coq)
+        run: sudo apt-get install -y --no-install-recommends coq
       - run: kura/tools/ci-annotate.sh "ci.sh unit" kura/tools/ci.sh unit
 
   integration:
