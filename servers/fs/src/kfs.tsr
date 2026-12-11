@@ -3,7 +3,7 @@
 //!   ブロック 1..      ブロックの使用ビットマップ（全ブロック分。管理領域も使用中）
 //!   その後            inode 表（128 バイト × 32 個 / ブロック）。inode 1 が /data
 //!   その後            データ
-//! inode：0 種別（0 空き・1 ファイル・2 ディレクトリ・3 シンボリックリンク）u32、4 リンク数 u32、8 大きさ u64、16 更新時刻（ns）u64、
+//! inode：0 種別（0 空き・1 ファイル・2 ディレクトリ・3 シンボリックリンク）u32、4 リンク数 u32（ハードリンクの数。ディレクトリは 1）、8 大きさ u64、16 更新時刻（ns）u64、
 //!        24 直接ブロック × 20（u32）、104 間接ブロック（u32、1024 個のブロック番号）、
 //!        108 二重間接ブロック（u32、1024 個の間接ブロックの番号。それぞれ 1024 個のブロック番号）。
 //!        ファイルは最大 (20 + 1024 + 1024 × 1024) × 4096 = 4,299,243,520 バイト（約 4 GiB）。
@@ -518,7 +518,8 @@ pub fn imode(i: u64) -> u64 {
     if t == 0 { return 0 }
     let m = rd32(ino_blk(i), ino_off(i) + MODE_OFF)
     if m & MODE_SET != 0 { return m & 0o7777 }
-    if t == T_DIR { 0o755 } else if t == T_LINK { 0o777 } else { 0o644 }
+    // 公開ディレクトリのルート（/data）は /tmp と同じく誰でも作れる（sticky と rwxrwxrwx）。他は種別ごとの既定
+    if i == ROOT { 0o1777 } else if t == T_DIR { 0o755 } else if t == T_LINK { 0o777 } else { 0o644 }
 }
 pub fn iuid(i: u64) -> u64 { if itype(i) == 0 { 0 } else { rd32(ino_blk(i), ino_off(i) + UID_OFF) } }
 pub fn igid(i: u64) -> u64 { if itype(i) == 0 { 0 } else { rd32(ino_blk(i), ino_off(i) + GID_OFF) } }
@@ -530,12 +531,83 @@ pub fn set_owner(i: u64, uid: u64, gid: u64) {
     if gid != kura_abi.FS_ID_KEEP { wr32(ino_blk(i), ino_off(i) + GID_OFF, gid & 0xFFFF_FFFF) }
 }
 
-/// パーミッションのビット（所有者の欄。ファイルサーバには利用者の区別がないので、すべての相手に効く）
+/// パーミッションのビット
 pub const P_R: u64 = 4
 pub const P_W: u64 = 2
 pub const P_X: u64 = 1
-/// inode i に bits の操作が許されているか（リンクそのものの権限は見ない）
-pub fn may(i: u64, bits: u64) -> bool { itype(i) == T_LINK || (imode(i) >> 6) & bits == bits }
+
+// ---------------- 利用者（要求ごとに main が badge から決める） ----------------
+
+/// 今の相手の利用者：badge に kura_abi.FS_BADGE_USER があれば uid・gid（0 でない uid だけが「利用者」。
+/// ない相手と uid 0 は以前どおり所有者の欄がそのまま効き、モードと所有者を変えられる）
+static mut USER: bool = false
+static mut UID: u64 = 0
+static mut GID: u64 = 0
+
+pub fn set_client(badge: u64) {
+    // SAFETY: ファイルサーバは単一スレッド
+    unsafe {
+        UID = (badge >> kura_abi.FS_BADGE_UID_SHIFT) & 0xFFFF
+        GID = (badge >> kura_abi.FS_BADGE_GID_SHIFT) & 0xFFFF
+        USER = badge & kura_abi.FS_BADGE_USER != 0 && UID != 0
+    }
+}
+/// 今の相手が利用者なら（uid、gid）
+pub fn user() -> Option[(u64, u64)] {
+    // SAFETY: 同上
+    unsafe { if USER { Some((UID, GID)) } else { None } }
+}
+
+/// inode i に bits の操作が許されているか（リンクそのものの権限は見ない）。利用者は、所有者なら所有者の欄、
+/// グループが同じならグループの欄、それ以外はその他の欄。利用者でない相手は所有者の欄
+pub fn may(i: u64, bits: u64) -> bool {
+    if itype(i) == T_LINK { return true }
+    let m = imode(i)
+    let sh = match user() {
+        None => 6
+        Some((u, g)) => if iuid(i) == u { 6 } else if igid(i) == g { 3 } else { 0 }
+    }
+    (m >> sh) & bits == bits
+}
+
+/// モードを変えてよいか：利用者は所有者だけ（Linux の chmod と同じ。違えば EPERM）
+pub fn may_chmod(i: u64) -> bool {
+    match user() { None => true, Some((u, _)) => iuid(i) == u }
+}
+
+/// 所有者を（uid、gid：kura_abi.FS_ID_KEEP は変えない）に変えてよいか：利用者は所有者だけで、uid は自分のまま、
+/// gid は自分の gid へだけ（Linux で root でない利用者の chown と同じ）
+pub fn may_chown(i: u64, uid: u64, gid: u64) -> bool {
+    match user() {
+        None => true
+        Some((u, g)) => iuid(i) == u && (uid == kura_abi.FS_ID_KEEP || uid == u) && (gid == kura_abi.FS_ID_KEEP || gid == g || gid == igid(i))
+    }
+}
+
+/// sticky のディレクトリ d（/tmp など）の中の ino を消す・改名してよいか：利用者は ino かディレクトリの所有者だけ
+fn sticky_ok(d: u64, ino: u64) -> bool {
+    if imode(d) & 0o1000 == 0 { return true }
+    match user() { None => true, Some((u, _)) => iuid(ino) == u || iuid(d) == u }
+}
+
+/// リンク数（以前の版のディスクと、壊れた 0 は 1 とみなす）
+pub fn inlink(i: u64) -> u64 { let n = rd32(ino_blk(i), ino_off(i) + 4); if n == 0 { 1 } else { n } }
+fn set_nlink(i: u64, n: u64) { wr32(ino_blk(i), ino_off(i) + 4, n) }
+/// ハードリンクの数の上限（Linux の EMLINK）
+pub const LINK_MAX: u64 = 65000
+
+/// 名前を 1 つ外した inode：リンクが残れば数を減らして false、最後の名前なら解放して true
+fn unlink_inode(i: u64) -> bool {
+    let n = inlink(i)
+    if itype(i) != T_DIR && n > 1 {
+        set_nlink(i, n - 1)
+        wr64(ino_blk(i), ino_off(i) + 16, now_ns())
+        sync();
+        return false
+    }
+    free_inode(i)
+    true
+}
 
 fn set_size(i: u64, s: u64) {
     wr64(ino_blk(i), ino_off(i) + 8, s)
@@ -902,9 +974,11 @@ pub fn make(rel: &[]u8, t: u64, mode: u64, owner: u64, data: &[]u8) -> (u64, u64
     if data.len() as u64 > kura_abi.FS_LINK_MAX { return (kura_abi.E_RANGE, 0) }
     let ino = alloc_inode(t)
     if ino == 0 { return (kura_abi.E_NOT_ENOUGH_MEMORY, 0) }
-    if mode & kura_abi.FS_MODE_GIVEN != 0 {
-        set_mode(ino, mode)
-        set_owner(ino, owner & 0xFFFF_FFFF, owner >> 32)
+    if mode & kura_abi.FS_MODE_GIVEN != 0 { set_mode(ino, mode) }
+    // 所有者：利用者が作ったものは常にその利用者（頼まれた所有者は使わない）。利用者でない相手は頼まれたもの
+    match user() {
+        Some((u, g)) => set_owner(ino, u, g)
+        None => if mode & kura_abi.FS_MODE_GIVEN != 0 { set_owner(ino, owner & 0xFFFF_FFFF, owner >> 32) }
     }
     // リンクの行き先は、名前を見えるようにする前に書く
     if data.len() > 0 {
@@ -934,13 +1008,14 @@ pub fn remove(rel: &[]u8, want_dir: bool) -> (u64, u64) {
     if want_dir && t != T_DIR { return (kura_abi.E_INVALID_ARGUMENT, 0) }
     if !want_dir && t == T_DIR { return (kura_abi.E_ILLEGAL_OPERATION, 0) }
     if t == T_DIR && !dir_empty(ino) { return (kura_abi.E_REVOKE_FIRST, 0) }
-    // 先に項目を消してから inode とブロックを解放する
+    if !sticky_ok(parent, ino) { return (kura_abi.E_PERMISSION_DENIED, 0) }
+    // 先に項目を消してから、最後の名前なら inode とブロックを解放する（ハードリンクが残ればリンク数を減らすだけ）
     wr32(blk, off, 0)
     wr64(ino_blk(parent), ino_off(parent) + 16, now_ns())
     sync();
-    free_inode(ino)
+    let freed = unlink_inode(ino)
     sync();
-    (kura_abi.OK, ino)
+    (kura_abi.OK, if freed { ino } else { 0 })
 }
 
 /// 名前を変える（同じ /data の中）。行き先にファイルがあれば置き換える。戻り値はエラーと置き換えて消した inode
@@ -964,15 +1039,16 @@ pub fn rename(from: &[]u8, to: &[]u8) -> (u64, u64) {
     let t = itype(ino)
     let (old, oblk, ooff) = dir_find(tp, &to[tat..])
     let mut gone: u64 = 0
+    // 同じ inode の 2 つの名前（ハードリンク）なら何もしない（Linux の rename と同じ）
     if old == ino { return (kura_abi.OK, 0) }
+    if !sticky_ok(fp, ino) || (old != 0 && !sticky_ok(tp, old)) { return (kura_abi.E_PERMISSION_DENIED, 0) }
     if old != 0 {
         if itype(old) == T_DIR || t == T_DIR { return (kura_abi.E_DELETE_FIRST, 0) }
-        // 行き先の項目を新しい inode に向け替え、元の項目を消してから、古い inode を解放する
+        // 行き先の項目を新しい inode に向け替え、元の項目を消してから、古い inode の名前を 1 つ減らす（最後なら解放）
         wr32(oblk, ooff, ino)
         wr32(fblk, foff, 0)
         sync();
-        free_inode(old)
-        gone = old
+        if unlink_inode(old) { gone = old }
     } else {
         let e = dir_add(tp, &to[tat..], ino, t)
         if e != kura_abi.OK { return (e, 0) }
@@ -981,4 +1057,33 @@ pub fn rename(from: &[]u8, to: &[]u8) -> (u64, u64) {
     }
     sync();
     (kura_abi.OK, gone)
+}
+
+/// ハードリンク：from（最後の名前は辿らない）の inode に、to という名前をもう 1 つ付ける（同じ装置の中）。
+/// ディレクトリには付けられない（IllegalOperation）。to があれば DeleteFirst、リンク数が上限なら Range
+pub fn link(from: &[]u8, to: &[]u8) -> u64 {
+    if from.len() == 0 || to.len() == 0 { return kura_abi.E_PERMISSION_DENIED }
+    let (fe, ino) = walk(from)
+    if ino == 0 { return fe }
+    let t = itype(ino)
+    if t == T_DIR { return kura_abi.E_ILLEGAL_OPERATION }
+    if t != T_FILE && t != T_LINK { return kura_abi.E_FAILED_LOOKUP }
+    let (te, tp, tat) = split(to)
+    if te != kura_abi.OK { return te }
+    if tp == 0 || itype(tp) != T_DIR { return kura_abi.E_FAILED_LOOKUP }
+    let name = &to[tat..]
+    if name.len() == 0 { return kura_abi.E_INVALID_ARGUMENT }
+    let (ex, _, _) = dir_find(tp, name)
+    if ex != 0 { return kura_abi.E_DELETE_FIRST }
+    let pk = parent_ok(kura_abi.OK, tp)
+    if pk != kura_abi.OK { return pk }
+    let n = inlink(ino)
+    if n >= LINK_MAX { return kura_abi.E_RANGE }
+    // リンク数を先に増やしてから名前を見えるようにする（途中で止まっても、数が多いだけで、使っているブロックを解放しない）
+    set_nlink(ino, n + 1)
+    sync();
+    let e = dir_add(tp, name, ino, t)
+    if e != kura_abi.OK { set_nlink(ino, n); sync(); return e }
+    sync();
+    kura_abi.OK
 }

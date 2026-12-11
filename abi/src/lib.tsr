@@ -495,12 +495,20 @@ pub const NET_POLL_ERR: u64 = 8
 //   Fchmod   MR0 ハンドル、MR1 モード
 //   Fchown   MR0 ハンドル、MR1 uid、MR2 gid
 //   Dup      MR0 ハンドル → MR1 同じファイルを同じ権限で指す新しいハンドル（Linux 互換レイヤが mmap の書き戻しに使う。閉じた記述子とは別に生きる）
+//   Link     MR0 元のパスの長さ、MR1 新しい名前のパスの長さ（IPC バッファに続けて置く）。ハードリンク：同じ inode に名前をもう 1 つ付ける
+//            （元の最後の名前は辿らない。ディレクトリは IllegalOperation、/data と /tmp の間は Alignment（EXDEV）、新しい名前があれば
+//            DeleteFirst、リンク数が上限（65,000）なら Range。/data/audit では作れない）。最後の名前を消すまで inode は残る
 // Open（FS_O_CREATE）と Mkdir は MR2 に FS_MODE_GIVEN | モードを置くと、新しいファイルのモードと所有者（MR3 = uid | gid << 32）を決められる
 // （置かなければ既定：ファイル 0644、ディレクトリ 0755、所有者 0）。Stat は長さ 8 で MR4 モード（下位 12 ビット）、MR5 uid、MR6 gid、
 // MR7 ファイルの識別子（装置 << 32 | inode。ディスクのファイルだけ、他は 0。同じファイルを別に開いても同じ値）も返す。
-// パーミッション：ファイルサーバには利用者の区別がないので、所有者の欄（rwx の上の 3 ビット）がすべての相手に効く：
-//   読む・ReadDir（r）、書く・切り詰める（w）、ディレクトリを通る（x）、ディレクトリの中に作る・消す・改名する（w と x）。
-//   違反は PermissionDenied。モードと所有者の変更は、書込みの権限（FS_BADGE_WRITE）を持つ相手なら誰でもできる。
+// 長さ 9 で MR8 リンク数（ハードリンクの数。initrd のファイルは 1）。
+// パーミッション：読む・ReadDir（r）、書く・切り詰める（w）、ディレクトリを通る（x）、ディレクトリの中に作る・消す・改名する（w と x）。
+//   違反は PermissionDenied。どの欄が効くかは相手の利用者で決まる：badge に FS_BADGE_USER があり uid（ビット 32〜47）が 0 でない相手は
+//   「利用者」で、所有者なら所有者の欄、gid（ビット 48〜63）がファイルのグループと同じならグループの欄、それ以外はその他の欄。
+//   利用者が作ったファイルの所有者は常にその uid・gid（MR3 は使わない）。モードを変えられるのは所有者だけ、所有者は自分の uid・gid へだけ
+//   変えられる（Linux で root でない利用者と同じ）。sticky（1000）のディレクトリ（/tmp、/data のルート）の中のものを消す・改名できるのは、
+//   そのものかディレクトリの所有者だけ。利用者でない相手（FS_BADGE_USER なし、または uid 0）は以前どおり所有者の欄がそのまま効き、
+//   モードと所有者を誰のものでも変えられる。
 // シンボリックリンク：パスの途中のリンクは常に辿り、最後の名前は Open・Opendir・Chmod・Chown では辿る（FS_O_NOFOLLOW・lchown を除く）。
 //   行き先は絶対パスか、リンクのあるディレクトリからの相対パス。辿った先も最初から許可を確かめ直す（公開ディレクトリの外なら PermissionDenied）。
 //   FS_SYMLINK_HOPS 回を超えれば TooManyLinks。FS_O_NOFOLLOW で最後がリンクなら、読取専用で開けばリンクそのもののハンドル（Stat だけ使える）、
@@ -513,6 +521,7 @@ pub const FS_CHOWN: u64 = 0x20F
 pub const FS_FCHMOD: u64 = 0x210
 pub const FS_FCHOWN: u64 = 0x211
 pub const FS_DUP: u64 = 0x212
+pub const FS_LINK: u64 = 0x213
 /// 最後の名前のシンボリックリンクを辿らない
 pub const FS_O_NOFOLLOW: u64 = 32
 /// 状態を見るためだけに開く（r の権限が要らない。Read・ReadDir はできない。Stat・Fchmod・Fchown は使える）
@@ -730,6 +739,10 @@ pub const AUD_KINDS: u64 = 16
 /// ファイルサーバの badge（9.1）
 pub const FS_BADGE_READ: u64 = 1 << 12
 pub const FS_BADGE_WRITE: u64 = 1 << 13
+/// 相手が利用者（uid・gid を持つ）：uid は badge のビット 32〜47、gid は 48〜63（FR-24）
+pub const FS_BADGE_USER: u64 = 1 << 14
+pub const FS_BADGE_UID_SHIFT: u64 = 32
+pub const FS_BADGE_GID_SHIFT: u64 = 48
 /// ネットワークサーバの badge（9.1）
 pub const NET_BADGE_UDP: u64 = 1 << 16
 /// 外（ループバック以外）への接続を許す

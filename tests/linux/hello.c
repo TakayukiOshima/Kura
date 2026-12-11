@@ -35,6 +35,7 @@ enum {
     SYS_pwrite64 = 18, SYS_fsync = 74, SYS_ftruncate = 77, SYS_rename = 82, SYS_mkdir = 83, SYS_rmdir = 84, SYS_unlink = 87,
     SYS_vfork = 58, SYS_execve = 59, SYS_wait4 = 61, SYS_getppid = 110,
     SYS_dup = 32, SYS_sendmsg = 46, SYS_recvmsg = 47, SYS_getrlimit = 97,
+    SYS_link = 86, SYS_linkat = 265,
     SYS_sched_setaffinity = 203, SYS_sched_getaffinity = 204, SYS_getcpu = 309, SYS_move_pages = 279,
     SYS_stat = 4, SYS_lstat = 6, SYS_access = 21, SYS_symlink = 88, SYS_readlink = 89, SYS_chmod = 90, SYS_chown = 92,
 };
@@ -384,6 +385,33 @@ void _start_c(void) {
         i64 tu = SC(SYS_unlink, "/tmp/hello.tmp");
         result("tmpfs: /tmp create+write+read+stat+EXDEV+unlink", tf >= 0 && tw == 10 && tr2 == 10 && contains(tb, 10, "temporary") && ts.mode == 0100600 &&
                xd == -EXDEV && tu == 0, 0);
+        /* ハードリンク：同じ inode のもう 1 つの名前（st_nlink 2、同じ st_ino）、元を消しても残る。ディレクトリは EPERM、
+           /tmp へは EXDEV、既にある名前は EEXIST */
+        SC(SYS_unlink, "/data/hl1.txt"); SC(SYS_unlink, "/data/hl2.txt"); SC(SYS_unlink, "/data/hl3.txt");
+        i64 hf = SC(SYS_openat, AT_FDCWD, "/data/hl1.txt", 0x41 | 0x200, 0644);
+        SC(SYS_write, hf, "hard\n", 5);
+        SC(SYS_close, hf);
+        i64 hl = SC(SYS_link, "/data/hl1.txt", "/data/hl2.txt");
+        i64 hla = SC(SYS_linkat, AT_FDCWD, "/data/hl1.txt", AT_FDCWD, "/data/hl3.txt", 0);
+        struct stat h1, h2; memset_(&h1, 0, sizeof h1); memset_(&h2, 0, sizeof h2);
+        SC(SYS_stat, "/data/hl1.txt", &h1);
+        SC(SYS_stat, "/data/hl2.txt", &h2);
+        i64 hex = SC(SYS_link, "/data/hl1.txt", "/data/hl2.txt");
+        i64 hxd = SC(SYS_link, "/data/hl1.txt", "/tmp/hl.txt");
+        SC(SYS_mkdir, "/data/hld", 0755);
+        i64 hdr = SC(SYS_link, "/data/hld", "/data/hld2");
+        SC(SYS_rmdir, "/data/hld");
+        i64 hu = SC(SYS_unlink, "/data/hl1.txt");
+        SC(SYS_unlink, "/data/hl3.txt");
+        char hb[8]; memset_(hb, 0, sizeof hb);
+        i64 hr2 = SC(SYS_openat, AT_FDCWD, "/data/hl2.txt", 0);
+        i64 hn = SC(SYS_read, hr2, hb, sizeof hb);
+        SC(SYS_close, hr2);
+        struct stat h3; memset_(&h3, 0, sizeof h3);
+        SC(SYS_stat, "/data/hl2.txt", &h3);
+        SC(SYS_unlink, "/data/hl2.txt");
+        result("disk: hard links (link, linkat, st_nlink, st_ino, EEXIST, EXDEV, EPERM for directories)", hl == 0 && hla == 0 && h1.nlink == 3 && h2.nlink == 3 &&
+               h1.ino == h2.ino && hex == -EEXIST && hxd == -EXDEV && hdr == -EPERM && hu == 0 && hn == 5 && contains(hb, 5, "hard") && h3.nlink == 1, 0);
         /* 残しておくファイル（QEMU の終了後にホストがディスクの中身を確かめる） */
         i64 kf = SC(SYS_openat, AT_FDCWD, "/data/linux.txt", 0x41 | 0x200, 0644);
         SC(SYS_write, kf, "written by a static Linux binary on Kura\n", 41);

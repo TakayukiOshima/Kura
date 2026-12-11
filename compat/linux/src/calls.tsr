@@ -21,6 +21,7 @@ pub const CAP_KEYS: u64 = server.S_POLICY_CAPS + 2
 
 // errno
 pub const EPERM: i64 = 1
+pub const EMLINK: i64 = 31
 pub const ENOENT: i64 = 2
 pub const EBADF: i64 = 9
 pub const ECHILD: i64 = 10
@@ -226,7 +227,16 @@ fn path_op(dirfd: i64, addr: u64, label: u64, mr1: u64) -> i64 {
     }
 }
 
-fn rename_op(d1: i64, a1: u64, d2: i64, a2: u64) -> i64 {
+fn rename_op(d1: i64, a1: u64, d2: i64, a2: u64) -> i64 { two_path_op(kura_abi.FS_RENAME, d1, a1, d2, a2) }
+
+/// link・linkat：ハードリンク（ディレクトリは EPERM、リンク数の上限は EMLINK）
+fn link_op(d1: i64, a1: u64, d2: i64, a2: u64) -> i64 {
+    let r = two_path_op(kura_abi.FS_LINK, d1, a1, d2, a2)
+    if r == -EISDIR { -EPERM } else if r == -EFBIG { -EMLINK } else { r }
+}
+
+/// パスを 2 つ取る操作（rename・link）
+fn two_path_op(label: u64, d1: i64, a1: u64, d2: i64, a2: u64) -> i64 {
     let mut p: [256]u8 = [0; 256]
     let mut q: [256]u8 = [0; 256]
     let n1 = match path_arg(d1, a1, &mut p) { Some(n) => n, None => return -EFAULT }
@@ -237,7 +247,7 @@ fn rename_op(d1: i64, a1: u64, d2: i64, a2: u64) -> i64 {
     let mut j: usize = 0
     while j < n2 { both[k] = q[j]; k += 1; j += 1 }
     let n = sys.put_bytes(&both[0..k])
-    let r = sys.call(CAP_FS, kura_abi.FS_RENAME, sys.words_for(n), [n1 as u64, n2 as u64, 0, 0])
+    let r = sys.call(CAP_FS, label, sys.words_for(n), [n1 as u64, n2 as u64, 0, 0])
     if r.mr(0) == kura_abi.OK { 0 } else { fs_err(r.mr(0)) }
 }
 
@@ -552,6 +562,16 @@ fn sets_ok(n: u64, rs: u64, ws: u64, es: u64) -> bool {
 
 /// （mode、大きさ、更新時刻 ns）
 /// （mode、大きさ、更新時刻 ns、uid、gid）。ファイルサーバのファイル・ディレクトリ・リンクは、その種別・モード・所有者
+/// 記述子 i のファイルのリンク数と inode 番号（ファイルサーバの Stat の MR8・MR7。なければ 1 と記述子の番号 + 1）
+fn stat_links(i: u64) -> (u64, u64) {
+    let f = *fd(i)
+    if f.kind != F_FILE && f.kind != F_DIR { return (1, i + 1) }
+    let s = sys.call(CAP_FS, kura_abi.FS_STAT, 1, [f.id, 0, 0, 0])
+    let n = if s.len() >= 9 && s.mr(8) != 0 { s.mr(8) } else { 1 }
+    let ino = if s.len() >= 8 && s.mr(7) != 0 { s.mr(7) } else { i + 1 }
+    (n, ino)
+}
+
 fn stat_vals(i: u64) -> (u32, u64, u64, u64, u64) {
     let f = *fd(i)
     match f.kind {
@@ -589,14 +609,15 @@ fn statx_into(i: u64, b: u64) -> i64 {
     let mut z: u64 = 0
     while z < 256 { mem.w64(b + z, 0); z += 8 }
     let (mode, size, mt, uid, gid) = stat_vals(i)
+    let (nlink, ino) = stat_links(i)
     // stx_mask（基本の項目）、stx_blksize、stx_nlink、stx_uid、stx_gid、stx_mode、stx_ino、stx_size、stx_blocks、stx_mtime
     mem.w32(b, 0x7FF)
     mem.w32(b + 4, 4096)
-    mem.w32(b + 16, 1)
+    mem.w32(b + 16, nlink as u32)
     mem.w32(b + 20, uid as u32)
     mem.w32(b + 24, gid as u32)
     mem.w16(b + 28, mode as u16)
-    mem.w64(b + 32, i + 1)
+    mem.w64(b + 32, ino)
     mem.w64(b + 40, size)
     mem.w64(b + 48, (size + 511) / 512)
     if mt != 0 {
@@ -915,8 +936,9 @@ fn stat_into(i: u64, sb: u64) -> i64 {
     while z2 < 144 { mem.w64(sb + z2, 0); z2 += 8 }
     let _ = f
     let (mode, size, mtime, uid, gid) = stat_vals(i)
-    mem.w64(sb + 8, i + 1)
-    mem.w64(sb + 16, 1)
+    let (nlink, ino) = stat_links(i)
+    mem.w64(sb + 8, ino)
+    mem.w64(sb + 16, nlink)
     mem.w32(sb + 24, mode)
     mem.w32(sb + 28, uid as u32)
     mem.w32(sb + 32, gid as u32)
@@ -2597,7 +2619,9 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         266 => symlink_op(a[0], a[1] as i64, a[2])
         89 => readlink_op(-100, a[0], a[1], a[2])
         267 => readlink_op(i0, a[1], a[2], a[3])
-        86 | 265 => -EPERM
+        86 => link_op(-100, a[0], -100, a[1])
+        // linkat：フラグ（AT_SYMLINK_FOLLOW・AT_EMPTY_PATH）は扱わない（EINVAL）。元の最後のリンクは辿らない
+        265 => if a[4] != 0 { -EINVAL } else { link_op(a[0] as i64, a[1], a[2] as i64, a[3]) }
         25 => -ENOMEM
         96 => {
             if a[0] != 0 && mem.ok(a[0], 16, true) {

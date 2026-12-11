@@ -2,7 +2,7 @@
 //! 未知のキーがあれば読込みエラーとして起動を中止する（綴り間違いで権限が外れたり付いたりすることを防ぐ）。
 
 pub const MAX_SERVERS: usize = 16
-pub const MAX_CAPS: usize = 24
+pub const MAX_CAPS: usize = 28
 /// サーバの CNode に置く cap の数の上限（S_POLICY_CAPS から S_SCHED_CONTROLS の手前まで）。kind = "ring" はスロットを使わないので、その後ろに置ける
 pub const MAX_SLOT_CAPS: usize = 32
 
@@ -73,7 +73,7 @@ pub fn empty_server() -> Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, core: 0,
         passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, linux_app: "".as_bytes(), pci_vendor: 0, pci_device: 0, alt_vendor: 0, alt_device: 0, alt_image: "".as_bytes(), dma_kib: 0, irq_vectors: 1, numa_mib: 0, machine_key: false, key_kib: 0, tpm: false, clock: false,
         watchdog_ms: 0, state_kib: 0, restart_with: "".as_bytes(),
-        caps: [empty_cap(); 24], ncaps: 0, seen: 0,
+        caps: [empty_cap(); 28], ncaps: 0, seen: 0,
     }
 }
 

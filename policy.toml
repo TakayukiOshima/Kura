@@ -208,7 +208,8 @@ linux_app = "hello-linux"
 # NUMA（ノードが 2 つ以上のとき）：各ノードから 16 MiB を受け取り、sched_setaffinity で別のノードのコアへ移ったプロセスのページを移す
 numa_mib = 16
 caps = [
-  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3033 },
+  # 利用者 uid 1000・gid 1000（FS_BADGE_USER）：パーミッションは所有者・グループ・その他の欄で決まり、作ったファイルの所有者は 1000
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x03E803E800007033 },
   { to = "net",   kind = "endpoint", rights = "W", badge = 0x11F90 },
   { to = "keys",  kind = "endpoint", rights = "W", badge = 2 },
   # TCP のソケットのデータをネットワークサーバと共有リングで受け渡す（ゼロコピー）
@@ -282,6 +283,10 @@ caps = [
   { to = "drvdep", kind = "endpoint", rights = "W", badge = 0 },
   # virtio-console ドライバ：ホストの端末との読み書き（FR-22）
   { to = "vcon",  kind = "endpoint", rights = "W" },
+  # /data と /tmp を 3 人の利用者として使う（FS_BADGE_USER、F-11）：uid 2001・gid 2000、uid 2002・gid 2000、uid 2003・gid 3000
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x07D007D100007022 },
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x07D007D200007022 },
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x0BB807D300007022 },
 ]
 
 # 試験用（FR-21）：drv に頼るサーバ（drv と同じプログラム）。drv が再起動したら続けて再起動する（restart_with）
