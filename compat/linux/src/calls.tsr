@@ -244,15 +244,18 @@ fn rename_op(d1: i64, a1: u64, d2: i64, a2: u64) -> i64 {
 /// ファイルの pos に、アプリのメモリ src の n バイトを書く。戻り値は書いた数かエラー
 fn fs_write_from(id: u64, pos: u64, src: u64, n: u64) -> i64 {
     let mut done: u64 = 0
+    let mut err: u64 = kura_abi.OK
     while done < n {
         let chunk = if n - done > sys.BYTES_MAX { sys.BYTES_MAX } else { n - done }
         sys.put_bytes(mem.bytes(src + done, chunk))
         let r = sys.call(CAP_FS, kura_abi.FS_WRITE, sys.words_for(chunk), [id, pos.wrapping_add(done), chunk, 0])
-        if r.mr(0) != kura_abi.OK { return if done > 0 { done as i64 } else { fs_err(r.mr(0)) } }
+        if r.mr(0) != kura_abi.OK { err = r.mr(0); break }
         done += r.mr(1)
         if r.mr(1) < chunk { break }
     }
-    done as i64
+    // mmap したページ（ページキャッシュ）にも同じ内容を書く
+    if done > 0 { mem.fc_wrote(id, pos, src, done) }
+    if done == 0 && err != kura_abi.OK { fs_err(err) } else { done as i64 }
 }
 
 fn fs_size(id: u64) -> u64 { sys.call(CAP_FS, kura_abi.FS_STAT, 1, [id, 0, 0, 0]).mr(1) }
@@ -613,6 +616,8 @@ fn iov_total(iov: u64, cnt: u64) -> u64 {
 }
 /// ファイルの pos から最大 n バイトを dst（アプリのメモリ）へ読む
 fn fs_read_into(id: u64, pos: u64, dst: u64, n: u64) -> i64 {
+    // MAP_SHARED で書かれたページを先にファイルへ書き戻す
+    mem.fc_sync(id)
     let mut done: u64 = 0
     while done < n {
         let want = if n - done > sys.BYTES_MAX { sys.BYTES_MAX } else { n - done }
@@ -625,6 +630,16 @@ fn fs_read_into(id: u64, pos: u64, dst: u64, n: u64) -> i64 {
         if got < want { break }
     }
     done as i64
+}
+
+/// キャッシュを使えないときのファイルの MAP_PRIVATE：b（予約済みの範囲）に内容を写した私的なページを作る
+fn copy_map(b: u64, len: u64, prot: u64, id: u64, off: u64, sz: u64) -> i64 {
+    let mut va = b
+    while va < b + len { if !mem.new_page(va, 3) { mem.munmap(b, len); return -ENOMEM }; va += 4096 }
+    let n = if off >= sz { 0 } else if sz - off < len { sz - off } else { len }
+    if n > 0 { fs_read_into(id, off, b, n); }
+    let pr = mem.protect(b, len, if prot == 0 { 1 } else { prot })
+    if pr < 0 { pr } else { b as i64 }
 }
 
 fn net1(label: u64, a: u64) -> sys.Regs { sys.call(CAP_NET, label, 2, [a, 0, 0, 0]) }
@@ -871,6 +886,8 @@ fn open(path: &[]u8, flags: u64, mode: u64) -> i64 {
     f.size = r.mr(2)
     f.ro = if f.kind == F_FILE && r.len() >= 5 && r.mr(3) == 1 { r.mr(4) } else { 0 }
     f.oflags = (if acc != 0 { 1 } else { 0 }) | (if flags & 0x400 != 0 { 2 } else { 0 })
+    // O_TRUNC で切り詰めたファイルの mmap したページはキャッシュから外す（書き戻さない）
+    if ff & kura_abi.FS_O_TRUNC != 0 && f.kind == F_FILE { mem.fc_truncated(f.id, 0) }
     st.alloc_fd(f)
 }
 
@@ -1685,7 +1702,8 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                 if a[5] == 0x1000_0000 { u.sqes as i64 } else { u.ring as i64 }
             } else if st.valid(fdn) && fd(a[4]).kind == F_FILE {
                 // ファイルの写像：内容を写した私的なページ（MAP_FIXED なら指定の場所に。動的リンカが共有ライブラリを置く）
-                if prot & 2 != 0 && flags & 1 != 0 { -EACCES } else if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else if fd(a[4]).ro != 0 {
+                // 署名済み initrd のファイルは MAP_SHARED で書けない
+                if prot & 2 != 0 && flags & 1 != 0 && fd(a[4]).ro != 0 { -EACCES } else if prot & 2 != 0 && prot & 4 != 0 { -EACCES } else if fd(a[4]).ro != 0 {
                     // 署名済み initrd のファイル（共有ライブラリなど）：同じ内容のページを全プロセスで共有する（書けば COW で私的に）
                     let ro = fd(a[4]).ro - 1
                     let sz = fd(a[4]).size
@@ -1702,19 +1720,16 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                         if ok { b } else { -ENOMEM }
                     }
                 } else {
-                    let b = if fixed {
-                        mem.munmap(a[0], len)
-                        let mut va = a[0]
-                        let mut ok = true
-                        while va < a[0] + len { if !mem.new_page(va, 3) { ok = false }; va += 4096 }
-                        if ok { a[0] as i64 } else { -ENOMEM }
-                    } else { mem.mmap_anon(len, 3) }
-                    if b < 0 { b } else {
-                        let sz = fd(a[4]).size
-                        let n = if a[5] >= sz { 0 } else if sz - a[5] < len { sz - a[5] } else { len }
-                        if n > 0 { fs_read_into(fd(a[4]).id, a[5], b as u64, n); }
-                        let pr = mem.protect(b as u64, len, if prot == 0 { 1 } else { prot })
-                        if pr < 0 { pr } else { b }
+                    // /data・/tmp のファイル：ページキャッシュのページを共有する（MAP_SHARED は書けるまま、MAP_PRIVATE は書けば COW）。
+                    // MAP_SHARED で書くには書込みで開いた記述子が要る
+                    let shared = flags & 1 != 0
+                    let w = fd(a[4]).oflags & 1 != 0
+                    if shared && prot & 2 != 0 && !w { -EACCES } else {
+                        let b = if fixed { mem.munmap(a[0], len); a[0] as i64 } else { mem.reserve(len) }
+                        if b < 0 { b } else {
+                            let x = mem.map_file(b as u64, len, if prot == 0 { 1 } else { prot }, shared, w, fd(a[4]).id, a[5])
+                            if x == 1 { copy_map(b as u64, len, prot, fd(a[4]).id, a[5], fd(a[4]).size) } else if x < 0 { mem.munmap(b as u64, len); x } else { b }
+                        }
                     }
                 }
             } else { -EBADF }
@@ -1726,7 +1741,9 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         }
         11 => mem.munmap(a[0], a[1])
         12 => mem.brk(a[0]) as i64
-        131 | 273 | 28 | 26 => 0
+        131 | 273 | 28 => 0
+        // msync：MAP_SHARED のページをファイルへ書き戻す
+        26 => mem.msync(a[0], a[1])
         16 => {
             // ioctl：FIONBIO・FIOCLEX・FIONCLEX と、FIOASYNC（受け付けるが SIGIO は送らない。nginx の master と worker の間の
             // socketpair が使うが、master はシグナルを sigsuspend で待つので SIGIO を頼りにしない）。端末の問い合わせは ENOTTY
@@ -1804,6 +1821,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             // 送り先は TCP の接続だけ（ほかの種類の fd の id をネットワークサーバのソケットの番号として送ると、
             // 同じアプリの別のソケットへ流れてしまう。ファジングで見つけた）
             else if fd(a[0]).kind != F_STREAM { -EINVAL } else {
+                mem.fc_sync(fd(a[1]).id)
                 let mut pos = if a[2] != 0 && mem.ok(a[2], 8, true) { mem.r64(a[2]) } else { fd(a[1]).pos }
                 let mut left = a[3]
                 let mut total: i64 = 0
@@ -2338,6 +2356,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                     let f = open(&p[0..n], 1, 0)
                     if f < 0 { f } else {
                         let r = sys.call(CAP_FS, kura_abi.FS_TRUNCATE, 2, [fd(f as u64).id, a[1], 0, 0])
+                        if r.mr(0) == kura_abi.OK { mem.fc_truncated(fd(f as u64).id, a[1]) }
                         close(f);
                         if r.mr(0) == kura_abi.OK { 0 } else { fs_err(r.mr(0)) }
                     }
@@ -2533,6 +2552,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         74 | 75 => {
             // fsync / fdatasync
             if !st.valid(i0) { -EBADF } else if fd(a[0]).kind != F_FILE && fd(a[0]).kind != F_DIR { -EINVAL } else {
+                if fd(a[0]).kind == F_FILE { mem.fc_sync(fd(a[0]).id) }
                 let r = sys.call(CAP_FS, kura_abi.FS_FSYNC, 1, [fd(a[0]).id, 0, 0, 0])
                 if r.mr(0) == kura_abi.OK { 0 } else { -EIO }
             }
@@ -2541,7 +2561,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             // ftruncate
             if !st.valid(i0) || fd(a[0]).kind != F_FILE || fd(a[0]).oflags & 1 == 0 { -EINVAL } else {
                 let r = sys.call(CAP_FS, kura_abi.FS_TRUNCATE, 2, [fd(a[0]).id, a[1], 0, 0])
-                if r.mr(0) == kura_abi.OK { fd(a[0]).size = a[1]; 0 } else { fs_err(r.mr(0)) }
+                if r.mr(0) == kura_abi.OK { fd(a[0]).size = a[1]; mem.fc_truncated(fd(a[0]).id, a[1]); 0 } else { fs_err(r.mr(0)) }
             }
         }
         87 => path_op(-100, a[0], kura_abi.FS_UNLINK, 0)
@@ -2638,9 +2658,13 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
         0x4B55 => {
             // Kura 独自の syscall 0x4B55（Linux にはない番号。試験用）：メモリの共有の数を [fork で共有したページ、COW で写したページ、共有した initrd のファイルのページ、
             // そのうちキャッシュに当たったもの] の 4 語で返す
+            // 第 2 引数が 1 なら /data・/tmp のファイルのページキャッシュの数 [キャッシュからマップしたページ、そのうち既にあったもの、
+            // 書き戻したページ、write で書き換えたページ]
             if !mem.ok(a[0], 32, true) { -EFAULT } else {
                 // SAFETY: 互換レイヤは単一スレッド
-                let v = unsafe { [mem.COW_SHARED, mem.COW_COPIED, mem.SHARED_MAPS, mem.CACHE_HITS] }
+                let v = if a[1] == 1 { unsafe { [mem.FC_MAPS, mem.FC_HITS, mem.FC_FLUSHED, mem.FC_UPDATED] } }
+                    // SAFETY: 同上
+                    else { unsafe { [mem.COW_SHARED, mem.COW_COPIED, mem.SHARED_MAPS, mem.CACHE_HITS] } }
                 let mut q: u64 = 0
                 while q < 4 { mem.w64(a[0] + 8 * q, v[q as usize]); q += 1 }
                 0

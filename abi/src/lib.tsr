@@ -490,8 +490,10 @@ pub const NET_POLL_ERR: u64 = 8
 //   Chown    MR0 パスの長さ、MR1 uid、MR2 gid（FS_ID_KEEP は変えない）、MR3 1 なら最後のリンクを辿らない（lchown）
 //   Fchmod   MR0 ハンドル、MR1 モード
 //   Fchown   MR0 ハンドル、MR1 uid、MR2 gid
+//   Dup      MR0 ハンドル → MR1 同じファイルを同じ権限で指す新しいハンドル（Linux 互換レイヤが mmap の書き戻しに使う。閉じた記述子とは別に生きる）
 // Open（FS_O_CREATE）と Mkdir は MR2 に FS_MODE_GIVEN | モードを置くと、新しいファイルのモードと所有者（MR3 = uid | gid << 32）を決められる
-// （置かなければ既定：ファイル 0644、ディレクトリ 0755、所有者 0）。Stat は長さ 7 で MR4 モード（下位 12 ビット）、MR5 uid、MR6 gid も返す。
+// （置かなければ既定：ファイル 0644、ディレクトリ 0755、所有者 0）。Stat は長さ 8 で MR4 モード（下位 12 ビット）、MR5 uid、MR6 gid、
+// MR7 ファイルの識別子（装置 << 32 | inode。ディスクのファイルだけ、他は 0。同じファイルを別に開いても同じ値）も返す。
 // パーミッション：ファイルサーバには利用者の区別がないので、所有者の欄（rwx の上の 3 ビット）がすべての相手に効く：
 //   読む・ReadDir（r）、書く・切り詰める（w）、ディレクトリを通る（x）、ディレクトリの中に作る・消す・改名する（w と x）。
 //   違反は PermissionDenied。モードと所有者の変更は、書込みの権限（FS_BADGE_WRITE）を持つ相手なら誰でもできる。
@@ -506,6 +508,7 @@ pub const FS_CHMOD: u64 = 0x20E
 pub const FS_CHOWN: u64 = 0x20F
 pub const FS_FCHMOD: u64 = 0x210
 pub const FS_FCHOWN: u64 = 0x211
+pub const FS_DUP: u64 = 0x212
 /// 最後の名前のシンボリックリンクを辿らない
 pub const FS_O_NOFOLLOW: u64 = 32
 /// 状態を見るためだけに開く（r の権限が要らない。Read・ReadDir はできない。Stat・Fchmod・Fchown は使える）

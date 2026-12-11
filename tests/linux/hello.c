@@ -388,6 +388,76 @@ void _start_c(void) {
         SC(SYS_write, kf, "written by a static Linux binary on Kura\n", 41);
         SC(SYS_fsync, kf);
         SC(SYS_close, kf);
+
+        /* ファイルの mmap（ページキャッシュ）：MAP_SHARED に書いた内容は pread・別の記述子の MAP_PRIVATE・fork した子から見え、
+           pwrite した内容はマップに見える。MAP_PRIVATE に書いても他には見えない。読取専用の記述子では MAP_SHARED に書けない。
+           記述子を閉じた後に書いた内容も msync・munmap でファイルに残る（QEMU の終了後にホストが中身を確かめる）。
+           Kura では互換レイヤの数（0x4B55 の第 2 引数 1）で、ページを写さずに共有して書き戻したことも確かめる */
+        {
+            u64 fm0[4] = {0, 0, 0, 0}, fm1[4] = {0, 0, 0, 0};
+            i64 fs0 = SC(0x4B55, fm0, 1);
+            static char pat[9000];
+            for (int i = 0; i < 9000; i++) pat[i] = 'a' + i % 26;
+            i64 mf = SC(SYS_openat, AT_FDCWD, "/data/mmap.txt", 0x42 | 0x200 /* RDWR|CREAT|TRUNC */, 0644);
+            i64 mw = SC(SYS_write, mf, pat, 9000);
+            char *p = (char *)SC(SYS_mmap, 0, 12288, 3, 1 /* MAP_SHARED */, mf, 0);
+            int okp = (u64)p < (u64)-4096;
+            if (okp) { const char *t = "shared write"; for (int i = 0; i < 12; i++) p[i] = t[i]; p[5000] = 'Z'; }
+            char rb[16] = {0}, z = 0;
+            i64 r1 = SC(SYS_pread64, mf, rb, 12, 0);
+            i64 r2 = SC(SYS_pread64, mf, &z, 1, 5000);
+            i64 rf = SC(SYS_openat, AT_FDCWD, "/data/mmap.txt", 0);
+            char *q = (char *)SC(SYS_mmap, 0, 8192, 1, 2 /* MAP_PRIVATE */, rf, 0);
+            int okq = (u64)q < (u64)-4096 && contains(q, 12, "shared write") && q[5000] == 'Z';
+            i64 pw = SC(SYS_pwrite64, mf, "via-pwrite", 10, 100);
+            int seen = okp && okq && contains(p + 100, 10, "via-pwrite") && contains(q + 100, 10, "via-pwrite");
+            char *pv = (char *)SC(SYS_mmap, 0, 4096, 3, 2 /* MAP_PRIVATE */, mf, 0);
+            int okv = (u64)pv < (u64)-4096;
+            if (okv) pv[0] = 'P';
+            char c0 = 0;
+            SC(SYS_pread64, mf, &c0, 1, 0);
+            int priv = okv && okp && p[0] == 's' && c0 == 's' && pv[1] == 'h';
+            i64 wrs = SC(SYS_mmap, 0, 4096, 3, 1, rf, 0);
+            char *sro = (char *)SC(SYS_mmap, 0, 4096, 1, 1, rf, 0);
+            i64 mpr = (u64)sro < (u64)-4096 ? SC(SYS_mprotect, sro, 4096, 3) : 0;
+            /* fork：子が MAP_SHARED に書いたものは親に見え、MAP_PRIVATE に書いたものは見えない */
+            i64 fc = SC(SYS_fork, 0);
+            if (fc == 0) {
+                if (okp) p[200] = 'C';
+                if (okv) pv[300] = 'c';
+                SC(SYS_exit_group, 0);
+            }
+            i32 fst = -1;
+            i64 fw = SC(SYS_wait4, fc, &fst, 0, 0);
+            int forked = fc > 0 && fw == fc && fst == 0 && okp && okv && p[200] == 'C' && pv[300] == pat[300];
+            /* 記述子を閉じてもマップは生きている：閉じた後に書き、msync で書き戻す */
+            SC(SYS_close, mf);
+            SC(SYS_close, rf);
+            if (okp) p[1] = 'H';
+            i64 ms = okp ? SC(26 /* msync */, p, 12288, 4 /* MS_SYNC */) : -1;
+            if (okp) p[2] = 'A';
+            SC(SYS_munmap, p, 12288);
+            if (okq) SC(SYS_munmap, q, 8192);
+            if (okv) SC(SYS_munmap, pv, 4096);
+            if ((u64)sro < (u64)-4096) SC(SYS_munmap, sro, 4096);
+            char rb2[16] = {0};
+            i64 rf2 = SC(SYS_openat, AT_FDCWD, "/data/mmap.txt", 0);
+            i64 r3 = SC(SYS_pread64, rf2, rb2, 12, 0);
+            struct stat ms2; SC(SYS_fstat, rf2, &ms2);
+            SC(SYS_fsync, rf2);
+            SC(SYS_close, rf2);
+            i64 fs1 = SC(0x4B55, fm1, 1);
+            int stats = fs0 == -ENOSYS || (fs0 == 0 && fs1 == 0 && fm1[0] - fm0[0] >= 6 && fm1[1] - fm0[1] >= 3 && fm1[2] - fm0[2] >= 3 && fm1[3] - fm0[3] >= 1);
+            if (fs0 == 0) {
+                out("LINUX-TEST: info: file mmap: "); outn((i64)(fm1[0] - fm0[0])); out(" pages mapped from the page cache ("); outn((i64)(fm1[1] - fm0[1]));
+                out(" already cached), "); outn((i64)(fm1[2] - fm0[2])); out(" written back, "); outn((i64)(fm1[3] - fm0[3])); out(" updated by write\n");
+            }
+            result("file mmap: MAP_SHARED write-back (pread, other mapping, fork, msync, munmap after close)",
+                   mf >= 0 && mw == 9000 && okp && r1 == 12 && contains(rb, 12, "shared write") && r2 == 1 && z == 'Z' && seen && pw == 10 && ms == 0 &&
+                   r3 == 12 && contains(rb2, 12, "sHAred write") && ms2.size == 9000 && forked, 0);
+            result("file mmap: MAP_PRIVATE copy-on-write and read-only MAP_SHARED (EACCES)", priv && wrs == -EACCES && mpr == -EACCES, 0);
+            result("file mmap: pages shared through the page cache", stats, 0);
+        }
     }
 
     /* writev */
