@@ -1,0 +1,601 @@
+//! 非同期ランタイム（LR-08）：1 本のスレッドの上で多数の処理（タスク）を進める、ヒープを使わない実行器。
+//!
+//! タスクは `Task` を実装する値（状態機械）で、`poll` が呼ばれるたびに進められるところまで進み、
+//! 終われば `Poll.Ready(値)`、待つなら `Poll.Pending` を返す。待つものは `Cx` に登録する：
+//! Notification のビット（`cx.wait`）、時刻（`cx.sleep_until`）、子タスクの終了（`cx.join`・`cx.join_children`）。
+//! 動けるタスクが 1 つもなくなると、実行器は `Backend.block` で（Kura では Notification の受信で）カーネルの中で眠る。
+//! 忙しく回り続けることはない。
+//!
+//! 構造化並行性：タスクは親を持つ（`spawn` の parent）。
+//! - 親が `Ready` を返しても、子孫がすべて終わるまで親は終わったことにならない（`join` で値が見えない）
+//! - タスクを取り消すと（`cx.cancel`、自分の子孫だけ）、その子孫もすべて取り消される。取り消しは深い方から行い、
+//!   各タスクの `cancel` を 1 回呼ぶ（後始末の機会）
+//! - 終わった親の下には新しい子を作れない
+//!
+//! Notification のビットは届いた順に貯め、それを待つタスクのうち番号の小さい 1 つに渡す（渡したビットは消える）。
+//! 待つタスクがなければ、待つタスクが現れるまで残る。
+//!
+//! Tsurugi の言語の `async`・`await`（コンパイラによる状態機械への変換）は Tsurugi v0.1 が未対応（E2019）なので、
+//! 状態機械は手で書く。
+
+pub const MAX_TASKS: usize = 64
+
+pub enum Poll {
+    Ready(u64)
+    Pending
+}
+
+pub trait Task {
+    fn poll(&mut self, cx: &mut Cx) -> Poll
+    /// 取り消されたときに 1 回呼ばれる（子孫から先に）
+    fn cancel(&mut self) {}
+}
+
+/// 実行器が眠り、起きる方法
+pub trait Backend {
+    /// 今の時刻（ns）
+    fn now(&mut self) -> u64
+    /// 事象を待つ。deadline は絶対時刻（0 なら期限なし）。届いたビットを返す（期限切れなら 0）
+    fn block(&mut self, deadline: u64) -> u64
+}
+
+/// Kura の Backend：Notification（cptr）で眠る
+pub struct NtfnBackend {
+    pub ntfn: u64
+}
+
+impl Backend for NtfnBackend {
+    fn now(&mut self) -> u64 { kura_libos.sys.time_ns() }
+    fn block(&mut self, deadline: u64) -> u64 {
+        if deadline == 0 {
+            let (_, bits) = kura_libos.sys.wait(self.ntfn)
+            return bits
+        }
+        let n = kura_libos.sys.time_ns()
+        if deadline <= n {
+            // 期限を過ぎていても、届いているビットは受け取る
+            let r = kura_libos.sys.nbrecv(self.ntfn, 0)
+            return if r.err() == 0 { r.badge() } else { 0 }
+        }
+        let (_, bits) = kura_libos.sys.wait_timeout(self.ntfn, deadline - n)
+        bits
+    }
+}
+
+// タスクの状態
+const FREE: u8 = 0
+const RUN: u8 = 1         // 次の回に poll する
+const WAIT: u8 = 2        // 登録したものを待つ
+const DONE: u8 = 3        // Ready を返したが、子孫が残っている
+const FINISHED: u8 = 4
+const CANCELLED: u8 = 5
+
+const NO_PARENT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn bit(i: usize) -> u64 { 1u64 << (i as u64) }
+
+/// poll の間にタスクが使う文脈
+pub struct Cx['b] {
+    /// 今の時刻（ns、この回の初めに読んだもの）
+    pub now: u64
+    id: usize
+    bits: u64
+    finished: u64
+    cancelled: u64
+    results: &'b [64]u64
+    parent: &'b [64]u64
+    n: usize
+    // タスクからの要求
+    consumed: u64
+    wait_mask: u64
+    deadline: u64
+    join_mask: u64
+    cancel_mask: u64
+    again: bool
+}
+
+impl['b] Cx['b] {
+    /// このタスクの番号
+    pub fn id(&self) -> usize { self.id }
+
+    /// mask のビットが届いていれば受け取って返す（受け取ったビットは消える）。なければ待つことを登録して 0
+    pub fn wait(&mut self, mask: u64) -> u64 {
+        let got = self.bits & mask
+        if got != 0 {
+            self.bits &= !got
+            self.consumed |= got
+            return got
+        }
+        self.wait_mask |= mask
+        0
+    }
+
+    /// 時刻 t を過ぎていれば true。まだなら起きる時刻を登録して false
+    pub fn sleep_until(&mut self, t: u64) -> bool {
+        if self.now >= t { return true }
+        if self.deadline == 0 || t < self.deadline { self.deadline = t }
+        false
+    }
+
+    /// すぐにもう一度 poll してもらう（他のタスクに順番を譲る）
+    pub fn yield_now(&mut self) { self.again = true }
+
+    /// 自分の k 番目の子（作った順）
+    pub fn child(&self, k: usize) -> Option[usize] {
+        let mut seen: usize = 0
+        let mut i: usize = 0
+        while i < self.n {
+            if self.parent[i] == self.id as u64 {
+                if seen == k { return Some(i) }
+                seen += 1
+            }
+            i += 1
+        }
+        None
+    }
+
+    /// タスク t が終わっていればその値（取り消されたなら None を返し続けるので `is_cancelled` で確かめる）。
+    /// 終わっていなければ、終わったら起こしてもらうことを登録して None
+    pub fn join(&mut self, t: usize) -> Option[u64] {
+        if t >= MAX_TASKS { return None }
+        if self.finished & bit(t) != 0 && self.cancelled & bit(t) == 0 { return Some(self.results[t]) }
+        if self.finished & bit(t) == 0 { self.join_mask |= bit(t) }
+        None
+    }
+
+    /// タスク t が取り消されたか
+    pub fn is_cancelled(&self, t: usize) -> bool { t < MAX_TASKS && self.cancelled & bit(t) != 0 }
+
+    /// 自分の子がすべて終わった（または取り消された）なら true。まだなら待つことを登録して false
+    pub fn join_children(&mut self) -> bool {
+        let mut all = true
+        let mut i: usize = 0
+        while i < self.n {
+            if self.parent[i] == self.id as u64 && self.finished & bit(i) == 0 {
+                self.join_mask |= bit(i)
+                all = false
+            }
+            i += 1
+        }
+        all
+    }
+
+    /// 子孫のタスク t を（その子孫ごと）取り消す。自分の子孫でなければ何もしない
+    pub fn cancel(&mut self, t: usize) {
+        if t < MAX_TASKS { self.cancel_mask |= bit(t) }
+    }
+}
+
+/// 実行器。'a はタスクの値を貸している期間
+pub struct Exec['a] {
+    tasks: [64]Option[&'a mut dyn Task]
+    state: [64]u8
+    parent: [64]u64
+    results: [64]u64
+    wait_mask: [64]u64
+    deadline: [64]u64
+    join_mask: [64]u64
+    n: usize
+    /// 届いてまだ誰にも渡していない Notification のビット
+    pending: u64
+    finished: u64
+    cancelled: u64
+    /// 統計：poll した回数、眠った回数
+    pub polls: u64
+    pub blocks: u64
+}
+
+impl['a] Exec['a] {
+    pub fn new() -> Exec['a] {
+        Exec {
+            // Option[&mut dyn Task] は Copy でないので [None; 64] とは書けない
+            tasks: [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None],
+            state: [0; 64], parent: [NO_PARENT; 64], results: [0; 64],
+            wait_mask: [0; 64], deadline: [0; 64], join_mask: [0; 64],
+            n: 0, pending: 0, finished: 0, cancelled: 0, polls: 0, blocks: 0,
+        }
+    }
+
+    /// タスクを加える（parent が None なら根）。満杯、または親が終わっている・ないときは None
+    pub fn spawn(&mut self, parent: Option[usize], t: &'a mut dyn Task) -> Option[usize] {
+        if self.n >= MAX_TASKS { return None }
+        let p = match parent {
+            Some(p) => {
+                if p >= self.n || self.finished & bit(p) != 0 || self.state[p] == DONE { return None }
+                p as u64
+            }
+            None => NO_PARENT
+        }
+        let i = self.n
+        self.tasks[i] = Some(t)
+        self.state[i] = RUN
+        self.parent[i] = p
+        self.n += 1
+        Some(i)
+    }
+
+    /// タスク i の値（終わっていなければ、または取り消されたなら None）
+    pub fn result(&self, i: usize) -> Option[u64] {
+        if i < self.n && self.state[i] == FINISHED { Some(self.results[i]) } else { None }
+    }
+    pub fn is_cancelled(&self, i: usize) -> bool { i < self.n && self.state[i] == CANCELLED }
+    pub fn is_finished(&self, i: usize) -> bool { i < self.n && self.finished & bit(i) != 0 }
+
+    fn live(&self, i: usize) -> bool { self.state[i] == RUN || self.state[i] == WAIT || self.state[i] == DONE }
+
+    /// a が d の祖先（または d 自身）か
+    fn is_ancestor(&self, a: usize, d: usize) -> bool {
+        let mut x = d as u64
+        let mut k: usize = 0
+        while x != NO_PARENT && k <= MAX_TASKS {
+            if x == a as u64 { return true }
+            x = self.parent[x as usize]
+            k += 1
+        }
+        false
+    }
+
+    /// t とその子孫を取り消す（深い方から）
+    fn cancel_tree(&mut self, t: usize) {
+        let mut j: usize = 0
+        while j < self.n {
+            if self.parent[j] == t as u64 && self.live(j) { self.cancel_tree(j) }
+            j += 1
+        }
+        if self.state[t] == RUN || self.state[t] == WAIT {
+            match &mut self.tasks[t] {
+                Some(task) => task.cancel()
+                None => {}
+            }
+        }
+        if self.live(t) {
+            self.state[t] = CANCELLED
+            self.finished |= bit(t)
+            self.cancelled |= bit(t)
+        }
+    }
+
+    fn runnable(&self, i: usize, now: u64) -> bool {
+        if self.state[i] == RUN { return true }
+        if self.state[i] != WAIT { return false }
+        (self.pending & self.wait_mask[i]) != 0 ||
+            (self.deadline[i] != 0 && now >= self.deadline[i]) ||
+            (self.finished & self.join_mask[i]) != 0
+    }
+
+    fn poll_one(&mut self, i: usize, now: u64) {
+        let mut cx = Cx {
+            now: now, id: i, bits: self.pending, finished: self.finished, cancelled: self.cancelled,
+            results: &self.results, parent: &self.parent, n: self.n,
+            consumed: 0, wait_mask: 0, deadline: 0, join_mask: 0, cancel_mask: 0, again: false,
+        }
+        let r = match &mut self.tasks[i] {
+            Some(task) => task.poll(&mut cx)
+            None => Poll.Ready(0)
+        }
+        self.polls += 1
+        self.pending &= !cx.consumed
+        let cm = cx.cancel_mask
+        match r {
+            Poll.Ready(v) => {
+                self.results[i] = v
+                self.state[i] = DONE
+            }
+            Poll.Pending => {
+                self.state[i] = if cx.again { RUN } else { WAIT }
+                self.wait_mask[i] = cx.wait_mask
+                self.deadline[i] = cx.deadline
+                self.join_mask[i] = cx.join_mask
+            }
+        }
+        // 取り消しの要求：自分の子孫（自分以外）だけ
+        let mut t: usize = 0
+        while t < self.n {
+            if cm & bit(t) != 0 && t != i && self.is_ancestor(i, t) && self.live(t) { self.cancel_tree(t) }
+            t += 1
+        }
+    }
+
+    /// Ready を返したタスクのうち、子孫がすべて終わったものを終わったことにする
+    fn settle(&mut self) {
+        let mut changed = true
+        while changed {
+            changed = false
+            let mut i: usize = 0
+            while i < self.n {
+                if self.state[i] == DONE {
+                    let mut busy = false
+                    let mut j: usize = 0
+                    while j < self.n {
+                        if self.parent[j] == i as u64 && self.live(j) { busy = true }
+                        j += 1
+                    }
+                    if !busy {
+                        self.state[i] = FINISHED
+                        self.finished |= bit(i)
+                        changed = true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+
+    /// すべてのタスクが終わるまで進める。true：すべて終わった。false：起こすもののないタスクが残った（行き詰まり）
+    pub fn run(&mut self, b: &mut dyn Backend) -> bool {
+        loop {
+            let now = b.now()
+            let mut i: usize = 0
+            while i < self.n {
+                if self.runnable(i, now) { self.poll_one(i, now) }
+                i += 1
+            }
+            self.settle()
+            // まだ動けるタスクがあれば眠らずに次の回へ
+            let now2 = b.now()
+            let mut any_live = false
+            let mut any_runnable = false
+            let mut can_wake = false
+            let mut next: u64 = 0
+            let mut j: usize = 0
+            while j < self.n {
+                if self.live(j) { any_live = true }
+                if self.runnable(j, now2) { any_runnable = true }
+                if self.state[j] == WAIT {
+                    if self.wait_mask[j] != 0 { can_wake = true }
+                    let d = self.deadline[j]
+                    if d != 0 {
+                        can_wake = true
+                        if next == 0 || d < next { next = d }
+                    }
+                }
+                j += 1
+            }
+            if !any_live { return true }
+            if any_runnable { continue }
+            if !can_wake { return false }
+            self.blocks += 1
+            self.pending |= b.block(next)
+        }
+    }
+}
+
+// ---------------- ホストでの試験 ----------------
+
+/// 試験用の Backend：時刻を進める時計と、決まった時刻に届くビットの列
+struct Fake {
+    t: u64
+    ev_t: [8]u64
+    ev_bits: [8]u64
+    nev: usize
+    k: usize
+}
+
+impl Backend for Fake {
+    fn now(&mut self) -> u64 { self.t }
+    fn block(&mut self, deadline: u64) -> u64 {
+        if self.k < self.nev && (deadline == 0 || self.ev_t[self.k] <= deadline) {
+            if self.ev_t[self.k] > self.t { self.t = self.ev_t[self.k] }
+            let b = self.ev_bits[self.k]
+            self.k += 1
+            return b
+        }
+        if deadline > self.t { self.t = deadline }
+        0
+    }
+}
+
+fn fake() -> Fake { Fake { t: 0, ev_t: [0; 8], ev_bits: [0; 8], nev: 0, k: 0 } }
+
+/// 時刻 until まで眠り、起きた時刻を返す
+struct Sleeper { until: u64, cancelled: u64 }
+impl Task for Sleeper {
+    fn poll(&mut self, cx: &mut Cx) -> Poll {
+        if cx.sleep_until(self.until) { Poll.Ready(cx.now) } else { Poll.Pending }
+    }
+    fn cancel(&mut self) { self.cancelled += 1 }
+}
+
+/// ビット mask を待ち、受け取った時刻を返す
+struct Waiter { mask: u64, got: u64, cancelled: u64 }
+impl Task for Waiter {
+    fn poll(&mut self, cx: &mut Cx) -> Poll {
+        let g = cx.wait(self.mask)
+        if g != 0 { self.got = g; Poll.Ready(cx.now) } else { Poll.Pending }
+    }
+    fn cancel(&mut self) { self.cancelled += 1 }
+}
+
+@test
+fn timers_wake_in_deadline_order_and_block_between() {
+    let mut a = Sleeper { until: 30, cancelled: 0 }
+    let mut b = Sleeper { until: 10, cancelled: 0 }
+    let mut be = fake()
+    let mut e = Exec.new()
+    let ia = e.spawn(None, &mut a).unwrap()
+    let ib = e.spawn(None, &mut b).unwrap()
+    assert(e.run(&mut be))
+    assert(e.result(ia) == Some(30))
+    assert(e.result(ib) == Some(10))
+    // 2 回眠り（10 まで、30 まで）、poll は各タスク 2 回ずつ
+    assert(e.blocks == 2)
+    assert(e.polls == 4)
+}
+
+@test
+fn notification_bits_go_to_one_waiter_and_are_kept_until_waited() {
+    let mut w1 = Waiter { mask: 1, got: 0, cancelled: 0 }
+    let mut w2 = Waiter { mask: 2, got: 0, cancelled: 0 }
+    let mut w3 = Waiter { mask: 2, got: 0, cancelled: 0 }
+    let mut be = fake()
+    be.ev_t[0] = 5
+    be.ev_bits[0] = 2
+    be.ev_t[1] = 7
+    be.ev_bits[1] = 1 | 2
+    be.nev = 2
+    let mut e = Exec.new()
+    let i1 = e.spawn(None, &mut w1).unwrap()
+    let i2 = e.spawn(None, &mut w2).unwrap()
+    let i3 = e.spawn(None, &mut w3).unwrap()
+    assert(e.run(&mut be))
+    assert(e.result(i1) == Some(7))
+    // ビット 2 は 2 回届き、待っていた 2 つに 1 回ずつ（番号の小さい方が先）
+    assert(e.result(i2) == Some(5))
+    assert(e.result(i3) == Some(7))
+}
+
+/// 子を 2 つ（k 番目の子）待ち、その値の合計を返す
+struct JoinAll { sum: u64 }
+impl Task for JoinAll {
+    fn poll(&mut self, cx: &mut Cx) -> Poll {
+        let c0 = cx.child(0).unwrap()
+        let c1 = cx.child(1).unwrap()
+        let a = cx.join(c0)
+        let b = cx.join(c1)
+        match (a, b) {
+            (Some(x), Some(y)) => { self.sum = x + y; Poll.Ready(x + y) }
+            _ => Poll.Pending
+        }
+    }
+}
+
+@test
+fn join_waits_for_children() {
+    let mut p = JoinAll { sum: 0 }
+    let mut c0 = Sleeper { until: 20, cancelled: 0 }
+    let mut c1 = Sleeper { until: 40, cancelled: 0 }
+    let mut be = fake()
+    let mut e = Exec.new()
+    let ip = e.spawn(None, &mut p).unwrap()
+    e.spawn(Some(ip), &mut c0).unwrap()
+    e.spawn(Some(ip), &mut c1).unwrap()
+    assert(e.run(&mut be))
+    assert(e.result(ip) == Some(60))
+}
+
+/// すぐに Ready を返す親
+struct Quick {}
+impl Task for Quick {
+    fn poll(&mut self, cx: &mut Cx) -> Poll { Poll.Ready(7) }
+}
+
+/// タスク t を join し、値が見えた時刻を返す
+struct Watch { t: usize }
+impl Task for Watch {
+    fn poll(&mut self, cx: &mut Cx) -> Poll {
+        match cx.join(self.t) {
+            Some(_) => Poll.Ready(cx.now)
+            None => Poll.Pending
+        }
+    }
+}
+
+@test
+fn parent_finishes_only_after_its_children() {
+    let mut p = Quick {}
+    let mut c = Sleeper { until: 25, cancelled: 0 }
+    let mut w = Watch { t: 0 }
+    let mut be = fake()
+    let mut e = Exec.new()
+    let ip = e.spawn(None, &mut p).unwrap()
+    e.spawn(Some(ip), &mut c).unwrap()
+    e.spawn(None, &mut w).unwrap()
+    assert(e.run(&mut be))
+    // 親は時刻 0 で Ready を返すが、終わるのは子が終わる 25
+    assert(e.result(2) == Some(25))
+    assert(e.result(ip) == Some(7))
+}
+
+/// 子 0（期限つき）が終わったら子 1 を取り消す
+struct Canceller {}
+impl Task for Canceller {
+    fn poll(&mut self, cx: &mut Cx) -> Poll {
+        let c0 = cx.child(0).unwrap()
+        let c1 = cx.child(1).unwrap()
+        match cx.join(c0) {
+            Some(_) => {
+                cx.cancel(c1)
+                if cx.join_children() { Poll.Ready(if cx.is_cancelled(c1) { 1 } else { 2 }) } else { Poll.Pending }
+            }
+            None => Poll.Pending
+        }
+    }
+}
+
+@test
+fn cancel_takes_the_whole_subtree_and_calls_hooks() {
+    let mut p = Canceller {}
+    let mut c0 = Sleeper { until: 10, cancelled: 0 }
+    let mut c1 = Waiter { mask: 4, got: 0, cancelled: 0 }
+    let mut g = Sleeper { until: 1000, cancelled: 0 }
+    let mut be = fake()
+    let ip: usize
+    let ic1: usize
+    let ig: usize
+    let blocks: u64
+    {
+        let mut e = Exec.new()
+        ip = e.spawn(None, &mut p).unwrap()
+        e.spawn(Some(ip), &mut c0).unwrap()
+        ic1 = e.spawn(Some(ip), &mut c1).unwrap()
+        ig = e.spawn(Some(ic1), &mut g).unwrap()
+        assert(e.run(&mut be))
+        assert(e.is_cancelled(ic1))
+        assert(e.is_cancelled(ig))
+        assert(e.result(ic1) == None)
+        // 取り消しは親の次の poll の中で起きる（子の取消しを見て 1 を返すのはもう 1 回後）
+        assert(e.result(ip) == Some(1))
+        blocks = e.blocks
+    }
+    assert(c1.cancelled == 1)
+    assert(g.cancelled == 1)
+    assert(c0.cancelled == 0)
+    // 孫の 1000 まで待たずに終わる（眠ったのは 10 までの 1 回だけ）
+    assert(blocks == 1)
+    assert(be.t == 10)
+}
+
+/// タスク t の取消しを求めて、すぐ終わる
+struct BadCancel { t: usize }
+impl Task for BadCancel {
+    fn poll(&mut self, cx: &mut Cx) -> Poll {
+        cx.cancel(self.t)
+        Poll.Ready(0)
+    }
+}
+
+@test
+fn cannot_cancel_a_task_that_is_not_a_descendant() {
+    let mut other = Sleeper { until: 50, cancelled: 0 }
+    let mut sib = Sleeper { until: 30, cancelled: 0 }
+    let mut bad_root = BadCancel { t: 0 }
+    let mut bad_self = BadCancel { t: 2 }
+    let mut be = fake()
+    let mut e = Exec.new()
+    let io = e.spawn(None, &mut other).unwrap()
+    let ir = e.spawn(None, &mut bad_root).unwrap()
+    // 根の 0 も、別の木の 2（bad_self から見て従兄弟）も、子孫でないので取り消せない
+    e.spawn(Some(ir), &mut sib).unwrap()
+    e.spawn(Some(io), &mut bad_self).unwrap()
+    assert(e.run(&mut be))
+    assert(e.result(io) == Some(50))
+    assert(!e.is_cancelled(io))
+    assert(e.result(2) == Some(30))
+    assert(e.result(3) == Some(0))
+}
+
+@test
+fn stuck_tasks_are_reported_and_spawn_limits_hold() {
+    let mut w = Waiter { mask: 0, got: 0, cancelled: 0 }
+    let mut q = Quick {}
+    let mut be = fake()
+    let mut e = Exec.new()
+    let iq = e.spawn(None, &mut q).unwrap()
+    e.spawn(None, &mut w).unwrap()
+    // 何も待たずに Pending を返し続けるタスクは起こせない
+    assert(!e.run(&mut be))
+    assert(e.result(iq) == Some(7))
+    // 存在しない親・終わった親の下には作れない
+    let mut q2 = Quick {}
+    assert(e.spawn(Some(iq), &mut q2).is_none())
+}
