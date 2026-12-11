@@ -92,6 +92,12 @@ pub struct ServerInfo {
     pub restart_reason: u64
     /// 再起動をまたいで残る状態のページ（policy の state_kib、FR-21）：STATE_VA から state_pages ページ（読み書き可、最初は 0）
     pub state_pages: u64
+    /// 2 つ目のデバイスの割込み（policy の irq_vectors = 2、S_IRQ2）：ベクタ（0 ならなし）・届くコア・再マップ形式の MSI の
+    /// アドレスとデータ（アドレスが 0 なら再マップなし：ドライバは自分のコアの Local APIC へ dev_vector2 で届ける）
+    pub dev_vector2: u64
+    pub dev_core2: u64
+    pub dev_msi_addr2: u64
+    pub dev_msi_data2: u64
 }
 /// PCI デバイスの BAR をマップする位置（BAR i は DEV_VA + i × 1 MiB）
 pub const DEV_VA: u64 = 0x0000_7FFC_0000_0000
@@ -115,6 +121,8 @@ pub const S_KEY_UNTYPED: u64 = 12
 /// policy の clock = true のサーバだけ：実時間の時計を合わせる権限（ClockControl、FR-26）
 pub const S_CLOCK: u64 = 13
 pub const S_IRQ: u64 = 10
+/// 2 つ目のデバイスの割込み（policy の irq_vectors = 2 のときだけ）
+pub const S_IRQ2: u64 = 14
 pub const S_NTFN: u64 = 11
 
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553

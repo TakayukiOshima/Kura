@@ -100,6 +100,8 @@ pci = "1af4:1041"
 alt_pci = "8086:10d3"
 alt_image = "e1000e.elf"
 dma_kib = 144
+# 2 つ目の割込み：e1000e の 2 つ目の受信キュー（RSS）を次のコアへ
+irq_vectors = 2
 caps = [
   { to = "net", kind = "endpoint", rights = "W", badge = 0x1000000 },
 ]

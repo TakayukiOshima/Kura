@@ -396,6 +396,28 @@ fn deliver_v4(proto: u64, d: &[]u8, src: u64, dst: u64) {
 
 // ---------------- 受信したフレーム ----------------
 
+/// RSS（ドライバが受信キューを 2 つにしたとき）の統計：キューごとのフレーム、ハッシュを確かめて一致・不一致、使っているか
+static mut RSS_Q0: u64 = 0
+static mut RSS_Q1: u64 = 0
+static mut RSS_OK: u64 = 0
+static mut RSS_BAD: u64 = 0
+static mut RSS_ON: u64 = 0
+
+/// NETDRV_RX の MR3（bit 63 RSS、bit 0 キュー、bits 8〜9 照合の結果（1 一致、2 不一致））を数える
+fn rss_count(info: u64) {
+    if info >> 63 == 0 { return }
+    // SAFETY: このサーバは単一スレッド
+    unsafe {
+        RSS_ON = 1
+        if info & 1 == 0 { RSS_Q0 += 1 } else { RSS_Q1 += 1 }
+        match (info >> 8) & 3 {
+            1 => RSS_OK += 1,
+            2 => RSS_BAD += 1,
+            _ => {}
+        }
+    }
+}
+
 fn frame_input(idx: u64, n: u64, now: u64) -> bool {
     if idx >= kura_abi.NETDRV_NBUF || n < 14 || n > 1514 { return false }
     let base = server.SHM_VA + kura_abi.NETDRV_RX_BUF_OFF + idx * kura_abi.NETDRV_BUF_SIZE + kura_abi.NETDRV_HDR
@@ -768,6 +790,7 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
         // SAFETY: このサーバは単一スレッドで、static mut を同時に触る者はいない
         if !unsafe { ifc.UP_DRIVER } { return ([kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0], 1) }
         if label == kura_abi.NETDRV_RX {
+            if r.len() >= 4 { rss_count(r.mr(3)) }
             frame_input(r.mr(0), r.mr(1), now);
             return ([kura_abi.OK, ifc.tx_pending(), 0, 0], 2)
         }
@@ -1068,6 +1091,8 @@ fn handle(r: &sys.Regs, now: u64) -> ([4]u64, u64) {
                     2 => { tcp.dump(); [kura_abi.OK, 0, 0, 0] }
                     3 => [kura_abi.OK, frag.REASSEMBLED, frag.FRAGS_IN, frag.FRAGS_OUT]
                     4 => [kura_abi.OK, UDP_RING_SENT, UDP_RING_REFUSED, UDP_RX_DROPS]
+                    5 => [kura_abi.OK, RSS_Q0, RSS_Q1, RSS_OK]
+                    6 => [kura_abi.OK, RSS_BAD, RSS_ON, 0]
                     _ => [kura_abi.OK, tcp.OOO_SEGS, tcp.SACK_IN, tcp.DROPPED]
                 }
             }

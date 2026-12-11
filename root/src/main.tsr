@@ -493,6 +493,10 @@ fn spawn(ps: &[16]Server, n: usize, i: u64) {
     info.dev_vector = g.vector
     info.dev_msi_addr = g.msi_addr
     info.dev_msi_data = g.msi_data
+    info.dev_vector2 = g.vector2
+    info.dev_core2 = g.core2
+    info.dev_msi_addr2 = g.msi_addr2
+    info.dev_msi_data2 = g.msi_data2
     info.dev_bar_va = g.bar_va
     info.dev_bar_size = g.bar_size
     info.dev_cfg = g.cfg
@@ -577,6 +581,8 @@ fn spawn(ps: &[16]Server, n: usize, i: u64) {
             // 割込みの再マップがあれば root が持つ IRQHandler の複製、なければここで作る
             if g.irq_slot != 0 { check(inv.copy(cn, server.S_IRQ, ROOT_CN, g.irq_slot, kura_abi.R_ALL), "copy irq handler") }
             else { check(inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, g.vector, cn, server.S_IRQ), "irq get") }
+            if g.irq_slot2 != 0 { check(inv.copy(cn, server.S_IRQ2, ROOT_CN, g.irq_slot2, kura_abi.R_ALL), "copy irq handler 2") }
+            else if g.vector2 != 0 { check(inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, g.vector2, cn, server.S_IRQ2), "irq get 2") }
             dev.bus_master(g, true)
         }
     }
@@ -964,6 +970,15 @@ extern "C" fn _start(bootinfo: u64) -> ! {
                 io.put_bytes(sp.name)
                 io.puts(" (MSI-X vector ")
                 io.hex(0x40 + i)
+                if sp.irq_vectors >= 2 {
+                    // 2 つ目のベクタ（NIC の 2 つ目の受信キュー、RSS）：次のコアへ届ける
+                    g.vector2 = 0x90 + i
+                    g.core2 = (core_of(&ps[i as usize]) + 1) % (bi().core_count as u64)
+                    io.puts(", second vector ")
+                    io.hex(g.vector2)
+                    io.puts(" for core ")
+                    io.dec(g.core2)
+                }
                 io.puts(")\n")
                 if dev.confine(g) {
                     io.puts("root: IOMMU: ")
@@ -974,6 +989,12 @@ extern "C" fn _start(bootinfo: u64) -> ! {
                     io.hex((g.ndma + 1) * 4096)
                     io.puts(")\n")
                     if dev.bind_msi(g, core_of(&ps[i as usize])) {
+                        if g.vector2 != 0 && !dev.bind_msi2(g) {
+                            g.vector2 = 0
+                            io.puts("root: warning: could not remap the second interrupt of ")
+                            io.put_bytes(sp.name)
+                            io.puts("\n")
+                        }
                         io.puts("root: IOMMU: ")
                         io.put_bytes(sp.name)
                         io.puts("'s device can raise only its own interrupt (remapped MSI ")

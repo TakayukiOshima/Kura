@@ -2210,6 +2210,50 @@ fn net_ring_tests() {
         "shared ring reused for the next connection (64 KiB echoed by the host); a ring not granted by the policy and another badge's socket are refused")
 }
 
+/// N-18：NIC の RSS（受信の振り分け）。ドライバが受信キューを 2 つにしているとき（test-drivers の e1000e）だけ。
+/// ホストのエコーサーバへ 16 本の TCP の接続を張って閉じる（接続ごとに自分のポートが違う）。それまでの通信と合わせて、
+/// 両方のキューでフレームを受け、デバイスが書き戻したハッシュ・種類・キューがドライバの計算（Toeplitz・振り分けの表）とすべて一致すること
+fn net_rss_test() {
+    let (_, _, on) = tcp_stats(6)
+    if on == 0 {
+        io.puts("KTEST: N-18 SKIP the NIC has one receive queue (RSS needs the e1000e driver with two MSI-X vectors: tools/kura.py test-drivers)\n")
+        return
+    }
+    let (q0a, q1a, oka) = tcp_stats(5)
+    let mut est: u64 = 0
+    let mut k: u64 = 0
+    while k < 16 {
+        let c = sys.call(CAP_NET_OUT, kura_abi.NET_CONNECT, 2, [ECHO_TCP, HOST, 0, 0])
+        if c.mr(0) == kura_abi.OK {
+            if wait_poll(c.mr(1), kura_abi.NET_POLL_OUT | kura_abi.NET_POLL_ERR, 5000) & kura_abi.NET_POLL_OUT != 0 { est += 1 }
+            sys.call(CAP_NET_OUT, kura_abi.NET_CLOSE, 1, [c.mr(1), 0, 0, 0]);
+        }
+        k += 1
+    }
+    busy_ns(200_000_000)
+    let (q0, q1, ok) = tcp_stats(5)
+    let (bad, _, _) = tcp_stats(6)
+    io.puts("KTEST: N-18 RSS: queue 0 ")
+    io.dec(q0)
+    io.puts(" frames, queue 1 ")
+    io.dec(q1)
+    io.puts(" frames (during the 16 connections: ")
+    io.dec(q0 - q0a)
+    io.puts(" / ")
+    io.dec(q1 - q1a)
+    io.puts("); hash, type and queue matched the driver's Toeplitz computation for ")
+    io.dec(ok)
+    io.puts(" frames (")
+    io.dec(ok - oka)
+    io.puts(" new), mismatched for ")
+    io.dec(bad)
+    io.puts("; ")
+    io.dec(est)
+    io.puts(" of 16 connections established\n")
+    result("N-18", est == 16 && q0 > q0a && q1 > q1a && ok > oka && bad == 0,
+        "RSS: two receive queues with their own MSI-X vectors; every hash/type/queue written back by the NIC matches the Toeplitz hash and redirection table")
+}
+
 /// N-17 で往復させるデータグラムの数
 const N17: u64 = 40
 
@@ -2581,6 +2625,7 @@ fn net_tests() {
     net_ip_tests()
     net_ring_tests()
     net_udp_ring_test()
+    net_rss_test()
     clock_tests()
 
     // I-2（SR-03）：ドライバに MSI-X の表を書き換えさせ、他のデバイスの再マップの項目・作られていない項目を指す割込みを出させる →
