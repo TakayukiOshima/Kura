@@ -10,9 +10,12 @@
 //! そのページだけを写し、最後の 1 つなら書けるようにマップし直す。署名済み initrd のファイル（/lib・/lib64・/bin など。
 //! ファイルサーバが initrd の中の位置を返す）のページは、内容ごとのキャッシュから全プロセスで同じ Frame を共有する
 //! （共有ライブラリ・動的リンカ・実行ファイル。書けば COW で私的なページになる）。
+//! /data・/tmp のファイルの mmap は、ファイルの識別子とページの番号ごとのページキャッシュから、全プロセスで同じ Frame を使う。
+//! MAP_PRIVATE は読取専用で共有して書けば COW、MAP_SHARED は書けるままで共有し（fork の子とも）、書いた内容は munmap・msync・
+//! fsync・プロセスの終了と、ファイルを read するときにファイルサーバへ書き戻す。write はキャッシュのページも書き換える。
 
 use kura_linux.k
-use kura_libos.{inv, server}
+use kura_libos.{inv, server, sys}
 use kura_abi
 use std.intrinsics
 
@@ -29,6 +32,8 @@ static mut PPROT: [16384]u8 = [0; 16384]
 /// ページの物理ページの記録の番号と、共有のため書込みを外してマップしているか（PROT_WRITE なのに読取専用＝COW）
 static mut PPG: [16384]u16 = [0; 16384]
 static mut PCOW: [16384]bool = [false; 16384]
+/// MAP_SHARED のファイルのページか（0 違う、1 読取専用で開いたファイル、2 書込みで開いたファイル：mprotect で書けるようにできる）
+static mut PSHM: [16384]u8 = [0; 16384]
 
 /// 物理ページの記録：元の Frame（使う側はその複製か、元の Frame 自身をマップする）と参照の数（ページ・キャッシュ）
 const NPG: usize = 16384
@@ -121,7 +126,7 @@ fn find_key(kk: u64) -> Option[usize] {
 
 fn find(va: u64) -> Option[usize] { find_key(key(va)) }
 
-fn insert_key(kk: u64, slot: u64, prot: u64, g: u64, cow: bool) -> bool {
+fn insert_key(kk: u64, slot: u64, prot: u64, g: u64, cow: bool, shm: u8) -> bool {
     if kk & !0xFFF == 0 { return false }
     let mut i = h(kk)
     let mut n = 0
@@ -134,6 +139,7 @@ fn insert_key(kk: u64, slot: u64, prot: u64, g: u64, cow: bool) -> bool {
                 PPROT[i] = prot as u8
                 PPG[i] = g as u16
                 PCOW[i] = cow
+                PSHM[i] = shm
                 if cow { LAST_W = 0 }
                 return true
             }
@@ -198,6 +204,11 @@ fn drop_map(i: usize) {
     // SAFETY: 同上
     if s != unsafe { PG_M[g as usize] } { k.free_slot(s) }
     pg_put(g)
+    // ファイルのページキャッシュのページで、どのプロセスもマップしていなくなったら書き戻して捨てる
+    // SAFETY: 同上
+    let c = unsafe { PG_C[g as usize] } as usize
+    // SAFETY: 同上
+    if c != 0 && unsafe { PG_REF[g as usize] } == 1 { fc_evict(c - 1) }
 }
 
 /// Frame を空間 vs の va にマップする。途中の表がなければ作る
@@ -270,7 +281,7 @@ pub fn new_page(va: u64, prot: u64) -> bool {
         pg_put(g)
         return false
     }
-    if !insert_key(key(va), f, prot, g, false) { inv.frame_unmap(f); pg_put(g); return false }
+    if !insert_key(key(va), f, prot, g, false, 0) { inv.frame_unmap(f); pg_put(g); return false }
     true
 }
 
@@ -295,7 +306,7 @@ pub fn new_page_with(va: u64, prot: u64, data: &[]u8, off: u64) -> bool {
         pg_put(g)
         return false
     }
-    if !insert_key(key(va), f, prot, g, false) { inv.frame_unmap(f); pg_put(g); return false }
+    if !insert_key(key(va), f, prot, g, false, 0) { inv.frame_unmap(f); pg_put(g); return false }
     true
 }
 
@@ -317,15 +328,33 @@ pub fn protect(addr: u64, len: u64, prot: u64) -> i64 {
     if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 { return -13 }
     if addr & 0xFFF != 0 { return -22 }
     if bad_range(addr, len) { return -12 }
+    // 読取専用で開いたファイルの MAP_SHARED のページは書けるようにできない（Linux と同じく EACCES。何も変えない）
+    if prot & PROT_WRITE != 0 {
+        let mut v2 = addr & !0xFFF
+        while v2 < addr + len {
+            match find(v2) {
+                // SAFETY: 同上
+                Some(i) => { if unsafe { PSHM[i] } == 1 { return -13 } }
+                // マップしていないページで下の処理が ENOMEM で止まるので、その先は見ない（巨大な長さでも回り続けない。ファジングで見つけた）
+                None => break
+            }
+            v2 += 4096
+        }
+    }
     let mut va = addr & !0xFFF
     while va < addr + len {
         match find(va) {
             Some(i) => {
                 // SAFETY: 同上
-                let (s, g) = unsafe { (PSLOT[i], PPG[i] as usize) }
-                // 共有しているページは書込みを外したまま（書くときに COW で写す）
+                let (s, g, shm) = unsafe { (PSLOT[i], PPG[i] as usize, PSHM[i]) }
+                // 共有しているページは書込みを外したまま（書くときに COW で写す）。MAP_SHARED のページは共有したまま書ける
                 // SAFETY: 同上
-                let shared = unsafe { PG_REF[g] } > 1
+                let shared = shm == 0 && unsafe { PG_REF[g] } > 1
+                if shm != 0 && prot & PROT_WRITE != 0 {
+                    // SAFETY: 同上
+                    let c = unsafe { PG_C[g] } as usize
+                    if c != 0 { fc_mark(c - 1) }
+                }
                 inv.frame_unmap(s)
                 if map_page(s, va, if shared { ro_perm(prot) } else { perm_of(prot) }) != kura_abi.OK { return -12 }
                 // SAFETY: 同上
@@ -630,9 +659,16 @@ pub fn copy_to(child: u64, vs: u64) -> bool {
         match mine(i) {
             Some(va) => {
                 // SAFETY: 同上
-                let (s, prot, g, cow) = unsafe { (PSLOT[i], PPROT[i] as u64, PPG[i] as u64, PCOW[i]) }
+                let (s, prot, g, cow, shm) = unsafe { (PSLOT[i], PPROT[i] as u64, PPG[i] as u64, PCOW[i], PSHM[i]) }
                 let c = pg_dup(g)
                 if c == 0 { return false }
+                if shm != 0 {
+                    // MAP_SHARED のファイルのページ：子も同じページを同じ権限でマップする（写さない）
+                    if map_in(vs, c, va, perm_of(prot)) != kura_abi.OK { k.free_slot(c); pg_put(g); return false }
+                    if !insert_key(va | child, c, prot, g, false, shm) { inv.frame_unmap(c); k.free_slot(c); pg_put(g); return false }
+                    i += 1
+                    continue
+                }
                 // 親のページが書けるマップなら、書込みを外してマップし直す
                 if prot & PROT_WRITE != 0 && !cow {
                     inv.frame_unmap(s)
@@ -641,7 +677,7 @@ pub fn copy_to(child: u64, vs: u64) -> bool {
                     unsafe { PCOW[i] = true }
                 }
                 if map_in(vs, c, va, ro_perm(prot)) != kura_abi.OK { k.free_slot(c); pg_put(g); return false }
-                if !insert_key(va | child, c, prot, g, prot & PROT_WRITE != 0) { inv.frame_unmap(c); k.free_slot(c); pg_put(g); return false }
+                if !insert_key(va | child, c, prot, g, prot & PROT_WRITE != 0, 0) { inv.frame_unmap(c); k.free_slot(c); pg_put(g); return false }
                 // SAFETY: 同上
                 unsafe { COW_SHARED += 1 }
             }
@@ -793,14 +829,14 @@ pub fn map_initrd_page(va: u64, prot: u64, at: u64, n: u64) -> bool {
         } else {
             // キャッシュが一杯：このプロセスだけの私的なページ
             if map_page(f, va, perm_of(prot)) != kura_abi.OK { pg_put(g); return false }
-            if !insert_key(key(va), f, prot, g, false) { inv.frame_unmap(f); pg_put(g); return false }
+            if !insert_key(key(va), f, prot, g, false, 0) { inv.frame_unmap(f); pg_put(g); return false }
             return true
         }
     }
     let c = pg_dup(g)
     if c == 0 { return false }
     if map_page(c, va, ro_perm(prot)) != kura_abi.OK { k.free_slot(c); pg_put(g); return false }
-    if !insert_key(key(va), c, prot, g, prot & PROT_WRITE != 0) { inv.frame_unmap(c); k.free_slot(c); pg_put(g); return false }
+    if !insert_key(key(va), c, prot, g, prot & PROT_WRITE != 0, 0) { inv.frame_unmap(c); k.free_slot(c); pg_put(g); return false }
     // SAFETY: 同上
     unsafe { SHARED_MAPS += 1 }
     true
@@ -817,4 +853,396 @@ pub fn reserve(len: u64) -> i64 {
         MMAP_NEXT = base + n + 4096
         base as i64
     }
+}
+
+// ---------------- /data・/tmp のファイルのページキャッシュ ----------------
+
+const CAP_FS: u64 = server.S_POLICY_CAPS
+
+/// キャッシュのページ（ファイルの識別子（0 は空き）とページの番号 → 物理ページの記録）。キャッシュが参照を 1 つ持つ。
+/// どのプロセスもマップしていなくなったページは書き戻して捨てる（キャッシュに残すのはマップ中のページだけ）
+const NFC: usize = 1024
+static mut FC_ID: [1024]u64 = [0; 1024]
+static mut FC_IX: [1024]u64 = [0; 1024]
+static mut FC_PG: [1024]u16 = [0; 1024]
+/// 書けるMAP_SHARED でマップしたことがある（書かれたかもしれない：書き戻す）
+static mut FC_SHW: [1024]bool = [false; 1024]
+static mut FC_N: usize = 0
+static mut FC_NSHW: usize = 0
+/// 物理ページの記録 → キャッシュの番号 + 1（キャッシュのページでなければ 0）
+static mut PG_C: [16384]u16 = [0; 16384]
+
+/// キャッシュのページを持つファイル：書き戻し・読込みに使う互換レイヤ自身のハンドル（アプリが記述子を閉じても生きる）
+const NFO: usize = 8
+static mut FO_ID: [8]u64 = [0; 8]
+static mut FO_H: [8]u64 = [0; 8]
+static mut FO_W: [8]bool = [false; 8]
+static mut FO_N: [8]u32 = [0; 8]
+
+/// キャッシュからマップしたページ・そのうち既にあったもの・書き戻したページ・write で書き換えたページの数（試験の表示用）
+pub static mut FC_MAPS: u64 = 0
+pub static mut FC_HITS: u64 = 0
+pub static mut FC_FLUSHED: u64 = 0
+pub static mut FC_UPDATED: u64 = 0
+
+/// ハンドル h のファイルの識別子と大きさ（ディスクのファイルでなければ (0, 0)）
+fn file_ident(h: u64) -> (u64, u64) {
+    let r = sys.call(CAP_FS, kura_abi.FS_STAT, 1, [h, 0, 0, 0])
+    if r.mr(0) != kura_abi.OK || r.len() < 8 || r.mr(3) != 1 { return (0, 0) }
+    (r.mr(7), r.mr(1))
+}
+
+fn fo_find(id: u64) -> Option[usize] {
+    let mut j: usize = 0
+    // SAFETY: 互換レイヤは単一スレッド
+    while j < NFO { if unsafe { FO_ID[j] } == id { return Some(j) }; j += 1 }
+    None
+}
+
+fn fc_find(id: u64, ix: u64) -> Option[usize] {
+    // SAFETY: 同上
+    if unsafe { FC_N } == 0 { return None }
+    let mut c: usize = 0
+    // SAFETY: 同上
+    while c < NFC { if unsafe { FC_ID[c] } == id && unsafe { FC_IX[c] } == ix { return Some(c) }; c += 1 }
+    None
+}
+
+/// キャッシュの c 番を外す（書き戻さない）。ファイルのページがなくなればハンドルを閉じる
+fn fc_detach(c: usize) {
+    // SAFETY: 同上
+    unsafe {
+        let g = FC_PG[c] as usize
+        PG_C[g] = 0
+        if FC_SHW[c] { FC_SHW[c] = false; FC_NSHW -= 1 }
+        let id = FC_ID[c]
+        FC_ID[c] = 0
+        FC_N -= 1
+        match fo_find(id) {
+            Some(j) => {
+                FO_N[j] -= 1
+                if FO_N[j] == 0 { fo_free(j) }
+            }
+            None => {}
+        }
+        pg_put(g as u64)
+    }
+}
+
+fn fo_free(j: usize) {
+    // SAFETY: 同上
+    unsafe {
+        if FO_H[j] != 0 { sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [FO_H[j], 0, 0, 0]); }
+        FO_ID[j] = 0
+        FO_H[j] = 0
+        FO_W[j] = false
+        FO_N[j] = 0
+    }
+}
+
+/// c 番を書けるマップから書かれうるものとして印を付ける
+fn fc_mark(c: usize) {
+    // SAFETY: 同上
+    unsafe { if !FC_SHW[c] { FC_SHW[c] = true; FC_NSHW += 1 } }
+}
+
+/// c 番のページ（書かれうるもの）を、ファイルの大きさ size までファイルへ書き戻す
+fn fc_write_back(c: usize, h: u64, size: u64) {
+    // SAFETY: 同上
+    let (ix, g) = unsafe { (FC_IX[c], FC_PG[c] as usize) }
+    let off = ix * 4096
+    if off >= size || h == 0 { return }
+    let n = if size - off > 4096 { 4096 } else { size - off }
+    // SAFETY: 同上
+    if !scratch(unsafe { PG_M[g] }, 0) { return }
+    let mut d: u64 = 0
+    while d < n {
+        let chunk = if n - d > sys.BYTES_MAX { sys.BYTES_MAX } else { n - d }
+        // SAFETY: SCRATCH は直前に読み書き可でマップした 4 KiB（d + chunk <= 4096）
+        sys.put_bytes(unsafe { intrinsics.slice_from_raw_parts((SCRATCH + d) as *const u8, chunk as usize) })
+        let r = sys.call(CAP_FS, kura_abi.FS_WRITE, sys.words_for(chunk), [h, off + d, chunk, 0])
+        if r.mr(0) != kura_abi.OK || r.mr(1) == 0 { break }
+        d += r.mr(1)
+    }
+    // SAFETY: 同上
+    inv.frame_unmap(unsafe { PG_M[g] })
+    // SAFETY: 同上
+    unsafe { FC_FLUSHED += 1 }
+}
+
+/// ファイル id の書かれうるページをすべて書き戻す
+fn fc_flush_id(id: u64) {
+    let j = match fo_find(id) { Some(x) => x, None => return }
+    // SAFETY: 同上
+    let h = unsafe { FO_H[j] }
+    let (cur, size) = file_ident(h)
+    if cur != id { return }
+    let mut c: usize = 0
+    while c < NFC {
+        // SAFETY: 同上
+        if unsafe { FC_ID[c] } == id && unsafe { FC_SHW[c] } { fc_write_back(c, h, size) }
+        c += 1
+    }
+}
+
+/// c 番をキャッシュから捨てる（書かれうるものは先に書き戻す）
+fn fc_evict(c: usize) {
+    // SAFETY: 同上
+    if unsafe { FC_SHW[c] } {
+        // SAFETY: 同上
+        let id = unsafe { FC_ID[c] }
+        match fo_find(id) {
+            Some(j) => {
+                // SAFETY: 同上
+                let h = unsafe { FO_H[j] }
+                let (cur, size) = file_ident(h)
+                if cur == id { fc_write_back(c, h, size) }
+            }
+            None => {}
+        }
+    }
+    fc_detach(c)
+}
+
+/// ファイル id のキャッシュのページをすべて外す（ファイルが消えた・別のファイルになったとき。書き戻さない）
+fn fc_purge(id: u64) {
+    match fo_find(id) {
+        // 互換レイヤのハンドルはもうこのファイルを指していない（閉じると別のものを閉じうるので閉じない）
+        // SAFETY: 同上
+        Some(j) => unsafe { FO_H[j] = 0 }
+        None => {}
+    }
+    let mut c: usize = 0
+    while c < NFC {
+        // SAFETY: 同上
+        if unsafe { FC_ID[c] } == id { fc_detach(c) }
+        c += 1
+    }
+    match fo_find(id) { Some(j) => fo_free(j), None => {} }
+}
+
+/// ファイル id（アプリのハンドル h、書込みで開いたなら w）の記録。互換レイヤのハンドルは h を複製して作る
+fn fo_get(id: u64, h: u64, w: bool) -> Option[usize] {
+    match fo_find(id) {
+        Some(j) => {
+            // SAFETY: 同上
+            let (cur, _) = file_ident(unsafe { FO_H[j] })
+            if cur != id { fc_purge(id) } else {
+                // SAFETY: 同上
+                if w && !unsafe { FO_W[j] } {
+                    // 書き戻せるように、書込みで開いたハンドルから作り直す
+                    let r = sys.call(CAP_FS, kura_abi.FS_DUP, 1, [h, 0, 0, 0])
+                    if r.mr(0) != kura_abi.OK { return None }
+                    // SAFETY: 同上
+                    unsafe {
+                        sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [FO_H[j], 0, 0, 0]);
+                        FO_H[j] = r.mr(1)
+                        FO_W[j] = true
+                    }
+                }
+                return Some(j)
+            }
+        }
+        None => {}
+    }
+    let j = fo_find(0)?
+    let r = sys.call(CAP_FS, kura_abi.FS_DUP, 1, [h, 0, 0, 0])
+    if r.mr(0) != kura_abi.OK { return None }
+    // SAFETY: 同上
+    unsafe {
+        FO_ID[j] = id
+        FO_H[j] = r.mr(1)
+        FO_W[j] = w
+        FO_N[j] = 0
+    }
+    Some(j)
+}
+
+/// ファイル id の ix 番目のページの記録（なければファイルから読んで作る）。失敗なら 0
+fn fc_page(id: u64, ix: u64, j: usize) -> u64 {
+    match fc_find(id, ix) {
+        Some(c) => {
+            // SAFETY: 同上
+            unsafe { FC_HITS += 1 }
+            // SAFETY: 同上
+            return unsafe { FC_PG[c] } as u64
+        }
+        None => {}
+    }
+    let mut c: usize = 0
+    // SAFETY: 同上
+    while c < NFC && unsafe { FC_ID[c] } != 0 { c += 1 }
+    if c == NFC { return 0 }
+    let f = frame()
+    if f == 0 { return 0 }
+    if !scratch(f, 0) { release(f); return 0 }
+    // SAFETY: 同上
+    let h = unsafe { FO_H[j] }
+    let mut d: u64 = 0
+    let mut bad = false
+    while d < 4096 {
+        let r = sys.call(CAP_FS, kura_abi.FS_READ, 4, [h, ix * 4096 + d, 0, 4096 - d])
+        if r.mr(0) != kura_abi.OK { bad = true; break }
+        // 返事の長さは信用しない（求めた長さまで）
+        let got = if r.mr(1) > 4096 - d { 4096 - d } else { r.mr(1) }
+        let mut i: u64 = 0
+        // SAFETY: SCRATCH は読み書き可でマップした 4 KiB（d + got <= 4096）
+        while i < got { unsafe { *((SCRATCH + d + i) as *mut u8) = sys.get_byte(i) }; i += 1 }
+        d += got
+        if got == 0 { break }
+    }
+    inv.frame_unmap(f)
+    if bad { release(f); return 0 }
+    let g = pg_new(f)
+    if g == 0 { release(f); return 0 }
+    // SAFETY: 同上
+    unsafe {
+        FC_ID[c] = id
+        FC_IX[c] = ix
+        FC_PG[c] = g as u16
+        FC_SHW[c] = false
+        FC_N += 1
+        FO_N[j] += 1
+        PG_C[g as usize] = (c + 1) as u16
+    }
+    g
+}
+
+/// ディスクのファイル（アプリのハンドル h、書込みで開いたなら w）の off からの len バイトを、今のプロセスの b に prot でマップする。
+/// shared なら MAP_SHARED。0 は成功、1 はキャッシュを使えない（MAP_PRIVATE は呼出し側が内容を写す）、負は errno
+pub fn map_file(b: u64, len: u64, prot: u64, shared: bool, w: bool, h: u64, off: u64) -> i64 {
+    let (id, size) = file_ident(h)
+    if id == 0 { return if shared { -19 } else { 1 } }
+    let np = ((len + 0xFFF) / 4096) as usize
+    // SAFETY: 同上
+    if np > NFC - unsafe { FC_N } { return if shared { -12 } else { 1 } }
+    let j = match fo_get(id, h, w) { Some(x) => x, None => return if shared { -12 } else { 1 } }
+    let mut o: u64 = 0
+    let mut res: i64 = 0
+    while o < len && res == 0 {
+        let va = b + o
+        if off + o >= size {
+            // ファイルの終わりより後：ゼロのページ（Linux なら SIGBUS）
+            if !new_page(va, prot) { res = -12 }
+        } else {
+            let g = fc_page(id, (off + o) / 4096, j)
+            if g == 0 { res = -12 } else {
+                let c = pg_dup(g)
+                let wr = shared && prot & PROT_WRITE != 0
+                let perm = if shared { perm_of(prot) } else { ro_perm(prot) }
+                if c == 0 { res = -12 }
+                else if map_page(c, va, perm) != kura_abi.OK { k.free_slot(c); pg_put(g); res = -12 }
+                else if !insert_key(key(va), c, prot, g, !shared && prot & PROT_WRITE != 0, if shared { if w { 2 } else { 1 } } else { 0 }) {
+                    inv.frame_unmap(c); k.free_slot(c); pg_put(g); res = -12
+                } else {
+                    // SAFETY: 同上
+                    if wr { fc_mark(unsafe { PG_C[g as usize] } as usize - 1) }
+                    // SAFETY: 同上
+                    unsafe { FC_MAPS += 1 }
+                }
+                // マップに失敗して、キャッシュだけが持つページになったら捨てる
+                // SAFETY: 同上
+                if res != 0 && unsafe { PG_REF[g as usize] } == 1 { fc_evict(unsafe { PG_C[g as usize] } as usize - 1) }
+            }
+        }
+        o += 4096
+    }
+    // ページを 1 つも作れなかったファイルの記録は残さない
+    // SAFETY: 同上
+    if unsafe { FO_ID[j] == id && FO_N[j] == 0 } { fo_free(j) }
+    res
+}
+
+/// キャッシュのページがあるか（ないときは read・write の度にファイルの識別子を問い合わせない）
+pub fn fc_active() -> bool {
+    // SAFETY: 同上
+    unsafe { FC_N > 0 }
+}
+
+/// アプリのハンドル h のファイルを読む・fsync する前：MAP_SHARED で書かれうるページを書き戻す
+pub fn fc_sync(h: u64) {
+    // SAFETY: 同上
+    if unsafe { FC_NSHW } == 0 { return }
+    let (id, _) = file_ident(h)
+    if id != 0 { fc_flush_id(id) }
+}
+
+/// アプリのハンドル h のファイルの pos へアプリのメモリ src の n バイトを書いた後：キャッシュのページも同じに書き換える
+pub fn fc_wrote(h: u64, pos: u64, src: u64, n: u64) {
+    if !fc_active() || n == 0 { return }
+    let (id, _) = file_ident(h)
+    if id == 0 { return }
+    let mut c: usize = 0
+    while c < NFC {
+        // SAFETY: 同上
+        let (cid, ix, g) = unsafe { (FC_ID[c], FC_IX[c], FC_PG[c] as usize) }
+        let ps = ix * 4096
+        if cid == id && ps < pos + n && pos < ps + 4096 {
+            let lo = if pos > ps { pos } else { ps }
+            let hi = if pos + n < ps + 4096 { pos + n } else { ps + 4096 }
+            // SAFETY: 同上
+            if scratch(unsafe { PG_M[g] }, 0) {
+                let from = bytes(src + (lo - pos), hi - lo)
+                let mut i: u64 = 0
+                // SAFETY: SCRATCH は読み書き可でマップした 4 KiB（lo - ps + i < 4096）
+                while i < hi - lo { unsafe { *((SCRATCH + lo - ps + i) as *mut u8) = from[i as usize] }; i += 1 }
+                // SAFETY: 同上
+                inv.frame_unmap(unsafe { PG_M[g] })
+                // SAFETY: 同上
+                unsafe { FC_UPDATED += 1 }
+            }
+        }
+        c += 1
+    }
+}
+
+/// アプリのハンドル h のファイルを size に切り詰めた後：それより後ろのページをキャッシュから外し、境目のページの後ろをゼロにする
+pub fn fc_truncated(h: u64, size: u64) {
+    if !fc_active() { return }
+    let (id, _) = file_ident(h)
+    if id == 0 { return }
+    let mut c: usize = 0
+    while c < NFC {
+        // SAFETY: 同上
+        let (cid, ix, g) = unsafe { (FC_ID[c], FC_IX[c], FC_PG[c] as usize) }
+        let ps = ix * 4096
+        if cid == id {
+            if ps >= size { fc_detach(c) }
+            // SAFETY: 同上
+            else if ps + 4096 > size && scratch(unsafe { PG_M[g] }, 0) {
+                let mut o = size - ps
+                // SAFETY: SCRATCH は読み書き可でマップした 4 KiB
+                while o < 4096 { unsafe { *((SCRATCH + o) as *mut u8) = 0 }; o += 1 }
+                // SAFETY: 同上
+                inv.frame_unmap(unsafe { PG_M[g] })
+            }
+        }
+        c += 1
+    }
+}
+
+/// msync：[addr, addr+len) の MAP_SHARED のページのファイルを書き戻す。マップしていないページがあれば ENOMEM
+pub fn msync(addr: u64, len: u64) -> i64 {
+    if addr & 0xFFF != 0 { return -22 }
+    if bad_range(addr, len) { return -12 }
+    let mut last: u64 = 0
+    let mut va = addr
+    while va < addr + len {
+        match find(va) {
+            Some(i) => {
+                // SAFETY: 同上
+                let (shm, g) = unsafe { (PSHM[i], PPG[i] as usize) }
+                // SAFETY: 同上
+                let c = unsafe { PG_C[g] } as usize
+                if shm != 0 && c != 0 {
+                    // SAFETY: 同上
+                    let id = unsafe { FC_ID[c - 1] }
+                    if id != last { fc_flush_id(id); last = id }
+                }
+            }
+            None => return -12
+        }
+        va += 4096
+    }
+    0
 }

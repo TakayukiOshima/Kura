@@ -153,6 +153,16 @@ def mkinitrd(files):
     return bytes(out)
 
 
+def mmap_pattern():
+    """hello.c が MAP_SHARED のマップだけで書いたファイル（/data/mmap.txt）の中身"""
+    b = bytearray(ord("a") + i % 26 for i in range(9000))
+    b[0:12] = b"sHAred write"
+    b[100:110] = b"via-pwrite"
+    b[200] = ord("C")
+    b[5000] = ord("Z")
+    return bytes(b)
+
+
 def build_linux_test(name="hello"):
     """Linux 互換レイヤの試験用プログラム（libc なしの静的 x86-64 Linux 実行ファイル）"""
     out = os.path.join(BUILD, name + "-linux")
@@ -885,7 +895,7 @@ def disk_check():
         return cur
 
     expect = {"/linux.txt": b"written by a static Linux binary on Kura\n", "/ktest.bin": ktest_pattern(),
-              "/journal.txt": b"committed to the journal before the crash\n"}
+              "/journal.txt": b"committed to the journal before the crash\n", "/mmap.txt": mmap_pattern()}
     ok = True
     for p, want in expect.items():
         i = lookup(p)

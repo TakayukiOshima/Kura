@@ -354,6 +354,7 @@ extern "C" fn _start(info: u64) -> ! {
         let mut len: u64 = 4
         // Stat の MR4〜6（モード、uid、gid）
         let mut ext: [3]u64 = [0; 3]
+        let mut ident: u64 = 0
         // ハンドルを使う要求：そのハンドルの装置を選ぶ
         let hx = if label == kura_abi.FS_READDIR { r.mr(1) } else { r.mr(0) }
         if owned(hx, badge) && disk_h(hx) { kfs.select(h(hx).dev) }
@@ -406,6 +407,7 @@ extern "C" fn _start(info: u64) -> ! {
                     else {
                         let i = h(x).ino
                         ext = [kfs.imode(i), kfs.iuid(i), kfs.igid(i)]
+                        ident = (h(x).dev << 32) | i
                         [kura_abi.OK, kfs.isize(i), kfs.imtime(i), kfs.itype(i)]
                     }
                 }
@@ -555,6 +557,13 @@ extern "C" fn _start(info: u64) -> ! {
                     }
                 }
             }
+            kura_abi.FS_DUP => {
+                // 同じファイル・同じ権限の新しいハンドル（数は相手ごとの上限に含める）
+                let x = r.mr(0)
+                if !owned(x, badge) || h(x).kind != H_FILE { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    match new_handle(*h(x)) { Some(y) => [kura_abi.OK, y, 0, 0], None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0] }
+                }
+            }
             kura_abi.FS_FCHMOD | kura_abi.FS_FCHOWN => {
                 let x = r.mr(0)
                 if badge & kura_abi.FS_BADGE_WRITE == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
@@ -579,7 +588,8 @@ extern "C" fn _start(info: u64) -> ! {
             sys.crate_ipcbuf_set(4, ext[0])
             sys.crate_ipcbuf_set(5, ext[1])
             sys.crate_ipcbuf_set(6, ext[2])
-            len = 7
+            sys.crate_ipcbuf_set(7, ident)
+            len = 8
         }
         if out[0] == kura_abi.E_PERMISSION_DENIED && label == kura_abi.FS_WRITE { out[1] = 0 }
         r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)
