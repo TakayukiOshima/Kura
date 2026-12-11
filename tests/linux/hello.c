@@ -974,6 +974,8 @@ void _start_c(void) {
             if (nn != node0) { other = c; ocpu = cc; onode = nn; }
         }
         if (other < 0) {
+            u64 m1 = 1ul << cpu0;
+            SC(SYS_sched_setaffinity, 0, 8, &m1);
             SC(SYS_sched_setaffinity, 0, sizeof mask0, mask0);
             i64 q1 = SC(SYS_move_pages, 0, NPG, pages, 0, stv, 0);
             for (int i = 0; i < NPG; i++) {
@@ -997,8 +999,10 @@ void _start_c(void) {
             i32 s2 = stv[0];
             i64 q3 = SC(SYS_move_pages, 0, NPG, pages, 0, stv, 0);
             back1 = q2 == 0 && s2 == (i32)node0 && stv[0] == (i32)node0 && stv[1] == (i32)onode;
-            /* 元のコアへ戻る：ページも元のノードへ */
-            i64 rb = SC(SYS_sched_setaffinity, 0, sizeof mask0, mask0);
+            /* 元のコアへ戻る：ページも元のノードへ。その後で最初のマスクに戻す（今のコアがマスクにあるので動かない） */
+            u64 m1 = 1ul << cpu0;
+            i64 rb = SC(SYS_sched_setaffinity, 0, 8, &m1);
+            rb |= SC(SYS_sched_setaffinity, 0, sizeof mask0, mask0);
             u32 cc = 999, nn = 999;
             SC(SYS_getcpu, &cc, &nn, 0);
             i64 q4 = SC(SYS_move_pages, 0, NPG, pages, 0, stv, 0);

@@ -166,7 +166,7 @@ fn numa_info(info: &mut ServerInfo, p: &Server, b: &mut Builder, cn: u64, cbits:
     }
     info.node_ranges = nr
     k = 0
-    while k < 16 { info.node_untyped[k as usize] = 0; k += 1 }
+    while k < 16 { info.node_untyped[k as usize] = 0; info.node_untyped2[k as usize] = 0; k += 1 }
     if p.numa_mib == 0 || bt.numa_nodes < 2 { return }
     let bits = bits_for_mib(p.numa_mib)
     let mut nd: u64 = 0
@@ -191,11 +191,15 @@ fn numa_info(info: &mut ServerInfo, p: &Server, b: &mut Builder, cn: u64, cbits:
         // SAFETY: 同上
         let rs = unsafe { NODE_UT[x] }
         if rs != 0 {
+            // 子は親より小さくしか作れないので、半分の大きさの 2 つ（末尾のスロット 2^cbits - 1 - n と 2^cbits - 17 - n）にして渡す
             let s = b.take()
-            check(inv.retype(rs, kura_abi.OBJ_UNTYPED, bits, ROOT_CN, s, 1), "node untyped for a server")
+            check(inv.retype(rs, kura_abi.OBJ_UNTYPED, bits - 1, ROOT_CN, s, 2), "node untyped for a server")
+            b.take()
             let dst = (1u64 << cbits) - 1 - nd
             check(inv.move_cap(cn, dst, ROOT_CN, s), "move node untyped")
+            check(inv.move_cap(cn, dst - 16, ROOT_CN, s + 1), "move node untyped")
             info.node_untyped[nd as usize] = dst
+            info.node_untyped2[nd as usize] = dst - 16
             io.puts("root: NUMA: ")
             io.put_bytes(p.name)
             io.puts(" gets ")

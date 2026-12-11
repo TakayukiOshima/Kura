@@ -1413,6 +1413,7 @@ fn fork(t: u64, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> Res {
     q.status = 0
     q.vfork_parent = 0
     q.core = proc.p(me).core
+    q.cpus = proc.p(me).cpus
     // 子には保留中のシグナルと alarm を引き継がない
     q.pending = 0
     q.alarm_at = 0
@@ -2503,10 +2504,10 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
             if !mem.ok(a[1], 144, true) { -EFAULT } else { let mut z: u64 = 0; while z < 144 { mem.w64(a[1] + z, 0); z += 8 }; 0 }
         }
         204 => {
-            // sched_getaffinity：プロセスのスレッドはコア 1 つで動く（そのコアだけのマスク）
+            // sched_getaffinity：許されたコアのマスク（sched_setaffinity で決めたもの。最初はすべてのコア）
             match aff_proc(a[0]) {
                 None => -ESRCH
-                Some(pi) => if a[1] < 8 || !mem.ok(a[2], 8, true) { -EINVAL } else { mem.w64(a[2], 1u64 << proc.p(pi).core); 8 }
+                Some(pi) => if a[1] < 8 || !mem.ok(a[2], 8, true) { -EINVAL } else { mem.w64(a[2], proc.p(pi).cpus); 8 }
             }
         }
         203 => {
@@ -2524,6 +2525,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                     if cores < 64 { m &= (1u64 << cores) - 1 }
                     if m == 0 { -EINVAL }
                     else {
+                        proc.p(pi).cpus = m
                         let cur = proc.p(pi).core
                         if m & (1u64 << cur) == 0 {
                             let mut c: u64 = 0
@@ -2556,7 +2558,7 @@ pub fn handle(t: u64, nr: u64, a: [6]u64) -> Res {
                             let va = mem.r64(a[2] + j * 8)
                             let r = if a[3] == 0 { mem.page_node(va) } else {
                                 let nd = mem.r32(a[3] + j * 4) as u64
-                                if k.node_ut(nd) == 0 { -19 } else { mem.migrate_page(va, nd) }
+                                if k.node_ut(nd) == 0 { -19 } else { let r = mem.migrate_page(va, nd); if r == mem.MOVED { nd as i64 } else { r } }
                             }
                             mem.w32(a[4] + j * 4, r as i32 as u32)
                             j += 1

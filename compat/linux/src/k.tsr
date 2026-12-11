@@ -63,9 +63,14 @@ pub fn node_ut(node: u64) -> u64 {
 pub fn reserve_node_slots() {
     let mut n: u64 = 0
     while n < 16 {
-        let s = server.info().node_untyped[n as usize]
-        // SAFETY: 互換レイヤは単一スレッド
-        if s != 0 && s < NSLOTS { unsafe { USED[(s / 64) as usize] |= 1u64 << (s % 64) } }
+        let i = server.info()
+        let mut h = 0
+        while h < 2 {
+            let s = if h == 0 { i.node_untyped[n as usize] } else { i.node_untyped2[n as usize] }
+            // SAFETY: 互換レイヤは単一スレッド
+            if s != 0 && s < NSLOTS { unsafe { USED[(s / 64) as usize] |= 1u64 << (s % 64) } }
+            h += 1
+        }
         n += 1
     }
 }
@@ -77,6 +82,8 @@ pub fn frame_on(node: u64) -> u64 {
         let s = slot()
         if s == 0 { return 0 }
         if inv.retype(u, kura_abi.OBJ_FRAME, 12, CN, s, 1) == kura_abi.OK { return s }
+        let u2 = server.info().node_untyped2[node as usize]
+        if u2 != 0 && inv.retype(u2, kura_abi.OBJ_FRAME, 12, CN, s, 1) == kura_abi.OK { return s }
         // SAFETY: 同上
         unsafe { USED[(s / 64) as usize] &= !(1u64 << (s % 64)) }
     }

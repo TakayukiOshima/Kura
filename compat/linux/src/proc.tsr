@@ -29,6 +29,8 @@ pub struct Proc {
     pub vfork_parent: u64
     /// スレッドを動かすコア（sched_setaffinity で変わる。新しいページはこのコアの NUMA ノードから取る）
     pub core: u64
+    /// sched_setaffinity で許されたコア（最初はすべて。core は常にこの中）
+    pub cpus: u64
     // ---- 今のプロセスでないときに保存しておく状態 ----
     sa: [65]st.SigAct
     pub pending: u64
@@ -43,7 +45,7 @@ pub struct Proc {
 }
 
 static mut PROCS: [16]Proc = [Proc {
-    used: false, zombie: false, pid: 0, parent: 0, vs: 0, status: 0, vfork_parent: 0, core: 0,
+    used: false, zombie: false, pid: 0, parent: 0, vs: 0, status: 0, vfork_parent: 0, core: 0, cpus: 0,
     sa: [st.SigAct { handler: 0, flags: 0, mask: 0, restorer: 0 }; 65],
     pending: 0, alarm_at: 0, alarm_interval: 0, umask: 0, cwd: [0; 256], cwd_len: 0, brk_start: 0, brk: 0, mmap_next: 0
 }; 16]
@@ -68,6 +70,8 @@ pub fn init() {
     q.parent = 0
     q.vs = k.VS
     q.core = server.info().core
+    let n = server.info().cores
+    q.cpus = if n >= 64 { 0xFFFF_FFFF_FFFF_FFFF } else { (1u64 << n) - 1 }
     mem.set_node(k.node_of_core(q.core))
 }
 

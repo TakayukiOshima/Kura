@@ -99,11 +99,13 @@ pub struct ServerInfo {
     pub dev_msi_addr2: u64
     pub dev_msi_data2: u64
     /// NUMA：コア k のノード（core_node[k]）、物理メモリの範囲とそのノード（node_range の 3 つ組：先頭・終わり・ノード、
-    /// node_ranges 組）、ノード n のページの移動に使う Untyped（policy の numa_mib、このサーバの CNode のスロット。0 ならなし）
+    /// node_ranges 組）、ノード n のページの移動に使う Untyped（policy の numa_mib。半分ずつの 2 つ：
+    /// このサーバの CNode のスロット。0 ならなし）
     pub core_node: [64]u8
     pub node_ranges: u64
     pub node_range: [48]u64
     pub node_untyped: [16]u64
+    pub node_untyped2: [16]u64
 }
 /// PCI デバイスの BAR をマップする位置（BAR i は DEV_VA + i × 1 MiB）
 pub const DEV_VA: u64 = 0x0000_7FFC_0000_0000

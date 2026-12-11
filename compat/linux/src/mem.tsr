@@ -85,6 +85,8 @@ const SCRATCH: u64 = 0x0000_0009_0000_0000
 /// 使い回す Frame（マップしていない、内容は残っている）
 const NFREE: usize = 2048
 static mut FREE: [2048]u64 = [0; 2048]
+/// 使い回す Frame の NUMA ノード（取っておくときに 1 度だけ調べる）
+static mut FREE_N: [2048]u8 = [0; 2048]
 static mut NFREE_USED: usize = 0
 
 /// NUMA：新しいページを取るノード（今のプロセスのスレッドが動くコアのノード。proc が切り替える）
@@ -267,9 +269,10 @@ fn frame_node(nd: u64) -> u64 {
         while j > 0 {
             j -= 1
             let f = FREE[j]
-            if !one_node() && k.node_of_frame(f) != nd { continue }
+            if FREE_N[j] as u64 != nd { continue }
             NFREE_USED -= 1
             FREE[j] = FREE[NFREE_USED]
+            FREE_N[j] = FREE_N[NFREE_USED]
             if scratch(f, 0) {
                 zero_at(SCRATCH)
                 inv.frame_unmap(f)
@@ -288,6 +291,7 @@ fn release(f: u64) {
     unsafe {
         if NFREE_USED < NFREE {
             FREE[NFREE_USED] = f
+            FREE_N[NFREE_USED] = if one_node() { node() } else { k.node_of_frame(f) } as u8
             NFREE_USED += 1
             return
         }
@@ -789,7 +793,7 @@ pub fn page_node(va: u64) -> i64 {
     }
 }
 
-/// 今のプロセスの va のページをノード nd へ移す（新しい Frame に写して差し替える）。戻り値は移した後のノード、
+/// 今のプロセスの va のページをノード nd へ移す（新しい Frame に写して差し替える）。戻り値は移したなら MOVED、もとから nd にあれば nd、
 /// ページがなければ -ENOENT、他のプロセス・ページキャッシュ・MAP_SHARED と共有しているページは -EACCES（Linux の
 /// move_pages で MPOL_MF_MOVE_ALL なしの共有ページと同じ）、メモリ不足は -ENOMEM
 pub fn migrate_page(va: u64, nd: u64) -> i64 {
@@ -798,8 +802,7 @@ pub fn migrate_page(va: u64, nd: u64) -> i64 {
     let (s, prot, g, cow, shm) = unsafe { (PSLOT[i], PPROT[i] as u64, PPG[i] as u64, PCOW[i], PSHM[i]) }
     // SAFETY: 同上
     let (m, refs, c) = unsafe { (PG_M[g as usize], PG_REF[g as usize], PG_C[g as usize]) }
-    let cur = k.node_of_frame(m)
-    if cur == nd { return nd as i64 }
+    if k.node_of_frame(m) == nd { return nd as i64 }
     if refs != 1 || c != 0 || shm != 0 { return -13 }
     win_reset()
     let f = copy_of(g, va, nd)
@@ -815,8 +818,10 @@ pub fn migrate_page(va: u64, nd: u64) -> i64 {
         MIGRATED += 1
     }
     if map_page(f, va & !0xFFF, if cow { ro_perm(prot) } else { perm_of(prot) }) != kura_abi.OK { return -12 }
-    k.node_of_frame(f) as i64
+    MOVED
 }
+/// migrate_page：移した
+pub const MOVED: i64 = 1 << 32
 
 /// 今のプロセスのページのうち、ノード nd にない私的なページをすべて nd へ移す。戻り値は（移した数、共有のため残した数）
 pub fn migrate_all(nd: u64) -> (u64, u64) {
@@ -826,12 +831,8 @@ pub fn migrate_all(nd: u64) -> (u64, u64) {
     while i < NP {
         match mine(i) {
             Some(va) => {
-                // SAFETY: 互換レイヤは単一スレッド
-                let m = unsafe { PG_M[PPG[i] as usize] }
-                if k.node_of_frame(m) != nd {
-                    let r = migrate_page(va, nd)
-                    if r == nd as i64 { moved += 1 } else { kept += 1 }
-                }
+                let r = migrate_page(va, nd)
+                if r == MOVED { moved += 1 } else if r != nd as i64 { kept += 1 }
             }
             None => {}
         }
