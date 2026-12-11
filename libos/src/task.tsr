@@ -16,7 +16,8 @@
 //! 待つタスクがなければ、待つタスクが現れるまで残る。
 //!
 //! Tsurugi の言語の `async`・`await`（コンパイラによる状態機械への変換）は Tsurugi v0.1 が未対応（E2019）なので、
-//! 状態機械は手で書く。
+//! 状態機械は手で書く。実行器はタスクの型 T について総称的で（`dyn` を使わない）、種類の違うタスクを混ぜるときは
+//! それらを列挙型にまとめて `Task` を実装する（ヒープなしで大きさが決まり、vtable も要らない）。
 
 pub const MAX_TASKS: usize = 64
 
@@ -166,9 +167,9 @@ impl['b] Cx['b] {
     }
 }
 
-/// 実行器。'a はタスクの値を貸している期間
-pub struct Exec['a] {
-    tasks: [64]Option[&'a mut dyn Task]
+/// 実行器。'a はタスクの値を貸している期間、T はタスクの型
+pub struct Exec['a, T: Task] {
+    tasks: [64]Option[&'a mut T]
     state: [64]u8
     parent: [64]u64
     results: [64]u64
@@ -185,10 +186,10 @@ pub struct Exec['a] {
     pub blocks: u64
 }
 
-impl['a] Exec['a] {
-    pub fn new() -> Exec['a] {
+impl['a, T: Task] Exec['a, T] {
+    pub fn new() -> Exec['a, T] {
         Exec {
-            // Option[&mut dyn Task] は Copy でないので [None; 64] とは書けない
+            // Option[&mut T] は Copy でないので [None; 64] とは書けない
             tasks: [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None],
             state: [0; 64], parent: [NO_PARENT; 64], results: [0; 64],
             wait_mask: [0; 64], deadline: [0; 64], join_mask: [0; 64],
@@ -197,7 +198,7 @@ impl['a] Exec['a] {
     }
 
     /// タスクを加える（parent が None なら根）。満杯、または親が終わっている・ないときは None
-    pub fn spawn(&mut self, parent: Option[usize], t: &'a mut dyn Task) -> Option[usize] {
+    pub fn spawn(&mut self, parent: Option[usize], t: &'a mut T) -> Option[usize] {
         if self.n >= MAX_TASKS { return None }
         let p = match parent {
             Some(p) => {
@@ -322,7 +323,7 @@ impl['a] Exec['a] {
     }
 
     /// すべてのタスクが終わるまで進める。true：すべて終わった。false：起こすもののないタスクが残った（行き詰まり）
-    pub fn run(&mut self, b: &mut dyn Backend) -> bool {
+    pub fn run[B: Backend](&mut self, b: &mut B) -> bool {
         loop {
             let now = b.now()
             let mut i: usize = 0
@@ -387,29 +388,75 @@ impl Backend for Fake {
 
 fn fake() -> Fake { Fake { t: 0, ev_t: [0; 8], ev_bits: [0; 8], nev: 0, k: 0 } }
 
-/// 時刻 until まで眠り、起きた時刻を返す
-struct Sleeper { until: u64, cancelled: u64 }
-impl Task for Sleeper {
-    fn poll(&mut self, cx: &mut Cx) -> Poll {
-        if cx.sleep_until(self.until) { Poll.Ready(cx.now) } else { Poll.Pending }
-    }
-    fn cancel(&mut self) { self.cancelled += 1 }
+
+/// 試験用のタスク（種類の違うタスクを 1 つの列挙型にまとめる）
+enum T {
+    /// 時刻 until まで眠り、起きた時刻を返す
+    Sleep(u64)
+    /// ビット mask を待ち、受け取った時刻を返す
+    Wait(u64)
+    /// 子 0・子 1 を待ち、値の合計を返す
+    JoinAll
+    /// すぐに 7 を返す
+    Quick
+    /// タスク t を join し、値が見えた時刻を返す
+    Watch(usize)
+    /// 子 0 が終わったら子 1 を取り消し、子をすべて待つ（子 1 が取り消されていれば 1）
+    Canceller
+    /// タスク t の取消しを求めて、すぐ 0 を返す
+    BadCancel(usize)
+    /// 取り消された（cancel が呼ばれた回数）
+    Gone(u64)
 }
 
-/// ビット mask を待ち、受け取った時刻を返す
-struct Waiter { mask: u64, got: u64, cancelled: u64 }
-impl Task for Waiter {
+impl Task for T {
     fn poll(&mut self, cx: &mut Cx) -> Poll {
-        let g = cx.wait(self.mask)
-        if g != 0 { self.got = g; Poll.Ready(cx.now) } else { Poll.Pending }
+        match self {
+            T.Sleep(until) => if cx.sleep_until(*until) { Poll.Ready(cx.now) } else { Poll.Pending }
+            T.Wait(mask) => if cx.wait(*mask) != 0 { Poll.Ready(cx.now) } else { Poll.Pending }
+            T.JoinAll => {
+                let c0 = cx.child(0).unwrap()
+                let c1 = cx.child(1).unwrap()
+                let a = cx.join(c0)
+                let b = cx.join(c1)
+                match (a, b) {
+                    (Some(x), Some(y)) => Poll.Ready(x + y)
+                    _ => Poll.Pending
+                }
+            }
+            T.Quick => Poll.Ready(7)
+            T.Watch(t) => match cx.join(*t) {
+                Some(_) => Poll.Ready(cx.now)
+                None => Poll.Pending
+            }
+            T.Canceller => {
+                let c0 = cx.child(0).unwrap()
+                let c1 = cx.child(1).unwrap()
+                if cx.join(c0).is_none() { return Poll.Pending }
+                cx.cancel(c1)
+                if cx.join_children() { Poll.Ready(if cx.is_cancelled(c1) { 1 } else { 2 }) } else { Poll.Pending }
+            }
+            T.BadCancel(t) => {
+                cx.cancel(*t)
+                Poll.Ready(0)
+            }
+            T.Gone(_) => Poll.Ready(0)
+        }
     }
-    fn cancel(&mut self) { self.cancelled += 1 }
+    fn cancel(&mut self) {
+        let n = match self { T.Gone(k) => *k + 1, _ => 1 }
+        *self = T.Gone(n)
+    }
+}
+
+fn gone(t: &T) -> u64 {
+    match t { T.Gone(k) => *k, _ => 0 }
 }
 
 @test
 fn timers_wake_in_deadline_order_and_block_between() {
-    let mut a = Sleeper { until: 30, cancelled: 0 }
-    let mut b = Sleeper { until: 10, cancelled: 0 }
+    let mut a = T.Sleep(30)
+    let mut b = T.Sleep(10)
     let mut be = fake()
     let mut e = Exec.new()
     let ia = e.spawn(None, &mut a).unwrap()
@@ -424,9 +471,9 @@ fn timers_wake_in_deadline_order_and_block_between() {
 
 @test
 fn notification_bits_go_to_one_waiter_and_are_kept_until_waited() {
-    let mut w1 = Waiter { mask: 1, got: 0, cancelled: 0 }
-    let mut w2 = Waiter { mask: 2, got: 0, cancelled: 0 }
-    let mut w3 = Waiter { mask: 2, got: 0, cancelled: 0 }
+    let mut w1 = T.Wait(1)
+    let mut w2 = T.Wait(2)
+    let mut w3 = T.Wait(2)
     let mut be = fake()
     be.ev_t[0] = 5
     be.ev_bits[0] = 2
@@ -444,26 +491,11 @@ fn notification_bits_go_to_one_waiter_and_are_kept_until_waited() {
     assert(e.result(i3) == Some(7))
 }
 
-/// 子を 2 つ（k 番目の子）待ち、その値の合計を返す
-struct JoinAll { sum: u64 }
-impl Task for JoinAll {
-    fn poll(&mut self, cx: &mut Cx) -> Poll {
-        let c0 = cx.child(0).unwrap()
-        let c1 = cx.child(1).unwrap()
-        let a = cx.join(c0)
-        let b = cx.join(c1)
-        match (a, b) {
-            (Some(x), Some(y)) => { self.sum = x + y; Poll.Ready(x + y) }
-            _ => Poll.Pending
-        }
-    }
-}
-
 @test
 fn join_waits_for_children() {
-    let mut p = JoinAll { sum: 0 }
-    let mut c0 = Sleeper { until: 20, cancelled: 0 }
-    let mut c1 = Sleeper { until: 40, cancelled: 0 }
+    let mut p = T.JoinAll
+    let mut c0 = T.Sleep(20)
+    let mut c1 = T.Sleep(40)
     let mut be = fake()
     let mut e = Exec.new()
     let ip = e.spawn(None, &mut p).unwrap()
@@ -473,110 +505,65 @@ fn join_waits_for_children() {
     assert(e.result(ip) == Some(60))
 }
 
-/// すぐに Ready を返す親
-struct Quick {}
-impl Task for Quick {
-    fn poll(&mut self, cx: &mut Cx) -> Poll { Poll.Ready(7) }
-}
-
-/// タスク t を join し、値が見えた時刻を返す
-struct Watch { t: usize }
-impl Task for Watch {
-    fn poll(&mut self, cx: &mut Cx) -> Poll {
-        match cx.join(self.t) {
-            Some(_) => Poll.Ready(cx.now)
-            None => Poll.Pending
-        }
-    }
-}
-
 @test
 fn parent_finishes_only_after_its_children() {
-    let mut p = Quick {}
-    let mut c = Sleeper { until: 25, cancelled: 0 }
-    let mut w = Watch { t: 0 }
+    let mut p = T.Quick
+    let mut c = T.Sleep(25)
+    let mut w = T.Watch(0)
     let mut be = fake()
     let mut e = Exec.new()
     let ip = e.spawn(None, &mut p).unwrap()
     e.spawn(Some(ip), &mut c).unwrap()
-    e.spawn(None, &mut w).unwrap()
+    let iw = e.spawn(None, &mut w).unwrap()
     assert(e.run(&mut be))
-    // 親は時刻 0 で Ready を返すが、終わるのは子が終わる 25
-    assert(e.result(2) == Some(25))
+    // 親は時刻 0 で Ready を返すが、終わったことになるのは子が終わる 25
+    assert(e.result(iw) == Some(25))
     assert(e.result(ip) == Some(7))
-}
-
-/// 子 0（期限つき）が終わったら子 1 を取り消す
-struct Canceller {}
-impl Task for Canceller {
-    fn poll(&mut self, cx: &mut Cx) -> Poll {
-        let c0 = cx.child(0).unwrap()
-        let c1 = cx.child(1).unwrap()
-        match cx.join(c0) {
-            Some(_) => {
-                cx.cancel(c1)
-                if cx.join_children() { Poll.Ready(if cx.is_cancelled(c1) { 1 } else { 2 }) } else { Poll.Pending }
-            }
-            None => Poll.Pending
-        }
-    }
 }
 
 @test
 fn cancel_takes_the_whole_subtree_and_calls_hooks() {
-    let mut p = Canceller {}
-    let mut c0 = Sleeper { until: 10, cancelled: 0 }
-    let mut c1 = Waiter { mask: 4, got: 0, cancelled: 0 }
-    let mut g = Sleeper { until: 1000, cancelled: 0 }
+    let mut p = T.Canceller
+    let mut c0 = T.Sleep(10)
+    let mut c1 = T.Wait(4)
+    let mut g = T.Sleep(1000)
     let mut be = fake()
-    let ip: usize
-    let ic1: usize
-    let ig: usize
     let blocks: u64
     {
         let mut e = Exec.new()
-        ip = e.spawn(None, &mut p).unwrap()
+        let ip = e.spawn(None, &mut p).unwrap()
         e.spawn(Some(ip), &mut c0).unwrap()
-        ic1 = e.spawn(Some(ip), &mut c1).unwrap()
-        ig = e.spawn(Some(ic1), &mut g).unwrap()
+        let ic1 = e.spawn(Some(ip), &mut c1).unwrap()
+        let ig = e.spawn(Some(ic1), &mut g).unwrap()
         assert(e.run(&mut be))
         assert(e.is_cancelled(ic1))
         assert(e.is_cancelled(ig))
         assert(e.result(ic1) == None)
-        // 取り消しは親の次の poll の中で起きる（子の取消しを見て 1 を返すのはもう 1 回後）
         assert(e.result(ip) == Some(1))
         blocks = e.blocks
     }
-    assert(c1.cancelled == 1)
-    assert(g.cancelled == 1)
-    assert(c0.cancelled == 0)
+    // 取り消された 2 つは cancel が 1 回ずつ呼ばれ、終わった c0 は呼ばれない
+    assert(gone(&c1) == 1)
+    assert(gone(&g) == 1)
+    assert(gone(&c0) == 0)
     // 孫の 1000 まで待たずに終わる（眠ったのは 10 までの 1 回だけ）
     assert(blocks == 1)
     assert(be.t == 10)
 }
 
-/// タスク t の取消しを求めて、すぐ終わる
-struct BadCancel { t: usize }
-impl Task for BadCancel {
-    fn poll(&mut self, cx: &mut Cx) -> Poll {
-        cx.cancel(self.t)
-        Poll.Ready(0)
-    }
-}
-
 @test
 fn cannot_cancel_a_task_that_is_not_a_descendant() {
-    let mut other = Sleeper { until: 50, cancelled: 0 }
-    let mut sib = Sleeper { until: 30, cancelled: 0 }
-    let mut bad_root = BadCancel { t: 0 }
-    let mut bad_self = BadCancel { t: 2 }
+    let mut other = T.Sleep(50)
+    let mut sib = T.Sleep(30)
+    let mut bad_root = T.BadCancel(0)
+    let mut bad_cousin = T.BadCancel(2)
     let mut be = fake()
     let mut e = Exec.new()
     let io = e.spawn(None, &mut other).unwrap()
     let ir = e.spawn(None, &mut bad_root).unwrap()
-    // 根の 0 も、別の木の 2（bad_self から見て従兄弟）も、子孫でないので取り消せない
+    // 根の 0 も、別の木の 2（bad_cousin から見て従兄弟）も、子孫でないので取り消せない
     e.spawn(Some(ir), &mut sib).unwrap()
-    e.spawn(Some(io), &mut bad_self).unwrap()
+    e.spawn(Some(io), &mut bad_cousin).unwrap()
     assert(e.run(&mut be))
     assert(e.result(io) == Some(50))
     assert(!e.is_cancelled(io))
@@ -586,8 +573,8 @@ fn cannot_cancel_a_task_that_is_not_a_descendant() {
 
 @test
 fn stuck_tasks_are_reported_and_spawn_limits_hold() {
-    let mut w = Waiter { mask: 0, got: 0, cancelled: 0 }
-    let mut q = Quick {}
+    let mut w = T.Wait(0)
+    let mut q = T.Quick
     let mut be = fake()
     let mut e = Exec.new()
     let iq = e.spawn(None, &mut q).unwrap()
@@ -595,7 +582,7 @@ fn stuck_tasks_are_reported_and_spawn_limits_hold() {
     // 何も待たずに Pending を返し続けるタスクは起こせない
     assert(!e.run(&mut be))
     assert(e.result(iq) == Some(7))
-    // 存在しない親・終わった親の下には作れない
-    let mut q2 = Quick {}
+    // 終わった親の下には作れない
+    let mut q2 = T.Quick
     assert(e.spawn(Some(iq), &mut q2).is_none())
 }

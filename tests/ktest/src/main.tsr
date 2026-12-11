@@ -428,48 +428,52 @@ fn clock_tests() {
 
 // ---------------- LR-08：非同期ランタイム（kura_libos.task） ----------------
 
-/// 時刻 until まで眠り、起きた時刻を返す（取り消されたら回数を数える）
-struct ASleep { until: u64, cancelled: u64 }
-impl Task for ASleep {
-    fn poll(&mut self, cx: &mut Cx) -> Poll {
-        if cx.sleep_until(self.until) { Poll.Ready(cx.now) } else { Poll.Pending }
-    }
-    fn cancel(&mut self) { self.cancelled += 1 }
+/// LR-08 の試験のタスク（種類の違うタスクを 1 つの列挙型にまとめる。実行器は dyn を使わない）
+enum ATask {
+    /// 時刻まで眠り、起きた時刻を返す
+    Sleep(u64)
+    /// Notification のビットを待ち、受け取った時刻を返す
+    Wait(u64)
+    /// (t1, cap1, t2, cap2, 段階)：t1 に cap1、t2 に cap2 で Notification を送る（badge がビットになる）
+    Prod(u64, u64, u64, u64, u64)
+    /// 子 0（期限つき）が終わったら子 4（永久に待つ、孫つき）を取り消し、すべての子を待つ
+    Parent
+    /// 取り消された（cancel が呼ばれた回数）
+    Gone(u64)
 }
 
-/// Notification のビット mask を待ち、受け取った時刻を返す
-struct AWait { mask: u64, cancelled: u64 }
-impl Task for AWait {
+impl Task for ATask {
     fn poll(&mut self, cx: &mut Cx) -> Poll {
-        if cx.wait(self.mask) != 0 { Poll.Ready(cx.now) } else { Poll.Pending }
-    }
-    fn cancel(&mut self) { self.cancelled += 1 }
-}
-
-/// t1 に cap1、t2 に cap2 で Notification を送る（badge がビットになる）
-struct AProd { t1: u64, cap1: u64, t2: u64, cap2: u64, step: u64 }
-impl Task for AProd {
-    fn poll(&mut self, cx: &mut Cx) -> Poll {
-        if self.step == 0 {
-            if !cx.sleep_until(self.t1) { return Poll.Pending }
-            sys.signal(self.cap1);
-            self.step = 1
+        match self {
+            ATask.Sleep(until) => if cx.sleep_until(*until) { Poll.Ready(cx.now) } else { Poll.Pending }
+            ATask.Wait(mask) => if cx.wait(*mask) != 0 { Poll.Ready(cx.now) } else { Poll.Pending }
+            ATask.Prod(t1, cap1, t2, cap2, step) => {
+                if *step == 0 {
+                    if !cx.sleep_until(*t1) { return Poll.Pending }
+                    sys.signal(*cap1);
+                    *step = 1
+                }
+                if !cx.sleep_until(*t2) { return Poll.Pending }
+                sys.signal(*cap2);
+                Poll.Ready(cx.now)
+            }
+            ATask.Parent => {
+                let first = cx.child(0).unwrap()
+                let forever = cx.child(4).unwrap()
+                if cx.join(first).is_some() { cx.cancel(forever) }
+                if cx.join_children() { Poll.Ready(1) } else { Poll.Pending }
+            }
+            ATask.Gone(_) => Poll.Ready(0)
         }
-        if !cx.sleep_until(self.t2) { return Poll.Pending }
-        sys.signal(self.cap2);
-        Poll.Ready(cx.now)
+    }
+    fn cancel(&mut self) {
+        let n = match self { ATask.Gone(k) => *k + 1, _ => 1 }
+        *self = ATask.Gone(n)
     }
 }
 
-/// 親：子 0（期限つき）が終わったら子 4（永久に待つ、孫つき）を取り消し、すべての子を待つ
-struct AParent {}
-impl Task for AParent {
-    fn poll(&mut self, cx: &mut Cx) -> Poll {
-        let first = cx.child(0).unwrap()
-        let forever = cx.child(4).unwrap()
-        if cx.join(first).is_some() { cx.cancel(forever) }
-        if cx.join_children() { Poll.Ready(1) } else { Poll.Pending }
-    }
+fn gone(t: &ATask) -> u64 {
+    match t { ATask.Gone(k) => *k, _ => 0 }
 }
 
 fn async_tests() {
@@ -480,13 +484,13 @@ fn async_tests() {
     inv.mint(CN, n2, CN, n, kura_abi.R_WRITE, 2)
     let ms: u64 = 1_000_000
     let t0 = sys.time_ns()
-    let mut parent = AParent {}
-    let mut s1 = ASleep { until: t0 + 60 * ms, cancelled: 0 }
-    let mut prod = AProd { t1: t0 + 20 * ms, cap1: n1, t2: t0 + 40 * ms, cap2: n2, step: 0 }
-    let mut w1 = AWait { mask: 1, cancelled: 0 }
-    let mut w2 = AWait { mask: 2, cancelled: 0 }
-    let mut forever = AWait { mask: 4, cancelled: 0 }
-    let mut grand = ASleep { until: t0 + 10_000 * ms, cancelled: 0 }
+    let mut parent = ATask.Parent
+    let mut s1 = ATask.Sleep(t0 + 60 * ms)
+    let mut prod = ATask.Prod(t0 + 20 * ms, n1, t0 + 40 * ms, n2, 0)
+    let mut w1 = ATask.Wait(1)
+    let mut w2 = ATask.Wait(2)
+    let mut forever = ATask.Wait(4)
+    let mut grand = ATask.Sleep(t0 + 10_000 * ms)
     let mut be = NtfnBackend { ntfn: n }
     let ok: bool
     let r1: u64
@@ -529,7 +533,7 @@ fn async_tests() {
     io.dec(polls)
     io.puts(" polls\n")
     result("LR-08", ok && rp && canc && r1 >= t0 + 20 * ms && r2 >= t0 + 40 * ms && r2 > r1 && rs >= t0 + 60 * ms
-        && forever.cancelled == 1 && grand.cancelled == 1 && dt < 2_000 * ms && polls <= 40,
+        && gone(&forever) == 1 && gone(&grand) == 1 && dt < 2_000 * ms && polls <= 40,
         "async runtime: tasks wait on Notification bits and timers in the kernel, join children, cancel a subtree (structured concurrency)")
 }
 
