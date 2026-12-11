@@ -2686,7 +2686,7 @@ def main():
         ok = ("KTEST: ALL PASSED" in out and "DISK-CHECK: PASS" in dc and "HOST-HTTP: PASS" in out
               and "vblk: using the alternative driver nvme.elf" in out and "nvme: NVMe" in out and "controller ready" in out
               and "vnet: using the alternative driver e1000e.elf" in out and "e1000e: 82574L ready" in out
-              and "KTEST: CON-1 PASS" in out)
+              and "KTEST: CON-1 PASS" in out and "KTEST: N-18 PASS" in out and "e1000e: RSS on: 2 receive queues" in out)
         print("\nkura: alternative drivers (NVMe, e1000e)", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-iommu":
