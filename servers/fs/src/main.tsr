@@ -351,10 +351,12 @@ extern "C" fn _start(info: u64) -> ! {
     loop {
         let badge = r.badge()
         let label = r.label()
+        kfs.set_client(badge)
         let mut len: u64 = 4
         // Stat の MR4〜6（モード、uid、gid）
         let mut ext: [3]u64 = [0; 3]
         let mut ident: u64 = 0
+        let mut nlink: u64 = 1
         // ハンドルを使う要求：そのハンドルの装置を選ぶ
         let hx = if label == kura_abi.FS_READDIR { r.mr(1) } else { r.mr(0) }
         if owned(hx, badge) && disk_h(hx) { kfs.select(h(hx).dev) }
@@ -408,6 +410,7 @@ extern "C" fn _start(info: u64) -> ! {
                         let i = h(x).ino
                         ext = [kfs.imode(i), kfs.iuid(i), kfs.igid(i)]
                         ident = (h(x).dev << 32) | i
+                        nlink = kfs.inlink(i)
                         [kura_abi.OK, kfs.isize(i), kfs.imtime(i), kfs.itype(i)]
                     }
                 }
@@ -503,6 +506,21 @@ extern "C" fn _start(info: u64) -> ! {
                     [re, 0, 0, 0]
                 }
             }
+            kura_abi.FS_LINK => {
+                let n1 = r.mr(0)
+                let n2 = r.mr(1)
+                let mut a: [256]u8 = [0; 256]
+                let mut b: [256]u8 = [0; 256]
+                // 元の最後の名前は辿らない（Linux の link と同じ）
+                let (e1, ar1, s1, k1) = resolve(badge, 0, n1, true, true, &mut a)
+                let (e2, ar2, s2, k2) = resolve(badge, n1, n2, true, true, &mut b)
+                if e1 != kura_abi.OK { [e1, 0, 0, 0] } else if e2 != kura_abi.OK { [e2, 0, 0, 0] }
+                else if !plain_area(ar1) || !plain_area(ar2) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                else if ar1 != ar2 { [kura_abi.E_ALIGNMENT, 0, 0, 0] } else {
+                    kfs.select(area_dev(ar1))
+                    [kfs.link(&a[s1..k1], &b[s2..k2]), 0, 0, 0]
+                }
+            }
             kura_abi.FS_FSYNC => {
                 let x = r.mr(0)
                 if !owned(x, badge) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
@@ -550,7 +568,8 @@ extern "C" fn _start(info: u64) -> ! {
                 // 公開ディレクトリそのもの（/data・/tmp）は変えられない
                 if e != kura_abi.OK { [e, 0, 0, 0] } else if !plain_area(area) || k == s { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
                     let (we, ino) = kfs.walk(&norm[s..k])
-                    if ino == 0 { [we, 0, 0, 0] } else {
+                    if ino == 0 { [we, 0, 0, 0] }
+                    else if !(if label == kura_abi.FS_CHMOD { kfs.may_chmod(ino) } else { kfs.may_chown(ino, r.mr(1), r.mr(2)) }) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
                         if label == kura_abi.FS_CHMOD { kfs.set_mode(ino, r.mr(1)) } else { kfs.set_owner(ino, r.mr(1), r.mr(2)) }
                         kfs.sync();
                         [kura_abi.OK, 0, 0, 0]
@@ -569,7 +588,8 @@ extern "C" fn _start(info: u64) -> ! {
                 if badge & kura_abi.FS_BADGE_WRITE == 0 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
                 else if !owned(x, badge) || !disk_h(x) { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
                 // 監査ログの領域と、公開ディレクトリそのもの（ルートの inode）は変えられない
-                else if h(x).append || h(x).ino == kfs.ROOT { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                else if h(x).append || h(x).ino == kfs.ROOT { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
+                else if !(if label == kura_abi.FS_FCHMOD { kfs.may_chmod(h(x).ino) } else { kfs.may_chown(h(x).ino, r.mr(1), r.mr(2)) }) { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
                     if label == kura_abi.FS_FCHMOD { kfs.set_mode(h(x).ino, r.mr(1)) } else { kfs.set_owner(h(x).ino, r.mr(1), r.mr(2)) }
                     kfs.sync();
                     [kura_abi.OK, 0, 0, 0]
@@ -589,7 +609,8 @@ extern "C" fn _start(info: u64) -> ! {
             sys.crate_ipcbuf_set(5, ext[1])
             sys.crate_ipcbuf_set(6, ext[2])
             sys.crate_ipcbuf_set(7, ident)
-            len = 8
+            sys.crate_ipcbuf_set(8, nlink)
+            len = 9
         }
         if out[0] == kura_abi.E_PERMISSION_DENIED && label == kura_abi.FS_WRITE { out[1] = 0 }
         r = sys.reply_recv(server.S_SERVICE, server.S_REPLY, 0, len, out)

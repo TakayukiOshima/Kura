@@ -57,6 +57,10 @@ const CAP_ATTEST: u64 = server.S_POLICY_CAPS + 20
 const CAP_DRVDEP: u64 = server.S_POLICY_CAPS + 21
 /// virtio-console ドライバ（servers/vcon、FR-22）
 const CAP_VCON: u64 = server.S_POLICY_CAPS + 22
+/// /data と /tmp の利用者（FS_BADGE_USER、F-11）：uid 2001・gid 2000、uid 2002・gid 2000、uid 2003・gid 3000
+const CAP_FS_U1: u64 = server.S_POLICY_CAPS + 23
+const CAP_FS_U2: u64 = server.S_POLICY_CAPS + 24
+const CAP_FS_U3: u64 = server.S_POLICY_CAPS + 25
 /// root task から見たブロックサーバの番号（policy.toml の順）
 const BLK_ID: u64 = 7
 /// ホスト（QEMU のユーザネットワークでは 10.0.2.2）で tools/kura.py が動かすエコーサーバ
@@ -1426,6 +1430,12 @@ fn fsd(cap: u64, label: u64, path: &str, mr1: u64) -> sys.Regs {
     sys.call(cap, label, sys.words_for(n), [n, mr1, 0, 0])
 }
 
+/// パスを取る要求（MR1〜MR3 付き）
+fn fs_path_mrs(cap: u64, label: u64, path: &str, mr1: u64, mr2: u64, mr3: u64) -> sys.Regs {
+    let n = sys.put_bytes(path.as_bytes())
+    sys.call(cap, label, sys.words_for(n), [n, mr1, mr2, mr3])
+}
+
 /// ファイルに pattern(pos) を total バイト書く（1 回 900 バイト）。書けた数
 fn fs_fill(h: u64, total: u64, mul: u64) -> u64 { fs_fill_at(h, 0, total, mul) }
 
@@ -1598,6 +1608,106 @@ fn fs_pstat(cap: u64, path: &str, flags: u64) -> (u64, u64, u64, u64, u64) {
     let v = (r.mr(0), r.mr(3), r.mr(4), r.mr(5), r.mr(6))
     sys.call(cap, kura_abi.FS_CLOSE, 1, [o.mr(1), 0, 0, 0]);
     v
+}
+
+/// パスの Stat：（エラー、リンク数、ファイルの識別子）
+fn fs_nlink(cap: u64, path: &str) -> (u64, u64, u64) {
+    let o = fsd(cap, kura_abi.FS_OPEN, path, kura_abi.FS_O_PATH | kura_abi.FS_O_NOFOLLOW)
+    if o.mr(0) != kura_abi.OK { return (o.mr(0), 0, 0) }
+    let r = sys.call(cap, kura_abi.FS_STAT, 1, [o.mr(1), 0, 0, 0])
+    let v = (r.mr(0), if r.len() >= 9 { r.mr(8) } else { 0 }, if r.len() >= 8 { r.mr(7) } else { 0 })
+    sys.call(cap, kura_abi.FS_CLOSE, 1, [o.mr(1), 0, 0, 0]);
+    v
+}
+
+fn fs_chown(cap: u64, path: &str, uid: u64, gid: u64) -> u64 {
+    let n = sys.put_bytes(path.as_bytes())
+    sys.call(cap, kura_abi.FS_CHOWN, sys.words_for(n), [n, uid, gid, 0]).mr(0)
+}
+
+/// 利用者の区別（F-11）とハードリンク（F-12）の試験（KuraFS）
+fn fs_users() {
+    let (a, b, c, sysc) = (CAP_FS_U1, CAP_FS_U2, CAP_FS_U3, CAP_FS_DATA)
+    // F-11：利用者（badge の uid・gid）。所有者・グループ・その他の欄、作ったものの所有者は常に作った利用者、モードを変えられるのは
+    // 所有者だけ、所有者は自分の uid・gid へだけ、sticky の /tmp の中は持ち主しか消せない・改名できない、利用者でない相手は以前どおり
+    fsd(sysc, kura_abi.FS_UNLINK, "/tmp/uf", 0);
+    let a1 = fs_put(a, "/tmp/uf", "user a")
+    let a2 = fsd(a, kura_abi.FS_CHMOD, "/tmp/uf", 0o640).mr(0)
+    let (_, _, um, uu, ug) = fs_pstat(a, "/tmp/uf", 0)
+    let gp = fs_path_mrs(a, kura_abi.FS_OPEN, "/tmp/ug", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE, kura_abi.FS_MODE_GIVEN | 0o600, 7 | 8 << 32)
+    if gp.mr(0) == kura_abi.OK { sys.call(a, kura_abi.FS_CLOSE, 1, [gp.mr(1), 0, 0, 0]); }
+    let (_, _, gm, gu, gg) = fs_pstat(a, "/tmp/ug", 0)
+    let br = fs_read_is(b, "/tmp/uf", "user a")
+    let bw = fsd(b, kura_abi.FS_OPEN, "/tmp/uf", kura_abi.FS_O_WRITE).mr(0)
+    let cr = fsd(c, kura_abi.FS_OPEN, "/tmp/uf", 0).mr(0)
+    let bm = fsd(b, kura_abi.FS_CHMOD, "/tmp/uf", 0o666).mr(0)
+    let co = fs_chown(c, "/tmp/uf", kura_abi.FS_ID_KEEP, 3000)
+    let au = fs_chown(a, "/tmp/uf", 2002, kura_abi.FS_ID_KEEP)
+    let ag = fs_chown(a, "/tmp/uf", kura_abi.FS_ID_KEEP, 3000)
+    let ak = fs_chown(a, "/tmp/uf", 2001, 2000)
+    let a3 = fsd(a, kura_abi.FS_CHMOD, "/tmp/uf", 0o666).mr(0)
+    let cw = fs_put(c, "/tmp/uf", "user c")
+    let ar = fs_read_is(a, "/tmp/uf", "user c")
+    let cu = fsd(c, kura_abi.FS_UNLINK, "/tmp/uf", 0).mr(0)
+    let cn = fs_two(c, kura_abi.FS_RENAME, "/tmp/uf", "/tmp/uc", 0, 0)
+    let sr = fs_read_is(sysc, "/tmp/ug", "")
+    fsd(a, kura_abi.FS_MKDIR, "/tmp/ad", 0);
+    fsd(a, kura_abi.FS_CHMOD, "/tmp/ad", 0o700);
+    let cd = fsd(c, kura_abi.FS_OPEN, "/tmp/ad/x", kura_abi.FS_O_WRITE | kura_abi.FS_O_CREATE).mr(0)
+    let ad = fs_put(a, "/tmp/ad/x", "mine")
+    let au2 = fsd(a, kura_abi.FS_UNLINK, "/tmp/ad/x", 0).mr(0)
+    fsd(a, kura_abi.FS_UNLINK, "/tmp/ad", 1);
+    let au3 = fsd(a, kura_abi.FS_UNLINK, "/tmp/uf", 0).mr(0)
+    fsd(a, kura_abi.FS_UNLINK, "/tmp/ug", 0);
+    result("F-11", a1 == kura_abi.OK && a2 == kura_abi.OK && um == 0o640 && uu == 2001 && ug == 2000 && gp.mr(0) == kura_abi.OK && gm == 0o600 &&
+           gu == 2001 && gg == 2000 && br == kura_abi.OK && bw == kura_abi.E_PERMISSION_DENIED && cr == kura_abi.E_PERMISSION_DENIED &&
+           bm == kura_abi.E_PERMISSION_DENIED && co == kura_abi.E_PERMISSION_DENIED && au == kura_abi.E_PERMISSION_DENIED && ag == kura_abi.E_PERMISSION_DENIED &&
+           ak == kura_abi.OK && a3 == kura_abi.OK && cw == kura_abi.OK && ar == kura_abi.OK && cu == kura_abi.E_PERMISSION_DENIED &&
+           cn == kura_abi.E_PERMISSION_DENIED && sr == kura_abi.OK && cd == kura_abi.E_PERMISSION_DENIED && ad == kura_abi.OK && au2 == kura_abi.OK &&
+           au3 == kura_abi.OK,
+           "users from the badge: owner, group and other bits, owner forced at create, chmod/chown only by the owner, sticky /tmp, non-user clients unchanged")
+    // F-12：ハードリンク。同じ inode のもう 1 つの名前（リンク数 2、同じ識別子、片方で書けばもう片方で見える）、元を消しても残る、
+    // ディレクトリ・装置をまたぐ・既にある名前・監査ログの領域は拒む、同じ inode の名前どうしの改名は何もしない、置き換えた先はリンク数が減るだけ
+    let c0 = sysc
+    fsd(c0, kura_abi.FS_MKDIR, "/data/hl", 0);
+    let h1 = fs_put(c0, "/data/hl/one", "hard link")
+    let h2 = fs_two(c0, kura_abi.FS_LINK, "/data/hl/one", "/data/hl/two", 0, 0)
+    let (s1, n1, i1) = fs_nlink(c0, "/data/hl/one")
+    let (_, n2, i2) = fs_nlink(c0, "/data/hl/two")
+    let w2 = fs_put(c0, "/data/hl/two", "via two")
+    let r1 = fs_read_is(c0, "/data/hl/one", "via two")
+    let ex = fs_two(c0, kura_abi.FS_LINK, "/data/hl/one", "/data/hl/two", 0, 0)
+    let dl = fs_two(c0, kura_abi.FS_LINK, "/data/hl", "/data/hl2", 0, 0)
+    let xd = fs_two(c0, kura_abi.FS_LINK, "/data/hl/one", "/tmp/one", 0, 0)
+    let ad2 = fs_two(c0, kura_abi.FS_LINK, "/data/hl/one", "/data/audit/x", 0, 0)
+    let nf = fs_two(c0, kura_abi.FS_LINK, "/data/hl/none", "/data/hl/x", 0, 0)
+    let sm = fs_two(c0, kura_abi.FS_RENAME, "/data/hl/one", "/data/hl/two", 0, 0)
+    let (_, n3, _) = fs_nlink(c0, "/data/hl/one")
+    let u1 = fsd(c0, kura_abi.FS_UNLINK, "/data/hl/one", 0).mr(0)
+    let r2 = fs_read_is(c0, "/data/hl/two", "via two")
+    let (_, n4, _) = fs_nlink(c0, "/data/hl/two")
+    // 置き換え：three（four と同じ inode）を two で置き換えても、four は残ってリンク数 1
+    fs_put(c0, "/data/hl/three", "third");
+    fs_two(c0, kura_abi.FS_LINK, "/data/hl/three", "/data/hl/four", 0, 0);
+    let rp = fs_two(c0, kura_abi.FS_RENAME, "/data/hl/two", "/data/hl/three", 0, 0)
+    let r4 = fs_read_is(c0, "/data/hl/four", "third")
+    let r3 = fs_read_is(c0, "/data/hl/three", "via two")
+    let (_, n5, _) = fs_nlink(c0, "/data/hl/four")
+    // 利用者：書けないディレクトリには作れない
+    fsd(c0, kura_abi.FS_CHMOD, "/data/hl", 0o755);
+    let ul = fs_two(a, kura_abi.FS_LINK, "/data/hl/four", "/data/hl/five", 0, 0)
+    fsd(c0, kura_abi.FS_UNLINK, "/data/hl/three", 0);
+    fsd(c0, kura_abi.FS_UNLINK, "/data/hl/four", 0);
+    let cl = fsd(c0, kura_abi.FS_UNLINK, "/data/hl", 1).mr(0)
+    // 残すハードリンク（ホストの DISK-CHECK がリンク数を確かめる。2 回目の起動では既にある）
+    let keep = fs_two(c0, kura_abi.FS_LINK, "/data/ktest.bin", "/data/ktest.hl", 0, 0)
+    let (_, nk, _) = fs_nlink(c0, "/data/ktest.bin")
+    result("F-12", h1 == kura_abi.OK && h2 == kura_abi.OK && s1 == kura_abi.OK && n1 == 2 && n2 == 2 && i1 == i2 && i1 != 0 && w2 == kura_abi.OK &&
+           r1 == kura_abi.OK && ex == kura_abi.E_DELETE_FIRST && dl == kura_abi.E_ILLEGAL_OPERATION && xd == kura_abi.E_ALIGNMENT &&
+           ad2 == kura_abi.E_PERMISSION_DENIED && nf == kura_abi.E_FAILED_LOOKUP && sm == kura_abi.OK && n3 == 2 && u1 == kura_abi.OK &&
+           r2 == kura_abi.OK && n4 == 1 && rp == kura_abi.OK && r4 == kura_abi.OK && r3 == kura_abi.OK && n5 == 1 &&
+           ul == kura_abi.E_PERMISSION_DENIED && cl == kura_abi.OK && (keep == kura_abi.OK || keep == kura_abi.E_DELETE_FIRST) && nk == 2,
+           "hard links: one inode with two names, unlink keeps the other, no links to directories, across devices or into the audit area")
 }
 
 /// シンボリックリンク・パーミッション・/tmp の試験（KuraFS）
@@ -1823,6 +1933,7 @@ fn fs_tests() {
            "a block freed from a removed directory and reused by a new file (and its indirect block) reads as zeros")
     fs_large()
     fs_links()
+    fs_users()
 
     // J-1（ジャーナル）：ファイルを作っておき、ブロックサーバに「次のコミットでジャーナルを書いた直後に異常終了」を合図してから書く。
     // root task が再起動し、ブロックサーバは起動時に確定済みのトランザクションを書き直す（内容は QEMU の終了後にホストが確かめる）

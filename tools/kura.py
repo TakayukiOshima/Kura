@@ -920,6 +920,11 @@ def disk_check():
     good = bool(i) and inode(i)[0] == 3 and data_of(i) == b"ktest.bin"
     ok &= good
     out.append("DISK-CHECK: /data/ktest.lnk %s" % ("symlink -> ktest.bin" if good else "MISSING or wrong"))
+    # ハードリンク（ktest の F-12 が残す）：ktest.bin と同じ inode で、リンク数 2
+    hl, kb = lookup("/ktest.hl"), lookup("/ktest.bin")
+    good = bool(hl) and hl == kb and struct.unpack_from("<I", img, ins * 4096 + hl * 128 + 4)[0] == 2
+    ok &= good
+    out.append("DISK-CHECK: /data/ktest.hl %s" % ("hard link to ktest.bin (2 links)" if good else "MISSING or wrong"))
     # 使用中のブロックはビットマップで使用中、二重に使われていない。ビットマップで使用中なのに誰も使っていないブロック（漏れ）もない
     used = {}
     owner = {}
@@ -937,6 +942,16 @@ def disk_check():
         if inode(d)[0] == 2:
             for _, ino in entries(d):
                 stack.append(ino)
+    # リンク数：ファイルとシンボリックリンクの inode の欄（0 は以前の版で 1）が、それを指す名前の数と同じ
+    names = {}
+    for d in seen:
+        if inode(d)[0] == 2:
+            for _, ino in entries(d):
+                names[ino] = names.get(ino, 0) + 1
+    badlinks = [(i, n) for i, n in names.items() if inode(i)[0] in (1, 3)
+                and (struct.unpack_from("<I", img, ins * 4096 + i * 128 + 4)[0] or 1) != n]
+    ok &= not badlinks
+    out.append("DISK-CHECK: link counts %s" % ("match the directory entries" if not badlinks else "WRONG %r" % badlinks[:5]))
     bitmap = img[bms * 4096:(bms + bmn) * 4096]
     bad = [b for b in used if not (bitmap[b // 8] >> (b % 8)) & 1]
     dup = [b for b, c in used.items() if c > 1]
