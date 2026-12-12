@@ -1,0 +1,18 @@
+[package]
+name = "kura_ptest"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+# AArch64・RISC-V 版の Kura の結合テスト（LR-10）。ソースは共通（../src）で、機械ごとにこのマニフェストを持つ
+src = "../src"
+std = "core"
+
+[target]
+kind = "freestanding"
+linker-script = "../../../libos/user.ld"
+entry = "_start"
+cflags = ["--target=riscv64-unknown-none-elf", "-march=rv64imac", "-mabi=lp64", "-mcmodel=medany", "-mno-relax", "-msmall-data-limit=0"]
+
+[dependencies]
+kura_abi = { path = "../../../abi" }
+kura_libos = { path = "../../../libos/port/riscv64" }

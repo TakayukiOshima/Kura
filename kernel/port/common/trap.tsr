@@ -57,7 +57,7 @@ extern "C" fn kura_port_trap(kind: u64, cause: u64, addr: u64) {
     let t = tcb(tp)
     let pc = t.ctx[ipc.RIP]
     // x86-64 のページフォールトのエラーコードと同じ形にする（ビット 0：権限の違反、1：書込み、2：ユーザ、4：命令の取出し）
-    let err = cpu.fault_error(cause)
+    let err = cpu.fault_error(cause, addr)
     if !(label == kura_abi.L_FAULT_PAGE && t.audit_flags & kura_abi.AUDIT_QUIET_PAGE_FAULT != 0) { audit.record(kura_abi.AUD_PROCESS_FAULT, t.id, label, addr) }
     ipc.send_fault(tp, label, addr, err, pc, now)
     if tcb(tp).state != kura_abi.TS_READY { sched.core(0).current = 0 }

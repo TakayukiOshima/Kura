@@ -130,7 +130,7 @@ pub fn trap_label(esr: u64) -> u64 {
 }
 
 /// ESR_EL1 → x86-64 のページフォールトのエラーコードの形（ビット 0：権限の違反、1：書込み、2：ユーザ、4：命令の取出し）
-pub fn fault_error(esr: u64) -> u64 {
+pub fn fault_error(esr: u64, addr: u64) -> u64 {
     let ec = (esr >> 26) & 0x3F
     let fsc = esr & 0x3F
     let perm = if fsc >= 0x0C && fsc <= 0x0F { 1 } else { 0 }

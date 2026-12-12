@@ -1,0 +1,35 @@
+//! 命令に依る部分（RISC-V、LR-10）。syscall（ecall）・時刻のカウンタ・コアの番号・意図したフォールト。
+//! カーネルの入口（kernel/port/riscv64/entry.S）が sys.Regs の各欄を次のレジスタとして受け取る：
+//! RAX → a7（番号・結果）、RDI → a0、RSI → a1、RDX → a2、R8 → a3、R9 → a4、R10 → a5、R12 → a6、R13 → t0
+
+/// スレッドの関数の入口のスタックの位置のずれ（RISC-V の呼出し規約：sp は 16 の倍数）
+pub const ENTRY_SP_BIAS: u64 = 0
+
+/// syscall（ecall）を実行する。p は sys.Regs（RAX, RDI, RSI, RDX, R8, R9, R10, R12, R13 の順）を指し、戻りの RAX〜R10 を書き戻す
+pub fn syscall(p: u64) {
+    // SAFETY: p は有効な Regs を指す。カーネルは a0〜a7・t0 のほかのレジスタを変えずに戻る
+    unsafe {
+        asm("ld a7, 0(t1)\n ld a0, 8(t1)\n ld a1, 16(t1)\n ld a2, 24(t1)\n ld a3, 32(t1)\n ld a4, 40(t1)\n ld a5, 48(t1)\n ld a6, 56(t1)\n ld t0, 64(t1)\n ecall\n sd a7, 0(t1)\n sd a0, 8(t1)\n sd a1, 16(t1)\n sd a2, 24(t1)\n sd a3, 32(t1)\n sd a4, 40(t1)\n sd a5, 48(t1)", "{t1},~{a0},~{a1},~{a2},~{a3},~{a4},~{a5},~{a6},~{a7},~{t0},~{memory}", p)
+    }
+}
+
+/// 時刻のカウンタ（time。カーネルが scounteren.TM で U モードに読ませる）
+pub fn rdtsc() -> u64 {
+    // SAFETY: カウンタの読出し（副作用なし）
+    unsafe { asm("rdtime $0", "=r") }
+}
+
+/// このスレッドが動いているコアの番号（この移植ではコアは 1 つ）
+pub fn apic_id() -> u64 { 0 }
+
+/// 未定義の命令（unimp）でフォールトを起こす
+pub fn trap() {
+    // SAFETY: 意図的に未定義の命令を実行してフォールトを起こす
+    unsafe { asm("unimp", "") }
+}
+
+/// 浮動小数点のレジスタに触れる（ユーザには許していない（sstatus.FS = Off）ので、フォールトになるはず。移植の試験用）
+pub fn fp_probe() {
+    // SAFETY: 意図的に FP の命令を実行してフォールトを起こす（命令は機械語で書く：rv64imac では FP の命令を組み立てられない）
+    unsafe { asm(".4byte 0xf2000053", "") }
+}
