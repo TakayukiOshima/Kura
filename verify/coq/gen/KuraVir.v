@@ -16,7 +16,7 @@ Definition add_ov64 (a b : N) : N * bool := ((a + b) mod 2 ^ 64, 2 ^ 64 <=? a + 
 Definition sub_ov64 (a b : N) : N * bool := ((a + (2 ^ 64 - b)) mod 2 ^ 64, a <? b).
 Definition mul_ov64 (a b : N) : N * bool := ((a * b) mod 2 ^ 64, 2 ^ 64 <=? a * b).
 
-(** kura_kernel.object.types.Cap.new（_Tkura_kernel.object.types.Cap.new$d5010$h9612b07b5ecb5a5） *)
+(** kura_kernel.object.types.Cap.new *)
 Definition cap_new (a1 : N) (a2 : N) (a3 : N) (a4 : N) (a5 : N) : option (N * N) :=
   let v1 := (shl64 a1 59) in
   let v2 := (N.land a2 31) in
@@ -29,36 +29,36 @@ Definition cap_new (a1 : N) (a2 : N) (a3 : N) (a4 : N) (a5 : N) : option (N * N)
   let v9 := (N.lor v7 v8) in
   Some (v9, a5).
 
-(** kura_kernel.object.types.Cap.typ（_Tkura_kernel.object.types.Cap.typ$d5011$h4d8e9eb8ebb1c1c6） *)
+(** kura_kernel.object.types.Cap.typ *)
 Definition cap_typ (a1_w0 : N) (a1_w1 : N) : option (N) :=
   let v1 := (N.shiftr a1_w0 59) in
   Some v1.
 
-(** kura_kernel.object.types.Cap.rights（_Tkura_kernel.object.types.Cap.rights$d5012$h4d8e9eb8ebb1c1c6） *)
+(** kura_kernel.object.types.Cap.rights *)
 Definition cap_rights (a1_w0 : N) (a1_w1 : N) : option (N) :=
   let v1 := (N.shiftr a1_w0 54) in
   let v2 := (N.land v1 31) in
   Some v2.
 
-(** kura_kernel.object.types.Cap.size_bits（_Tkura_kernel.object.types.Cap.size_bits$d5013$h4d8e9eb8ebb1c1c6） *)
+(** kura_kernel.object.types.Cap.size_bits *)
 Definition cap_size_bits (a1_w0 : N) (a1_w1 : N) : option (N) :=
   let v1 := (N.shiftr a1_w0 48) in
   let v2 := (N.land v1 63) in
   Some v2.
 
-(** kura_kernel.object.types.Cap.obj（_Tkura_kernel.object.types.Cap.obj$d5014$h4d8e9eb8ebb1c1c6） *)
+(** kura_kernel.object.types.Cap.obj *)
 Definition cap_obj (a1_w0 : N) (a1_w1 : N) : option (N) :=
   let v1 := (N.land a1_w0 281474976710655) in
   Some v1.
 
-(** kura_kernel.object.types.Cap.has（_Tkura_kernel.object.types.Cap.has$d5016$h4d8e9eb8ebb1c1c6） *)
+(** kura_kernel.object.types.Cap.has *)
 Definition cap_has (a1_w0 : N) (a1_w1 : N) (a2 : N) : option (N) :=
   match cap_rights a1_w0 a1_w1 with Some v1 => let v2 := (N.land v1 a2) in
   let v3 := (N.eqb v2 a2) in
   let v4 := (if v3 then 1 else 0) in
   Some v4 | None => None end.
 
-(** kura_kernel.object.types.Cap.derive（_Tkura_kernel.object.types.Cap.derive$d5017$h4d8e9eb8ebb1c1c6） *)
+(** kura_kernel.object.types.Cap.derive *)
 Definition cap_derive (a1_w0 : N) (a1_w1 : N) (a2 : N) (a3_tag : N) (a3_val : N) : option (N * N) :=
   match cap_typ a1_w0 a1_w1 with Some v1 => let v2 := (N.eqb v1 5) in
   let v3 := (if v2 then 1 else 0) in

@@ -554,7 +554,7 @@ def to_coq(fs):
             rty = "unit"
         else:
             rty = "N"
-        out.append("(** %s（%s） *)" % (f["path"], f["symbol"]))
+        out.append("(** %s *)" % f["path"])
         out.append("Definition %s %s : option (%s) :=\n  %s.\n" % (f["coq"], args, rty, f["body"]))
     return "\n".join(out)
 
