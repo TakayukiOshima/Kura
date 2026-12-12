@@ -4,14 +4,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 command -v coqc >/dev/null || { echo "coq: coqc not found (apt-get install coq)" >&2; exit 2; }
-FILES="CdtList CdtLinks Fastpath Rights Assumptions"
-if grep -nE '\b(Admitted|admit|Axiom|Parameter|Hypothesis)\b' *.v | grep -v '^Assumptions.v'; then
+# gen/KuraVir.v は tools/vir.py がコンパイラの出力から作る（LR-12）。VirCap.v はその上の証明
+FILES="CdtList CdtLinks Fastpath Rights KuraVir VirCap Assumptions"
+if grep -nE '\b(Admitted|admit|Axiom|Parameter|Hypothesis)\b' *.v gen/*.v | grep -v '^Assumptions.v'; then
     echo "coq: unfinished proof or axiom" >&2; exit 1
 fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 for f in $FILES; do
-    cp "$f.v" "$out/"
+    if [ -f "$f.v" ]; then cp "$f.v" "$out/"; else cp "gen/$f.v" "$out/"; fi
 done
 cd "$out"
 for f in $FILES; do

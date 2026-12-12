@@ -248,7 +248,7 @@ QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`p
 `move_pages`（ページのノードの問合せと 1 ページずつの移動）と `getcpu`（コアとノード）も扱う。互換レイヤ自身のメモリとページテーブルは動かさない。
 
 単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
-形式検証：`python3 verify/z3/check.py`、Coq の証明は `verify/coq/check.sh`（`coqc` が要る）、TLA+ は `verify/README.md` を参照。
+形式検証：`python3 verify/z3/check.py`、Coq の証明は `verify/coq/check.sh`（`coqc` が要る）、コンパイラの出力からの検証用 IR は `python3 tools/vir.py`（LR-12）、TLA+ は `verify/README.md` を参照。
 
 ### AArch64・RISC-V への移植（LR-10）
 
@@ -286,7 +286,7 @@ tools/ci.sh integration
 tools/ci.sh fuzz
 ```
 
-- `unit`：カーネル・ABI・暗号・libos（非同期ランタイム）の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）、ケイパビリティを複製する操作がカーネルにないことの検査（`python3 tools/kura.py check-cap`、LR-05）、Coq の証明の検査（`verify/coq/check.sh`、SR-12：すべての証明が通り、主な定理が公理に頼っていないこと）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
+- `unit`：カーネル・ABI・暗号・libos（非同期ランタイム）の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）、ケイパビリティを複製する操作がカーネルにないことの検査（`python3 tools/kura.py check-cap`、LR-05）、コンパイラの出力から作り直した検証用 IR がリポジトリの生成物と一致することの検査（`python3 tools/vir.py --check`、LR-12）、Coq の証明の検査（`verify/coq/check.sh`、SR-12：すべての証明が通り、主な定理が公理に頼っていないこと）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
 - `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・`test-drivers`・`test-iommu`・1 コアの `test-ipc-stress`（6 回）・1 コアと 2 コアの `test`・AArch64 と RISC-V の `test-port`（LR-10）。
@@ -587,12 +587,12 @@ SMP の試験（FR-10）：
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
 | SR-10 | ○ | 鍵用のメモリ領域（`kernel/src/mm/keymem.tsr`）。カーネルは起動時に 2 MiB（2 MiB 境界）を切り出して 0 で埋め、自分の物理メモリの写像から外す（写像の 2 MiB ページを 1 枚消す。自己検査で確認）。カーネル自身が触るのは 0 で埋めるときと機械の秘密を置くときだけで、カーネル用の表にだけある 1 ページの窓に一時的にマップし、外したら TLB を全部（全 PCID・グローバル）消す。領域は鍵用の Untyped（`SLOT_KEY_UNTYPED`）として root task に渡り、そこから作れるのは 4 KiB の Frame とより小さい鍵用の Untyped だけ（カーネルオブジェクトは置けない）。鍵用の Frame は複製（Copy・Mint・IPC）・DMA・物理アドレスの取得・実行可のマップ・IPC バッファへの使用ができず、移動だけができる。作るときと最後のケイパビリティが消えたとき（Delete・Revoke・サーバの再起動）に 0 で埋める（KM-1〜4）。機械の秘密はカーネルが鍵用の Frame（`SLOT_MACHINE_KEY`）に置き、BootInfo・root task のメモリには写さない。root task はポリシーの `key_kib` を持つサーバ（鍵管理サーバ）に、鍵用のページ（`KEY_VA`）とスタックを鍵用のメモリから与え、機械の秘密の Frame を読取専用でマップする。ブートローダは TPM のコマンド・応答の入れ物と手元の写しを 0 で埋め、カーネルはファームウェアが起動中に使ったメモリ（ファイルのキャッシュなど）を使う前に 0 で埋める。結合テストはゲストの物理メモリを QMP で書き出し、機械の秘密が鍵用の領域の外にないことを確かめる（`KEY-CHECK`）。ストレージの鍵を受け取ったブロックサーバ側の鍵は通常のメモリ、ファームウェアの実行時の領域・TPM の内部は対象外 |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記して /data/audit に永続化（FR-27）。サーバからのイベントは非同期の送信（nbsend）のため、監査サーバがディスクへ書いている間に届いたものは失われうる（カーネルの記録はリングを通るので失われず、追い越されたときは件数を記録） |
-| SR-12 | ○ | Z3 で 12 性質、TLA+ で 3 モデルを検査し、Coq で 18 定理を上限なしに証明（`verify/`）。Coq：CDT の挿入・取外し・Move が DFS 順と prev・next のリンクを保つこと（CTE の欄の書換えの水準で）、revoke のループが毎回子孫のない CTE だけを消して止まり子孫を残さないこと、fastpath が最も高い優先度のスレッドを動かし、同じ優先度の他のスレッドがなければ slowpath と結果が一致すること、derive を何回重ねても権限が増えず badge が変わらないこと。CI で毎回検査する。対象の関数は手作業で写している（Tsurugi からの自動の出力は LR-12）。Isabelle/HOL は使わない（Coq で代える） |
+| SR-12 | ○ | Z3 で 12 性質、TLA+ で 3 モデルを検査し、Coq で 24 定理を上限なしに証明（`verify/`。うち 6 定理はコンパイラの出力から自動で訳した `Cap.derive` についての証明、LR-12）。Coq：CDT の挿入・取外し・Move が DFS 順と prev・next のリンクを保つこと（CTE の欄の書換えの水準で）、revoke のループが毎回子孫のない CTE だけを消して止まり子孫を残さないこと、fastpath が最も高い優先度のスレッドを動かし、同じ優先度の他のスレッドがなければ slowpath と結果が一致すること、derive を何回重ねても権限が増えず badge が変わらないこと。CI で毎回検査する。`Cap.derive` 以外の対象の関数は手作業で写している。Isabelle/HOL は使わない（Coq で代える） |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
 | LR-05 | ○ | Cap は Copy・Clone を持たない型で、新しいケイパビリティは `derive()`（権限を縮めた子）でしか作れない。複製の `dup()` は廃止した。読むだけのときは `CapView`（Copy だが Cap に戻せず、スロットに入れられない写し）を使い、移動は元を空にする `take()` で行う。CI（`tools/kura.py check-cap`）で、Cap に derive がないこと・`dup` がないこと・Cap を語から組み立てるのが `null`・`new`・`take` だけであること・CapView から Cap を作れないことを確かめる |
 | LR-08 | ○ | 非同期ランタイム `kura_libos.task`：1 本のスレッドの上で多数のタスク（`Task` を実装する状態機械）を進める、ヒープを使わない実行器（64 タスク）。タスクは Notification のビット・時刻・子タスクの終了を待ち、動けるタスクがなければ実行器は Notification の受信（期限つき）でカーネルの中で眠る（忙しく回らない）。構造化並行性：親は子孫がすべて終わるまで終わったことにならず、取り消すと子孫ごと（深い方から、各タスクの `cancel` を呼んで）取り消され、子孫でないタスクは取り消せない。届いたビットは待つタスクの 1 つに渡し、待つタスクがなければ残す。起こすもののないタスクだけが残れば行き詰まりとして返す。単体テスト 7 件（偽の時計と事象で）と ktest の LR-08。言語の `async`・`await`（コンパイラによる状態機械への変換）は Tsurugi v0.1 が未対応（E2019）なので、状態機械は手で書く。実行器はタスクの型について総称的で `dyn` を使わず、種類の違うタスクは列挙型にまとめる |
 | LR-10 | △ | AArch64（`kernel/port/aarch64`）と RISC-V（RV64・Sv48、`kernel/port/riscv64`）。オブジェクト・CDT・IPC・スケジューラ・invocation・syscall の本体・root task の構築は x86-64 版とソースを共有し（`kernel/src` へのシンボリックリンク）、機械に依る部分（例外の入口・ページテーブルの形・TLB・タイマ・割込み・UART・RTC）だけを `arch/` に書く。共通の層（`kernel/port/common`：Device Tree の解析、4 段の表、トラップの振り分け、ユーザへ戻る前のスケジューリング）は 2 つの移植で共有する。QEMU の virt で移植の結合テスト（`tests/ptest`、下記）がどちらも通る。制限：1 コアだけ（SMP なし）、IOMMU（SMMU・RISC-V IOMMU）なし、デバイスの割込みの転送（GIC の SPI・PLIC）なし（ドライバのサーバは動かない）、UEFI・Secure Boot・TPM なし（QEMU の `-kernel` で直接起動し、イメージは検証しない）、カーネルの物理メモリの写像は RWX、ユーザの浮動小数点は使えない（触るとフォールト）、CET・PCID・KPTI などの x86-64 の対策は対象外（AArch64 は TTBR0/TTBR1 で、RISC-V は U ビットのないカーネルの項目で分ける） |
-| LR-12 | × | 検証用 IR の出力 |
+| LR-12 | △ | 検証用 IR の出力（`tools/vir.py`、`verify/README.md` の「検証用 IR」）。Tsurugi コンパイラが出す LLVM IR（最適化の前、MIR の基本ブロックの形のまま）から選んだカーネルの関数を取り出し、JSON の IR（`build/verify/vir.json`）と Coq の定義（`verify/coq/gen/KuraVir.v`）を自動で作る。`Cap.derive`（と呼び出す `Cap.new` など 7 関数）は、手で写したモデルではなくこの生成物について Coq で証明した（`VirCap.v`：権限は親の権限 & mask で、何回 derive を重ねても根の部分集合、badge は一度付いたら変わらない、正しい入力では panic しない）。CI は毎回、今のコンパイラの出力から作り直したものがリポジトリの生成物と一致することを確かめてから証明を検査する。制限：訳せるのはループのない、物理メモリの写像やグローバル変数を通らない関数だけで（単独で訳せるのはカーネルの 398 関数中 32）、CDT・IPC・スケジューラの証明は手で写したモデルのまま。訳（`tools/vir.py`）と LLVM の最適化・コード生成は信頼の基礎に含む |
 | LR-11 | ○ | 再現可能ビルドの検証（`tools/kura.py repro`・`verify-image`、上記）。別の場所・別の環境で 2 回ビルドし直し、起動イメージが 1 バイトも違わないことを CI で毎回確かめる。コンパイラ・リンカの版の固定は対象外 |
 | NR-01 | ○ | 異常終了から 約 3 ms で再起動（T-05） |
 | NR-03 | ○ | 単体テスト（ケイパビリティ操作・initrd・ELF のファジングを含む）・`tsr audit`・QEMU の結合テスト・QEMU の中での syscall / IPC / Linux 互換のファジングと、ホストでのカバレッジに導かれたファジング（パケット・ディスクの形式・ブロックサーバのジャーナルと電源断・カーネルの IPC とケイパビリティ・Linux 互換レイヤ）。`tools/ci.sh` と GitHub Actions（`TSURUGI_TOKEN` が必要） |
