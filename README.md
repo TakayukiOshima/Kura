@@ -265,7 +265,7 @@ tools/ci.sh integration
 tools/ci.sh fuzz
 ```
 
-- `unit`：カーネル・ABI・暗号の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）、ケイパビリティを複製する操作がカーネルにないことの検査（`python3 tools/kura.py check-cap`、LR-05）、Coq の証明の検査（`verify/coq/check.sh`、SR-12：すべての証明が通り、主な定理が公理に頼っていないこと）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
+- `unit`：カーネル・ABI・暗号・libos（非同期ランタイム）の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）、ケイパビリティを複製する操作がカーネルにないことの検査（`python3 tools/kura.py check-cap`、LR-05）、Coq の証明の検査（`verify/coq/check.sh`、SR-12：すべての証明が通り、主な定理が公理に頼っていないこと）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
 - `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・`test-drivers`・`test-iommu`・1 コアの `test-ipc-stress`（6 回）・1 コアと 2 コアの `test`。
@@ -382,7 +382,7 @@ Tsurugi 側で `<パッケージ名>/src/main.tsr:行:列` の形にした（Tak
 | `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 5,278（うちテスト 233）＋ asm 902 |
 | `boot/` | UEFI ブートローダ（TCG2 による計測ブート・鍵の封印・版の記録 `boot/src/tpm.tsr`） | 907 |
 | `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 の署名と検証（カーネルには入れない、SR-09） | 735 |
-| `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力・virtio の PCI デバイスと virtqueue・ネットワークサーバとの共有リング `libos/src/netring.tsr`） | 881 |
+| `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力・virtio の PCI デバイスと virtqueue・ネットワークサーバとの共有リング `libos/src/netring.tsr`・非同期ランタイム `libos/src/task.tsr`（LR-08）） | 881 |
 | `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動・PCI デバイスの割当て `root/src/dev.tsr`・アプリとネットワークサーバの共有リングの割当て・割込みの再マップの項目の作成・NUMA のノードごとの Untyped） | 1,450 |
 | `servers/net` | TCP/IP スタック：Ethernet・ARP・IPv4・IPv6（近隣探索・SLAAC・重複アドレス検出）・ICMP・ICMPv6・UDP・TCP（ウィンドウスケール・タイムスタンプ・SACK・NewReno・RFC 6298 の再送タイマ）・IP の断片化と組立て・DHCP と DHCPv6 のクライアント、ソケットの権限検査、ループバック、アプリとの共有リング（ソケットの送受信バッファ） | 4,360 |
 | `servers/vnet` | virtio-net ドライバ（virtio 1.0 の PCI、MSI-X、VIRTIO_F_ACCESS_PLATFORM、DMA 用メモリの共有でゼロコピー） | 145 |
@@ -426,6 +426,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB・4 コアで全件�
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは数 ms まで。計測の間だけ ktest を優先度 150（同じコアの httpd・nginx の 100 より上、無限ループの 200 より下）に上げ、同じ優先度のサーバとの順番の待ちを除く） |
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`） |
+| LR-08 | 非同期ランタイム：1 本のスレッドで 7 つのタスク（Notification のビットを待つ 2 つ、20 ms・40 ms に送る 1 つ、60 ms の時計、永久に待つものと孫、それらの親）を動かす | 合格（ビットは 20 ms・40 ms、時計は 60 ms で起き、親が永久に待つタスクを孫ごと取り消し（後始末が 1 回ずつ呼ばれる）、全体は 60 ms。カーネルの中で眠ったのは 5 回、poll は 17 回で、忙しく回らない） |
 | C-1〜C-3 | RTC を 2026-01-02 にして起動し、ホストの NTP サーバ（問い合わせごとにまず originate の違う 2030 年の偽の応答、次に正しい応答）に合わせさせる（FR-26） | 合格（NTP サーバがカーネルの時計を合わせ（出どころ CLOCK_SRC_SET）、ゲストの実時間がホストの時刻の ±5 秒に入る（`CLOCK-CHECK`）。ClockControl を持たない ktest は合わせられず、偽の応答はすべて拒まれる） |
 | SB-1 | UEFI Secure Boot（PK・KEK・db を登録した OVMF）で起動（FR-01） | 合格（ブートローダは SecureBoot = 1・SetupMode = 0 を読み、root task・ktest まで状態が届く。`test-secureboot`：未署名・改ざん・db にない鍵のブートローダはファームウェアが Access Denied、署名のない更新はブートローダが拒否） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。往復のサイクル数は下の「性能の測定」 |
@@ -568,7 +569,8 @@ SMP の試験（FR-10）：
 | SR-12 | ○ | Z3 で 12 性質、TLA+ で 3 モデルを検査し、Coq で 18 定理を上限なしに証明（`verify/`）。Coq：CDT の挿入・取外し・Move が DFS 順と prev・next のリンクを保つこと（CTE の欄の書換えの水準で）、revoke のループが毎回子孫のない CTE だけを消して止まり子孫を残さないこと、fastpath が最も高い優先度のスレッドを動かし、同じ優先度の他のスレッドがなければ slowpath と結果が一致すること、derive を何回重ねても権限が増えず badge が変わらないこと。CI で毎回検査する。対象の関数は手作業で写している（Tsurugi からの自動の出力は LR-12）。Isabelle/HOL は使わない（Coq で代える） |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
 | LR-05 | ○ | Cap は Copy・Clone を持たない型で、新しいケイパビリティは `derive()`（権限を縮めた子）でしか作れない。複製の `dup()` は廃止した。読むだけのときは `CapView`（Copy だが Cap に戻せず、スロットに入れられない写し）を使い、移動は元を空にする `take()` で行う。CI（`tools/kura.py check-cap`）で、Cap に derive がないこと・`dup` がないこと・Cap を語から組み立てるのが `null`・`new`・`take` だけであること・CapView から Cap を作れないことを確かめる |
-| LR-08、LR-10、LR-12 | × | 非同期ランタイム、AArch64・RISC-V、検証用 IR の出力 |
+| LR-08 | ○ | 非同期ランタイム `kura_libos.task`：1 本のスレッドの上で多数のタスク（`Task` を実装する状態機械）を進める、ヒープを使わない実行器（64 タスク）。タスクは Notification のビット・時刻・子タスクの終了を待ち、動けるタスクがなければ実行器は Notification の受信（期限つき）でカーネルの中で眠る（忙しく回らない）。構造化並行性：親は子孫がすべて終わるまで終わったことにならず、取り消すと子孫ごと（深い方から、各タスクの `cancel` を呼んで）取り消され、子孫でないタスクは取り消せない。届いたビットは待つタスクの 1 つに渡し、待つタスクがなければ残す。起こすもののないタスクだけが残れば行き詰まりとして返す。単体テスト 7 件（偽の時計と事象で）と ktest の LR-08。言語の `async`・`await`（コンパイラによる状態機械への変換）は Tsurugi v0.1 が未対応（E2019）なので、状態機械は手で書く。実行器はタスクの型について総称的で `dyn` を使わず、種類の違うタスクは列挙型にまとめる |
+| LR-10、LR-12 | × | AArch64・RISC-V、検証用 IR の出力 |
 | LR-11 | ○ | 再現可能ビルドの検証（`tools/kura.py repro`・`verify-image`、上記）。別の場所・別の環境で 2 回ビルドし直し、起動イメージが 1 バイトも違わないことを CI で毎回確かめる。コンパイラ・リンカの版の固定は対象外 |
 | NR-01 | ○ | 異常終了から 約 3 ms で再起動（T-05） |
 | NR-03 | ○ | 単体テスト（ケイパビリティ操作・initrd・ELF のファジングを含む）・`tsr audit`・QEMU の結合テスト・QEMU の中での syscall / IPC / Linux 互換のファジングと、ホストでのカバレッジに導かれたファジング（パケット・ディスクの形式・ブロックサーバのジャーナルと電源断・カーネルの IPC とケイパビリティ・Linux 互換レイヤ）。`tools/ci.sh` と GitHub Actions（`TSURUGI_TOKEN` が必要） |

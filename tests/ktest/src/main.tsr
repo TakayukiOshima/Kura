@@ -3,6 +3,7 @@
 
 use kura_libos.{io, sys, inv, server, rt, netring}
 use kura_libos.netring.Ring
+use kura_libos.task.{Task, Cx, Poll, Exec, NtfnBackend}
 use kura_abi
 use kura_abi.boot
 use kura_crypto.sha256
@@ -423,6 +424,117 @@ fn clock_tests() {
     result("C-2", rc != kura_abi.OK && rt2 >= rt, "FR-26: a server without ClockControl cannot set the clock")
     // C-3：ホストの NTP サーバは問い合わせごとに、まず送信時刻の欄（nonce）が違う偽の応答（2030 年）を返す → 拒まれ、時計は動かない
     result("C-3", st.mr(3) & 0xFFFF_FFFF >= 1 && rt < 1_893_456_000 * 1_000_000_000, "FR-26: forged NTP replies (wrong originate timestamp) are rejected")
+}
+
+// ---------------- LR-08：非同期ランタイム（kura_libos.task） ----------------
+
+/// LR-08 の試験のタスク（種類の違うタスクを 1 つの列挙型にまとめる。実行器は dyn を使わない）
+enum ATask {
+    /// 時刻まで眠り、起きた時刻を返す
+    Sleep(u64)
+    /// Notification のビットを待ち、受け取った時刻を返す
+    Wait(u64)
+    /// (t1, cap1, t2, cap2, 段階)：t1 に cap1、t2 に cap2 で Notification を送る（badge がビットになる）
+    Prod(u64, u64, u64, u64, u64)
+    /// 子 0（期限つき）が終わったら子 4（永久に待つ、孫つき）を取り消し、すべての子を待つ
+    Parent
+    /// 取り消された（cancel が呼ばれた回数）
+    Gone(u64)
+}
+
+impl Task for ATask {
+    fn poll(&mut self, cx: &mut Cx) -> Poll {
+        match self {
+            ATask.Sleep(until) => if cx.sleep_until(*until) { Poll.Ready(cx.now) } else { Poll.Pending }
+            ATask.Wait(mask) => if cx.wait(*mask) != 0 { Poll.Ready(cx.now) } else { Poll.Pending }
+            ATask.Prod(t1, cap1, t2, cap2, step) => {
+                if *step == 0 {
+                    if !cx.sleep_until(*t1) { return Poll.Pending }
+                    sys.signal(*cap1);
+                    *step = 1
+                }
+                if !cx.sleep_until(*t2) { return Poll.Pending }
+                sys.signal(*cap2);
+                Poll.Ready(cx.now)
+            }
+            ATask.Parent => {
+                let first = cx.child(0).unwrap()
+                let forever = cx.child(4).unwrap()
+                if cx.join(first).is_some() { cx.cancel(forever) }
+                if cx.join_children() { Poll.Ready(1) } else { Poll.Pending }
+            }
+            ATask.Gone(_) => Poll.Ready(0)
+        }
+    }
+    fn cancel(&mut self) {
+        let n = match self { ATask.Gone(k) => *k + 1, _ => 1 }
+        *self = ATask.Gone(n)
+    }
+}
+
+fn gone(t: &ATask) -> u64 {
+    match t { ATask.Gone(k) => *k, _ => 0 }
+}
+
+fn async_tests() {
+    let n = new_obj(kura_abi.OBJ_NOTIFICATION, 0)
+    let n1 = slot()
+    inv.mint(CN, n1, CN, n, kura_abi.R_WRITE, 1)
+    let n2 = slot()
+    inv.mint(CN, n2, CN, n, kura_abi.R_WRITE, 2)
+    let ms: u64 = 1_000_000
+    let t0 = sys.time_ns()
+    let mut parent = ATask.Parent
+    let mut s1 = ATask.Sleep(t0 + 60 * ms)
+    let mut prod = ATask.Prod(t0 + 20 * ms, n1, t0 + 40 * ms, n2, 0)
+    let mut w1 = ATask.Wait(1)
+    let mut w2 = ATask.Wait(2)
+    let mut forever = ATask.Wait(4)
+    let mut grand = ATask.Sleep(t0 + 10_000 * ms)
+    let mut be = NtfnBackend { ntfn: n }
+    let ok: bool
+    let r1: u64
+    let r2: u64
+    let rs: u64
+    let rp: bool
+    let canc: bool
+    let blocks: u64
+    let polls: u64
+    {
+        let mut e = Exec.new()
+        let ip = e.spawn(None, &mut parent).unwrap()
+        let is1 = e.spawn(Some(ip), &mut s1).unwrap()
+        e.spawn(Some(ip), &mut prod).unwrap()
+        let iw1 = e.spawn(Some(ip), &mut w1).unwrap()
+        let iw2 = e.spawn(Some(ip), &mut w2).unwrap()
+        let ifv = e.spawn(Some(ip), &mut forever).unwrap()
+        let ig = e.spawn(Some(ifv), &mut grand).unwrap()
+        ok = e.run(&mut be)
+        r1 = e.result(iw1).unwrap_or(0)
+        r2 = e.result(iw2).unwrap_or(0)
+        rs = e.result(is1).unwrap_or(0)
+        rp = e.result(ip) == Some(1)
+        canc = e.is_cancelled(ifv) && e.is_cancelled(ig)
+        blocks = e.blocks
+        polls = e.polls
+    }
+    let dt = sys.time_ns() - t0
+    io.puts("KTEST: LR-08 bit1 at ")
+    io.dec((r1 - t0) / ms)
+    io.puts(" ms, bit2 at ")
+    io.dec((r2 - t0) / ms)
+    io.puts(" ms, timer at ")
+    io.dec((rs - t0) / ms)
+    io.puts(" ms, total ")
+    io.dec(dt / ms)
+    io.puts(" ms, ")
+    io.dec(blocks)
+    io.puts(" blocks, ")
+    io.dec(polls)
+    io.puts(" polls\n")
+    result("LR-08", ok && rp && canc && r1 >= t0 + 20 * ms && r2 >= t0 + 40 * ms && r2 > r1 && rs >= t0 + 60 * ms
+        && gone(&forever) == 1 && gone(&grand) == 1 && dt < 2_000 * ms && polls <= 40,
+        "async runtime: tasks wait on Notification bits and timers in the kernel, join children, cancel a subtree (structured concurrency)")
 }
 
 fn busy_ns(ns: u64) -> u64 {
@@ -2738,6 +2850,7 @@ fn net_tests() {
     net_udp_ring_test()
     net_rss_test()
     clock_tests()
+    async_tests()
 
     // I-2（SR-03）：ドライバに MSI-X の表を書き換えさせ、他のデバイスの再マップの項目・作られていない項目を指す割込みを出させる →
     // カーネルの割込み再マップ表に合わず拒否され、フォールトが 2 つ記録される（届かなかったことはドライバが数え、tools/kura.py が確かめる）。
