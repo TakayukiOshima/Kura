@@ -269,6 +269,7 @@ RISC-V は OpenSBI から S モードで入り、Sv48 の上半分に物理メ�
 | P-10 | 機械の RTC からの壁時計 | 合格 | 合格 |
 
 カーネルは root task の表のユーザの半分にカーネルのページがないことを起動時に確かめる（`user page tables: check OK: 0`）。
+
 ## CI とファジング（NR-03）
 
 `tools/ci.sh` が CI の中身で、GitHub Actions（`.github/workflows/ci.yml`）でも手元でも同じものを動かす。
