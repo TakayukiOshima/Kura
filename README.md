@@ -240,6 +240,16 @@ caps の `kind = "notification"`（相手のサーバの Notification への sig
 - `state_kib`：再起動をまたいで残す状態のページ（最大 64 KiB）。root task が持ち続け、再起動のたびに同じページを `STATE_VA` にマップする。
   - 再起動の回数と直前の理由（異常終了・ウォッチドッグ・連鎖）は ServerInfo で渡す。
 
+ゲストからの外向きの試験の相手として、`tools/kura.py` はホストの 17007 番（TCP）・17008 番（UDP）でエコーサーバを動かす。
+
+QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`python3 tools/kura.py test-numa` は 4 コア・2 NUMA ノード（各 512 MiB）で起動して T-13 を確かめる。サーバを動かすコアは `policy.toml` の `core` で指定する。
+ポリシーの `numa_mib`（Linux 互換レイヤ）：ノードが 2 つ以上なら、root task が各ノードから `numa_mib` MiB の Untyped を取って持ち続け、起動のたびに半分ずつの子 2 つをサーバの CNode の末尾に渡す（ServerInfo の `node_untyped`・`node_untyped2`。コアのノードと物理メモリの範囲も `core_node`・`node_range` で渡す）。
+互換レイヤはプロセスの新しいページをそのスレッドが動くコアのノードから取り、`sched_setaffinity` でプロセスが別のノードのコアへ移ると、プロセスの私的なページ（他のプロセス・ページキャッシュ・MAP_SHARED と共有していないもの）を新しいノードの Frame に写して同じ場所・同じ権限でマップし直す。
+`move_pages`（ページのノードの問合せと 1 ページずつの移動）と `getcpu`（コアとノード）も扱う。互換レイヤ自身のメモリとページテーブルは動かさない。
+
+単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
+形式検証：`python3 verify/z3/check.py`、Coq の証明は `verify/coq/check.sh`（`coqc` が要る）、TLA+ は `verify/README.md` を参照。
+
 ### AArch64・RISC-V への移植（LR-10）
 
 `python3 tools/kura.py test-port [aarch64|riscv64]` は移植版のカーネル（`kernel/port/<機械>`）・libos（`libos/port/<機械>`）・
@@ -259,17 +269,6 @@ RISC-V は OpenSBI から S モードで入り、Sv48 の上半分に物理メ�
 | P-10 | 機械の RTC からの壁時計 | 合格 | 合格 |
 
 カーネルは root task の表のユーザの半分にカーネルのページがないことを起動時に確かめる（`user page tables: check OK: 0`）。
-
-ゲストからの外向きの試験の相手として、`tools/kura.py` はホストの 17007 番（TCP）・17008 番（UDP）でエコーサーバを動かす。
-
-QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`python3 tools/kura.py test-numa` は 4 コア・2 NUMA ノード（各 512 MiB）で起動して T-13 を確かめる。サーバを動かすコアは `policy.toml` の `core` で指定する。
-ポリシーの `numa_mib`（Linux 互換レイヤ）：ノードが 2 つ以上なら、root task が各ノードから `numa_mib` MiB の Untyped を取って持ち続け、起動のたびに半分ずつの子 2 つをサーバの CNode の末尾に渡す（ServerInfo の `node_untyped`・`node_untyped2`。コアのノードと物理メモリの範囲も `core_node`・`node_range` で渡す）。
-互換レイヤはプロセスの新しいページをそのスレッドが動くコアのノードから取り、`sched_setaffinity` でプロセスが別のノードのコアへ移ると、プロセスの私的なページ（他のプロセス・ページキャッシュ・MAP_SHARED と共有していないもの）を新しいノードの Frame に写して同じ場所・同じ権限でマップし直す。
-`move_pages`（ページのノードの問合せと 1 ページずつの移動）と `getcpu`（コアとノード）も扱う。互換レイヤ自身のメモリとページテーブルは動かさない。
-
-単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
-形式検証：`python3 verify/z3/check.py`、Coq の証明は `verify/coq/check.sh`（`coqc` が要る）、TLA+ は `verify/README.md` を参照。
-
 ## CI とファジング（NR-03）
 
 `tools/ci.sh` が CI の中身で、GitHub Actions（`.github/workflows/ci.yml`）でも手元でも同じものを動かす。
