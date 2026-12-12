@@ -1,0 +1,281 @@
+//! syscall の処理のうち、アーキテクチャに依らない部分（詳細設計書 2.4）。x86-64 の入口（syscall.tsr）と、
+//! AArch64・RISC-V の入口（port/common/trap.tsr）が共有する（LR-10）。
+
+use kura_kernel.mm.phys
+use kura_kernel.object.types
+use kura_kernel.object.types.{cte, tcb}
+use kura_kernel.object.cspace
+use kura_kernel.object.untyped
+use kura_kernel.ipc.ipc
+use kura_kernel.sched.sched
+use kura_kernel.arch.cpu
+use kura_kernel.arch.smp
+use kura_kernel.stats
+use kura_kernel.invoke
+use kura_kernel.audit
+use kura_kernel.console
+use kura_abi
+
+/// デバッグ用 syscall を使えるか（リリースでは無効にできる、FR-11）
+pub static mut DEBUG_SYSCALLS: bool = true
+
+pub fn deny(tp: u64, label: u64, cptr: u64) -> u64 {
+    audit.record(kura_abi.AUD_PERMISSION_DENIED, tcb(tp).id, label, cptr)
+    kura_abi.E_PERMISSION_DENIED
+}
+
+/// Endpoint への Call が fastpath の条件を満たすか（5.3）。満たせば受信側の TCB を返す
+pub fn fastpath_target(ci: u64, tp: u64, ep: u64, now: u64) -> u64 {
+    let t = tcb(tp)
+    let tag = t.ctx[ipc.RSI]
+    if kura_abi.tag_extra_caps(tag) != 0 || kura_abi.tag_length(tag) > 4 || t.ctx[ipc.R13] != 0 { return 0 }
+    if ipc.q_state(ep) != types.EP_RECV { return 0 }
+    let rp = phys.rd64(ep) & !3
+    let r = tcb(rp)
+    if r.affinity as u64 != ci || r.reply == 0 || r.bound_notification != 0 { return 0 }
+    match sched.highest_priority(ci) {
+        Some(p) => if (r.priority as u64) < p { return 0 }
+        None => {}
+    }
+    if r.vspace_root.cap.typ() != kura_abi.OBJ_VSPACE || r.vspace_root.cap.w1 == 0 { return 0 }
+    // 受信側が自分の予算か、借りる予算を持つこと
+    let sc = if r.sched_context != 0 { r.sched_context } else { t.sched_context }
+    if sc == 0 || sched.sc_available(sc, now) == 0 { return 0 }
+    rp
+}
+
+/// syscall の本体（アーキテクチャに依らない部分）。呼出し元はロックを取り、予算を消費し（enter）、現在のスレッドの
+/// レジスタを TCB の ctx に退避してから呼ぶ。ctx の添字は ipc.RAX などの名前で、各アーキテクチャの入口が自分のレジスタを割り当てる
+pub fn dispatch(ci: u64, now: u64) {
+    let tp = sched.core(ci).current
+    if tp == 0 { return }
+    let t = tcb(tp)
+    // カーネルに戻ってきた印（FR-21 のウォッチドッグ）
+    t.syscalls += 1
+    if t.foreign_abi != 0 {
+        // 外部 ABI（Linux など）のスレッド：カーネルでは解釈せず、syscall フォールトとして fault_handler へ送る
+        ipc.send_fault(tp, kura_abi.L_FAULT_SYSCALL, 0, 0, t.ctx[ipc.RIP], now)
+        if tcb(tp).state != kura_abi.TS_READY { sched.core(ci).current = 0 }
+        return
+    }
+    let num = t.ctx[ipc.RAX]
+    let r13 = t.ctx[ipc.R13]
+    t.timeout_at = if r13 != 0 && (num == kura_abi.SYS_CALL || num == kura_abi.SYS_RECV || num == kura_abi.SYS_REPLY_RECV) { now + sched.ns_to_ticks(r13) } else { 0 }
+    if kura_abi.tag_reserved(t.ctx[ipc.RSI]) != 0 && num >= 1 && num <= 7 && num != kura_abi.SYS_RECV && num != kura_abi.SYS_NBRECV {
+        t.ctx[ipc.RAX] = kura_abi.E_INVALID_ARGUMENT
+        return
+    }
+    match num {
+        kura_abi.SYS_SEND | kura_abi.SYS_NBSEND | kura_abi.SYS_CALL => {
+            let cptr = t.ctx[ipc.RDI]
+            let slot = match cspace.lookup(t.cspace_root.cap.view(), cptr) {
+                Ok(s) => s
+                Err(e) => { t.ctx[ipc.RAX] = e; return }
+            }
+            let c = cte(slot).cap.view()
+            match c.typ() {
+                kura_abi.OBJ_ENDPOINT => {
+                    if !c.has(kura_abi.R_WRITE) {
+                        t.ctx[ipc.RAX] = deny(tp, kura_abi.tag_label(t.ctx[ipc.RSI]), cptr)
+                        return
+                    }
+                    let mut flags: u8 = 0
+                    if c.has(kura_abi.R_GRANT) { flags |= types.IPC_GRANT }
+                    if kura_abi.tag_extra_caps(t.ctx[ipc.RSI]) > 0 && !c.has(kura_abi.R_GRANT) {
+                        t.ctx[ipc.RAX] = deny(tp, kura_abi.tag_label(t.ctx[ipc.RSI]), cptr)
+                        return
+                    }
+                    if num == kura_abi.SYS_CALL {
+                        flags |= types.IPC_CALL
+                        let fast = fastpath_target(ci, tp, c.obj(), now)
+                        ipc.send(tp, c.obj(), c.w1, flags, true, now)
+                        // fastpath：スケジューラを通さず受信側へ直接切り替える
+                        if fast != 0 { direct_switch(ci, fast) }
+                    } else {
+                        ipc.send(tp, c.obj(), c.w1, flags, num == kura_abi.SYS_SEND, now)
+                    }
+                }
+                kura_abi.OBJ_NOTIFICATION => {
+                    if !c.has(kura_abi.R_WRITE) {
+                        t.ctx[ipc.RAX] = deny(tp, 0, cptr)
+                        return
+                    }
+                    ipc.signal(c.obj(), if c.w1 == 0 { 1 } else { c.w1 }, now)
+                    t.ctx[ipc.RAX] = kura_abi.OK
+                }
+                _ => {
+                    if num != kura_abi.SYS_CALL {
+                        t.ctx[ipc.RAX] = kura_abi.E_INVALID_CAPABILITY
+                        return
+                    }
+                    let r = invoke.invoke(tp, slot, now)
+                    tcb(tp).ctx[ipc.RAX] = r
+                    if kura_abi.tag_label(t.ctx[ipc.RSI]) != kura_abi.L_TCB_READ_REGISTERS { tcb(tp).ctx[ipc.RSI] = 0 }
+                }
+            }
+        }
+        kura_abi.SYS_RECV | kura_abi.SYS_NBRECV => do_recv(tp, num == kura_abi.SYS_RECV, now)
+        kura_abi.SYS_REPLY => {
+            t.ctx[ipc.RAX] = do_reply(tp, now)
+        }
+        kura_abi.SYS_REPLY_RECV => {
+            let cp = reply_caller(tp)
+            let ok = do_reply(tp, now) == kura_abi.OK
+            do_recv(tp, true, now)
+            // fastpath（5.3）：返信した相手へスケジューラを通さず直接切り替える（受信で止まり、相手が同じコアの最高優先度のとき）
+            if ok && tcb(tp).state != kura_abi.TS_READY { direct_switch(ci, cp) }
+        }
+        kura_abi.SYS_YIELD => {
+            t.ctx[ipc.RAX] = kura_abi.OK
+            // 同じ優先度の末尾に回す
+            sched.core(ci).current = 0
+            sched.enqueue(tp)
+        }
+        kura_abi.SYS_DEBUG_PUTC => {
+            // SAFETY: 起動時に一度だけ書かれる
+            if unsafe { DEBUG_SYSCALLS } { console.putc(t.ctx[ipc.RDI] as u8) }
+            t.ctx[ipc.RAX] = kura_abi.OK
+        }
+        kura_abi.SYS_DEBUG_PUTS => {
+            let b = ipc.ipc_buffer_pa(t)
+            let n = t.ctx[ipc.RDI]
+            // SAFETY: 起動時に一度だけ書かれる
+            if unsafe { DEBUG_SYSCALLS } && b != 0 && n <= 928 {
+                let mut i: u64 = 0
+                while i < n {
+                    let c = phys.rd8(b + 0x20 + i)
+                    if c == 10 { console.putc(13) }
+                    console.putc(c)
+                    i += 1
+                }
+                t.ctx[ipc.RAX] = kura_abi.OK
+            } else {
+                t.ctx[ipc.RAX] = kura_abi.E_INVALID_ARGUMENT
+            }
+        }
+        kura_abi.SYS_DEBUG_TIME => {
+            let ns = sched.ticks_to_ns(now)
+            t.ctx[ipc.RDX] = ns
+            t.ctx[ipc.R8] = cpu.rdtsc()
+            // 実時間（UNIX 時刻の ns、未設定なら 0）とその出どころ（FR-26）
+            t.ctx[ipc.R9] = kura_kernel.clock.realtime(ns)
+            t.ctx[ipc.R10] = kura_kernel.clock.source()
+            t.ctx[ipc.RAX] = kura_abi.OK
+        }
+        kura_abi.SYS_DEBUG_STATS => {
+            // 性能要件の測定値（デバッグ用）。RDI = 0：メモリ（PR-09）、1：割込みの遅延（PR-04、サイクル）、2：割込みの遅延の最大、3：Untyped の使用量、4・5：1・2 のうち待たされる理由がなかったもの、6・7：ロックの統計（PR-10）
+            // SAFETY: 起動時に一度だけ書かれる
+            if unsafe { DEBUG_SYSCALLS } {
+                let (a, b, c, d) = match t.ctx[ipc.RDI] {
+                    0 => stats.memory()
+                    1 => { let (n, p50, p99, p999, _) = stats.irq_latency(0); (n, p50, p99, p999) }
+                    2 => { let (n, _, _, _, mx) = stats.irq_latency(0); (n, mx, 0, 0) }
+                    4 => { let (n, p50, p99, p999, _) = stats.irq_latency(1); (n, p50, p99, p999) }
+                    5 => { let (n, _, _, _, mx) = stats.irq_latency(1); (n, mx, 0, 0) }
+                    // 6・7：コア RSI のビッグカーネルロックの統計（PR-10）。6：（取った回数, 待たされた回数, 待ったサイクル, 持っていたサイクル）、
+                    // 7：（最大の待ち, ロックを取らずに処理した syscall の数, 動いているコアの数, 0）
+                    6 => { let l = smp.lock_stats(t.ctx[ipc.RSI]); (l[0], l[1], l[2], l[4]) }
+                    7 => {
+                        let l = smp.lock_stats(t.ctx[ipc.RSI])
+                        // SAFETY: 起動時に書かれる
+                        (l[3], l[5], unsafe { smp.NCORES }, 0)
+                    }
+                    // 3：RSI の Untyped（とそこから作ったもの）の（大きさ、使っている量）
+                    3 => match cspace.lookup(t.cspace_root.cap.view(), t.ctx[ipc.RSI]) {
+                        Ok(sl) => if cte(sl).cap.typ() == kura_abi.OBJ_UNTYPED && !untyped.is_device(&cte(sl).cap) {
+                            let size = 1u64 << cte(sl).cap.size_bits()
+                            let free = stats.subtree_free(sl)
+                            (size, if size > free { size - free } else { 0 }, 0, 0)
+                        } else { (0, 0, 0, 0) }
+                        Err(_) => (0, 0, 0, 0)
+                    }
+                    _ => (0, 0, 0, 0)
+                }
+                t.ctx[ipc.RDX] = a
+                t.ctx[ipc.R8] = b
+                t.ctx[ipc.R9] = c
+                t.ctx[ipc.R10] = d
+                t.ctx[ipc.RAX] = kura_abi.OK
+            } else {
+                t.ctx[ipc.RAX] = kura_abi.E_ILLEGAL_OPERATION
+            }
+        }
+        kura_abi.SYS_DEBUG_HALT => {
+            // SAFETY: 同上
+            if unsafe { DEBUG_SYSCALLS } {
+                console.puts("kura: halt requested by user space, code ")
+                console.dec(t.ctx[ipc.RDI])
+                console.puts("\n")
+                cpu.halt(t.ctx[ipc.RDI] as u8)
+            }
+            t.ctx[ipc.RAX] = kura_abi.E_ILLEGAL_OPERATION
+        }
+        _ => {
+            // 1〜8 以外はフォールトとして通知する（2.4）
+            ipc.send_fault(tp, kura_abi.L_FAULT_BAD_SYSCALL, num, 0, t.ctx[ipc.RIP], now)
+        }
+    }
+}
+
+
+pub fn do_reply(tp: u64, now: u64) -> u64 {
+    let t = tcb(tp)
+    let rc = t.ctx[ipc.R12]
+    let slot = match cspace.lookup(t.cspace_root.cap.view(), rc) {
+        Ok(s) => s
+        Err(e) => return e
+    }
+    if cte(slot).cap.typ() != kura_abi.OBJ_REPLY { return kura_abi.E_INVALID_CAPABILITY }
+    ipc.do_reply(tp, cte(slot).cap.obj(), now)
+}
+
+/// tp が R12 で指す Reply の呼出し元（Reply でなければ 0）
+pub fn reply_caller(tp: u64) -> u64 {
+    let t = tcb(tp)
+    match cspace.lookup(t.cspace_root.cap.view(), t.ctx[ipc.R12]) {
+        Ok(s) => if cte(s).cap.typ() == kura_abi.OBJ_REPLY { types.reply(cte(s).cap.obj()).caller } else { 0 }
+        Err(_) => 0
+    }
+}
+
+/// 実行可能キューにいる tp を、このコアでいちばん優先度が高ければそのまま次に動かす（pick_next を通さない）
+pub fn direct_switch(ci: u64, tp: u64) {
+    if tp == 0 { return }
+    let r = tcb(tp)
+    if r.in_ready == 0 || r.affinity as u64 != ci { return }
+    match sched.highest_priority(ci) {
+        Some(p) => if (r.priority as u64) < p { return }
+        None => return
+    }
+    sched.dequeue(tp)
+    sched.core(ci).current = tp
+}
+
+pub fn do_recv(tp: u64, blocking: bool, now: u64) {
+    let t = tcb(tp)
+    let cptr = t.ctx[ipc.RDI]
+    let slot = match cspace.lookup(t.cspace_root.cap.view(), cptr) {
+        Ok(s) => s
+        Err(e) => { t.ctx[ipc.RAX] = e; return }
+    }
+    let c = cte(slot).cap.view()
+    if !c.has(kura_abi.R_READ) {
+        t.ctx[ipc.RAX] = deny(tp, 0, cptr)
+        return
+    }
+    match c.typ() {
+        kura_abi.OBJ_ENDPOINT => {
+            let rc = t.ctx[ipc.R12]
+            let rpl = if rc == 0 { 0 } else {
+                match cspace.lookup(t.cspace_root.cap.view(), rc) {
+                    Ok(s) => if cte(s).cap.typ() == kura_abi.OBJ_REPLY { cte(s).cap.obj() } else { t.ctx[ipc.RAX] = kura_abi.E_INVALID_CAPABILITY; return }
+                    Err(e) => { t.ctx[ipc.RAX] = e; return }
+                }
+            }
+            ipc.recv(tp, c.obj(), rpl, blocking, now)
+        }
+        kura_abi.OBJ_NOTIFICATION => ipc.wait(tp, c.obj(), blocking)
+        _ => t.ctx[ipc.RAX] = kura_abi.E_INVALID_CAPABILITY
+    }
+}
+

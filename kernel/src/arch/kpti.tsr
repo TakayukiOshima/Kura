@@ -170,3 +170,12 @@ pub fn verify(pml4u: u64) -> (bool, u64) {
     }
     (ok, n)
 }
+
+/// 起動の終わりの自己検査（boot.tsr から）：root task のユーザ用の表（VSpace の +4 KiB）で見えるカーネルのページは、
+/// 入口のコードと CPU の入口の領域と IDT だけ
+pub fn check_root(vs: u64) {
+    let (kok, kn) = verify(vs + 4096)
+    console.puts(if kok { "kura: KPTI: check OK: " } else { "kura: KPTI: check FAILED: " })
+    console.dec(kn)
+    console.puts(" kernel pages visible in the user page tables (no kernel data, stacks or physical memory map)\n")
+}
