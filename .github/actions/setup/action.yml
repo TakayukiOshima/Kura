@@ -1,5 +1,5 @@
 name: setup Kura toolchain
-description: Install QEMU/OVMF/clang, enable KVM, and build the Tsurugi compiler next to the checkout
+description: Install QEMU (x86-64, AArch64, RISC-V)/OVMF/clang, enable KVM, and build the Tsurugi compiler next to the checkout
 inputs:
   tsurugi-token:
     description: token with read access to TakayukiOshima/tsurugi
@@ -23,7 +23,7 @@ runs:
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends clang lld llvm qemu-system-x86 ovmf python3-cryptography swtpm swtpm-tools musl-tools
+        sudo apt-get install -y --no-install-recommends clang lld llvm qemu-system-x86 qemu-system-arm qemu-system-misc ovmf python3-cryptography swtpm swtpm-tools musl-tools
     - name: enable KVM
       shell: bash
       run: |

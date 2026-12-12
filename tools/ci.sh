@@ -3,7 +3,8 @@
 #   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号・libos。ファジング 3 種を含む）、カーネルに間接分岐がないことの検査と unsafe の監査、
 #                            Coq の証明の検査（verify/coq/check.sh、coqc が要る）、
 #                            再現可能ビルドの検証（LR-11：別の場所・別の環境で 2 回ビルドし直し、起動イメージが 1 バイトも違わないこと）
-#   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・TPM の封印と巻き戻し・ブートローダの更新・nginx・1 コア・2 コア）
+#   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・TPM の封印と巻き戻し・ブートローダの更新・nginx・1 コア・2 コア・
+#                            AArch64 と RISC-V への移植（LR-10））
 #   tools/ci.sh fuzz         QEMU でのファジング（カーネル・IPC・サーバと Linux 互換レイヤ）と、ホストでのカバレッジに導かれたファジング
 #                            （tools/covfuzz.py：パケット・ディスクの形式・ブロックサーバのジャーナル・カーネル・Linux 互換。
 #                            被験物ごとに KURA_COVFUZZ_SECS 秒、既定 60）
@@ -22,7 +23,8 @@ export TSR
 
 PACKAGES="abi boot compat/linux crypto kernel libos root servers/audit servers/blk servers/drv servers/fs servers/keys
 servers/attest servers/net servers/ntp servers/tpm servers/vblk servers/vnet servers/nvme servers/e1000e servers/vcon
-tests/fuzz tests/ktest"
+tests/fuzz tests/ktest
+kernel/port/aarch64 kernel/port/riscv64 libos/port/aarch64 libos/port/riscv64 tests/ptest/aarch64 tests/ptest/riscv64"
 
 unit() {
     for p in kernel abi crypto libos; do
@@ -74,6 +76,7 @@ integration() {
     KURA_SMP=1 KURA_IPC_STRESS=6 python3 tools/kura.py test-ipc-stress
     KURA_SMP=1 python3 tools/kura.py test
     KURA_SMP=2 python3 tools/kura.py test
+    python3 tools/kura.py test-port aarch64 riscv64
 }
 
 fuzz() {
