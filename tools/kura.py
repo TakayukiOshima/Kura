@@ -439,7 +439,8 @@ def check_cap():
     # Cap の中身を直に組み立てるのは null・new・take の 3 か所だけ（他はすべて Cap.new か derive を通る）
     lits = []
     for f in glob.glob(os.path.join(KURA, "kernel/**/*.tsr"), recursive=True):
-        if "/target/" in f:
+        # 移植（kernel/port）の src/ の多くは kernel/src へのシンボリックリンク：同じファイルを二度数えない
+        if "/target/" in f or (os.path.realpath(f) != os.path.abspath(f) and os.path.realpath(f).startswith(os.path.join(KURA, "kernel") + os.sep)):
             continue
         for i, l in enumerate(open(f).read().split("\n")):
             if re.search(r"\bCap \{ *w0", l):
