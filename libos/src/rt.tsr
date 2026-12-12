@@ -25,7 +25,7 @@ pub fn die_at(msg: &str, loc: &str) -> ! {
     }
     io.puts("\n")
     loop {
-        // SAFETY: 意図的に不正命令（ud2）を実行してフォールトを起こす
-        unsafe { asm("ud2", "") }
+        // 意図的に不正命令を実行してフォールトを起こす
+        kura_libos.arch.trap()
     }
 }

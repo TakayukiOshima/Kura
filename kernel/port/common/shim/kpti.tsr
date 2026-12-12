@@ -1,0 +1,12 @@
+//! AArch64・RISC-V（LR-10）：カーネルの表はユーザから見えない（AArch64 は TTBR1 の EL1 だけの項目、RISC-V は U ビットのない項目）。
+//! x86-64 の KPTI の自己検査の代わりに、root task の表のユーザの半分にカーネルのページがないことを確かめる。
+
+use kura_kernel.arch.cpu
+use kura_kernel.console
+
+pub fn check_root(vs: u64) {
+    let n = cpu.user_half_kernel_entries(vs)
+    console.puts(if n == 0 { "kura: user page tables: check OK: " } else { "kura: user page tables: check FAILED: " })
+    console.dec(n)
+    console.puts(" kernel mappings in the user half of the root task's page tables\n")
+}

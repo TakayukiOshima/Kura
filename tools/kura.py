@@ -13,6 +13,7 @@
   python3 tools/kura.py test-secureboot  # UEFI Secure Boot：未署名・改ざん・db にない鍵で署名したブートローダをファームウェアが拒むこと（FR-01）
   python3 tools/kura.py test-fw-ref      # ファームウェアの更新：ベンダが署名した PCR 0 の参照値から予測して、窓なしで封印し直すこと
   python3 tools/kura.py test-fw-update   # ファームウェアの更新：署名した申込みで次の 1 回だけ PCR 0 を見ない封印を作り、新しいファームウェアで封印し直すこと
+  python3 tools/kura.py test-port [aarch64|riscv64]  # AArch64・RISC-V 版のカーネルを QEMU の virt で起動し、移植の結合テスト（ptest）を行う（LR-10）
   python3 tools/kura.py test-dbx         # dbx の更新：KEK で署名した失効をブートローダが PCR 7 を予測して封印し直してから足し、失効したブートローダが拒まれること
 
 TPM を使う起動では毎回、ホストの検証者（tools/attest.py）がゲストの証明のエージェント（TCP 7700、ホストの KURA_ATTEST_PORT）に
@@ -131,6 +132,37 @@ def build_pkg(d, release=True):
     sh([TSR, "build"] + (["--release"] if release else []), cwd=os.path.join(KURA, d))
     prof = "release" if release else "debug"
     return os.path.join(KURA, d, "target", prof)
+
+
+# 移植（LR-10）：機械 → (QEMU, 機械の引数, initrd を置く物理アドレス)。カーネル・libos・ptest は機械ごとのマニフェストでビルドする
+PORTS = {
+    "aarch64": ("qemu-system-aarch64", ["-M", "virt,gic-version=2", "-cpu", "cortex-a72"], 0x4800_0000),
+    "riscv64": ("qemu-system-riscv64", ["-M", "virt"], 0x8800_0000),
+}
+
+
+def test_port(arch):
+    """AArch64・RISC-V 版：カーネルと ptest をビルドし、ptest を root task にした initrd で QEMU の virt を起動して結果を判定する"""
+    qemu_bin, margs, addr = PORTS[arch]
+    kdir = build_pkg(os.path.join("kernel", "port", arch))
+    tdir = build_pkg(os.path.join("tests", "ptest", arch))
+    os.makedirs(BUILD, exist_ok=True)
+    ird = os.path.join(BUILD, "port-%s.initrd" % arch)
+    with open(ird, "wb") as f:
+        f.write(mkinitrd([("root.elf", open(os.path.join(tdir, "kura_ptest"), "rb").read())]))
+    cmd = [qemu_bin] + margs + ["-m", "512", "-smp", "1", "-nographic", "-no-reboot", "-kernel", os.path.join(kdir, "kura_kernel"),
+                                "-device", "loader,file=%s,addr=0x%x,force-raw=on" % (ird, addr)]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=int(os.environ.get("KURA_TIMEOUT", "180")))
+        out = r.stdout.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"").decode("utf-8", "replace") + "\nkura: QEMU timed out\n"
+    with open(os.path.join(BUILD, "port-%s.log" % arch), "w") as f:
+        f.write(out)
+    print(out[out.find("kura: Kura microkernel"):] if "kura: Kura microkernel" in out else out)
+    ok = "PTEST: ALL PASSED" in out and "user page tables: check OK: 0 " in out and "FAIL" not in out and "KURA PANIC" not in out
+    print("\nkura: LR-10 port (%s)" % arch, "PASSED" if ok else "FAILED")
+    return ok
 
 
 def mkinitrd(files):
@@ -407,7 +439,8 @@ def check_cap():
     # Cap の中身を直に組み立てるのは null・new・take の 3 か所だけ（他はすべて Cap.new か derive を通る）
     lits = []
     for f in glob.glob(os.path.join(KURA, "kernel/**/*.tsr"), recursive=True):
-        if "/target/" in f:
+        # 移植（kernel/port）の src/ の多くは kernel/src へのシンボリックリンク：同じファイルを二度数えない
+        if "/target/" in f or (os.path.realpath(f) != os.path.abspath(f) and os.path.realpath(f).startswith(os.path.join(KURA, "kernel") + os.sep)):
             continue
         for i, l in enumerate(open(f).read().split("\n")):
             if re.search(r"\bCap \{ *w0", l):
@@ -2869,6 +2902,10 @@ def main():
         ok = all(c[1] for c in checks)
         print("\nkura: UEFI Secure Boot", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
+    elif cmd == "test-port":
+        arches = sys.argv[2:] or list(PORTS)
+        res = [test_port(a) for a in arches]
+        sys.exit(0 if all(res) else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)
         new_disk()

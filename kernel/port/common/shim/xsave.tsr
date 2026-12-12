@@ -1,0 +1,11 @@
+//! AArch64・RISC-V（LR-10）：ユーザの浮動小数点のレジスタは使わせない（AArch64 は CPACR_EL1.FPEN = 0、RISC-V は
+//! sstatus.FS = Off なので、使うとフォールトになる）。退避する領域はない（TCB の 2 KiB 目からは、整数のレジスタの残りを置く）。
+
+pub const X87: u64 = 1
+pub const SSE: u64 = 2
+pub const AVX: u64 = 4
+pub const HEADER_AT: u64 = 512
+pub const YMM_AT: u64 = 576
+
+pub fn mask() -> u64 { 0 }
+pub fn area() -> u64 { 0 }

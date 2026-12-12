@@ -1,0 +1,15 @@
+//! シリアルポート（QEMU の virt の PL011、物理アドレス 0x0900_0000）
+
+use kura_kernel.mm.phys
+
+const BASE: u64 = 0x0900_0000
+
+pub fn init() {}
+
+pub fn putc(c: u8) {
+    let mut n = 0
+    // SAFETY: PL011 のレジスタ（物理メモリの写像のデバイスの属性の範囲）。FR の bit 5（TXFF）が下りるまで待つ
+    while n < 100000 && unsafe { std.intrinsics.volatile_load(phys.va(BASE + 0x18) as *const u32) } & 0x20 != 0 { n += 1 }
+    // SAFETY: 同上（DR に書く）
+    unsafe { std.intrinsics.volatile_store(phys.va(BASE) as *mut u32, c as u32) }
+}

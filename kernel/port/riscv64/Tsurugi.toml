@@ -1,0 +1,22 @@
+[package]
+name = "kura_kernel"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+# RISC-V 版のカーネル（LR-10）。src/ は x86-64 版（../../src）と共通のモジュールへのリンクと、RISC-V の arch/ からなる
+std = "core"
+
+[target]
+kind = "freestanding"
+linker-script = "kernel.ld"
+asm = ["entry.S"]
+entry = "_start"
+# Tsurugi の [target] は x86-64 を前提にするので、clang の --target を後から上書きする（後のものが効く）。
+# カーネル・ユーザとも浮動小数点の命令を使わない（rv64imac）。カーネルは上位の仮想アドレスにあるので medany
+cflags = ["--target=riscv64-unknown-none-elf", "-march=rv64imac", "-mabi=lp64", "-mcmodel=medany", "-mno-relax", "-msmall-data-limit=0"]
+
+[dependencies]
+kura_abi = { path = "../../../abi" }
+
+[profile.release]
+overflow = "trap"

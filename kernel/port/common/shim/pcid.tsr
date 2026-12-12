@@ -1,0 +1,9 @@
+//! AArch64・RISC-V（LR-10）：アドレス空間の番号は TTBR0・satp の ASID（vspace.tsr が扱う）。x86-64 の PCID の名前だけを用意する。
+
+use kura_kernel.arch.cpu
+
+/// 新しい VSpace の ASID：前に同じ番号を使った VSpace の TLB の項目を消す
+pub fn new_vspace(asid: u64) { cpu.tlb_flush_asid(asid) }
+
+/// カーネルだけの表へ切り替える（VSpace を消す前）
+pub fn load_kernel(core: u64, kernel_root: u64) { cpu.load_kernel_space() }

@@ -3,6 +3,7 @@
 
 use kura_kernel.mm.phys
 use kura_kernel.arch.cpu
+use kura_kernel.arch.plat
 use kura_kernel.mm.vspace
 use kura_kernel.object.types
 use kura_kernel.object.types.{Cap, CapView, cte, tcb}
@@ -92,10 +93,6 @@ fn log2_floor(x: u64) -> u64 {
 }
 
 /// 物理範囲 [base, end) を、境界のそろった 2 の累乗の大きさの Untyped に分けて root の CNode に置く
-/// TPM のレジスタの物理アドレス（TCG PC Client Platform TPM Profile の固定の位置）
-const TPM_BASE: u64 = 0xFED4_0000
-const TPM_END: u64 = 0xFED4_5000
-
 fn give_untyped(cx: &mut Ctx, bi: &mut BootInfo, base: u64, end: u64, device: bool) {
     let mut b = (base + 4095) & !4095
     let e = end & !4095
@@ -299,7 +296,7 @@ pub fn init(h: &Handoff) {
         None => panic("initrd has no root.elf")
     }
     let relf = &img[off..off + len]
-    let e = match elf.parse(relf) { Some(x) => x, None => panic("root.elf is not an x86-64 ELF") }
+    let e = match elf.parse_machine(relf, cpu.ELF_MACHINE) { Some(x) => x, None => panic("root.elf is not an ELF for this CPU") }
     let mut k: u64 = 0
     while k < e.phnum {
         let ph = match elf.phdr(relf, &e, k) { Some(x) => x, None => panic("bad program header in root.elf") }
@@ -392,40 +389,24 @@ pub fn init(h: &Handoff) {
         }
         i += 1
     }
-    // デバイス領域：メモリマップにない物理アドレス（PCI の MMIO 窓と 64 ビットの窓）を、通常メモリとして使えない
-    // デバイス Untyped として渡す（基本設計書 5.1）。4 GiB 未満は I/O APIC・Local APIC・フラッシュ（0xFEC0_0000〜）を除く
-    let mut low_top: u64 = 0x10_0000
-    let mut top: u64 = 0x1_0000_0000
-    i = 0
-    while i < h.mem_count as usize {
-        let r = h.mem[i]
-        // RAM（使用可・ローダ・ACPI の表）の上端を求める。予約領域（ECAM など）はデバイス領域に含めてよい
-        if r.kind == boot.MEM_USABLE || r.kind == boot.MEM_LOADER || r.kind == boot.MEM_ACPI {
-            let e2 = r.base + r.len
-            if e2 <= 0x1_0000_0000 { if e2 > low_top { low_top = e2 } } else if e2 > top { top = e2 }
-        }
-        i += 1
-    }
-    low_top = (low_top + 0xF_FFFF) & !0xF_FFFF
-    let pbits = { let (a, _, _, _) = cpu.cpuid(0x8000_0008, 0); let b = a & 0xFF; if b < 36 { 36 } else if b > 46 { 46 } else { b } }
-    top = (top + 0x3FFF_FFFF) & !0x3FFF_FFFF
+    // デバイス領域：通常のメモリとして使えないデバイス Untyped として渡す範囲（基本設計書 5.1）。どこかは機械による（arch.plat）
+    let (dr, nd) = kura_kernel.arch.plat.device_regions(h)
     // SAFETY: 起動時（他のコアはまだ動いていない）
     unsafe {
-        vspace.DEV_RANGES[0] = [low_top, 0xFEC0_0000]
-        vspace.DEV_RANGES[1] = [top, 1u64 << pbits]
-        vspace.DEV_RANGES[2] = [TPM_BASE, TPM_END]
+        let mut q: usize = 0
+        while q < nd && q < 4 { vspace.DEV_RANGES[q] = dr[q]; q += 1 }
     }
-    give_untyped(&mut cx, bi, low_top, 0xFEC0_0000, true)
-    give_untyped(&mut cx, bi, top, 1u64 << pbits, true)
-    // TPM の TIS / CRB のレジスタ（0xFED4_0000〜、5 つの locality）。root task が TPM サーバにだけ渡す（SR-07）
-    give_untyped(&mut cx, bi, TPM_BASE, TPM_END, true)
-    console.puts("kura: device memory ")
-    console.hex(low_top)
-    console.puts("-0xfec00000, ")
-    console.hex(top)
-    console.puts("-")
-    console.hex(1u64 << pbits)
-    console.puts(", TPM 0xfed40000-0xfed45000\n")
+    console.puts("kura: device memory")
+    let mut q: usize = 0
+    while q < nd {
+        give_untyped(&mut cx, bi, dr[q][0], dr[q][1], true)
+        console.puts(if q == 0 { " " } else { ", " })
+        console.hex(dr[q][0])
+        console.puts("-")
+        console.hex(dr[q][1])
+        q += 1
+    }
+    console.puts("\n")
     bi.untyped_end = cx.next
     // メモリ使用量の測定（PR-09）用：RAM の合計（使えるメモリとローダのデータ）と、渡した Untyped のスロット
     let mut ram: u64 = 0
@@ -450,10 +431,10 @@ pub fn init(h: &Handoff) {
     t.priority = 255
     t.mcp = 255
     t.ctx[ipc.RIP] = e.entry
-    // SysV ABI：関数の入口で rsp ≡ 8 (mod 16)
-    t.ctx[ipc.RSP] = STACK_TOP - 8
+    // 関数の入口のスタックの位置（x86-64 の SysV ABI では rsp ≡ 8 (mod 16)、AArch64・RISC-V では 16 の倍数）
+    t.ctx[ipc.RSP] = STACK_TOP - cpu.ENTRY_SP_BIAS
     t.ctx[ipc.RDI] = BOOTINFO_VA
-    t.ctx[ipc.RFLAGS] = 0x202
+    t.ctx[ipc.RFLAGS] = cpu.USER_FLAGS
     t.ctx[ipc.KIND] = 1
     let now = kura_kernel.arch.cpu.rdtsc()
     // root task は CPU を占有できる（予算 = 周期 10 ms）
@@ -468,9 +449,6 @@ pub fn init(h: &Handoff) {
     console.puts(" initrd pages, entry ")
     console.hex(e.entry)
     console.puts(")\n")
-    // KPTI の自己検査：root task のユーザ用の表で見えるカーネルのページは、入口のコードと CPU の入口の領域と IDT だけ
-    let (kok, kn) = kura_kernel.arch.kpti.verify(cx.vs.obj() + 4096)
-    console.puts(if kok { "kura: KPTI: check OK: " } else { "kura: KPTI: check FAILED: " })
-    console.dec(kn)
-    console.puts(" kernel pages visible in the user page tables (no kernel data, stacks or physical memory map)\n")
+    // KPTI の自己検査（x86-64。root task のユーザ用の表で見えるカーネルのページ）
+    kura_kernel.arch.kpti.check_root(cx.vs.obj())
 }

@@ -1,0 +1,86 @@
+//! 機械ごとの物理アドレスの配置（x86-64 の PC）。boot.tsr が root task にデバイス Untyped として渡す範囲を決める。
+
+use kura_kernel.arch.cpu
+use kura_abi.boot
+use kura_abi.boot.Handoff
+
+/// TPM のレジスタの物理アドレス（TCG PC Client Platform TPM Profile の固定の位置）
+const TPM_BASE: u64 = 0xFED4_0000
+const TPM_END: u64 = 0xFED4_5000
+
+/// デバイス領域：メモリマップにない物理アドレス（PCI の MMIO 窓と 64 ビットの窓）。4 GiB 未満は I/O APIC・Local APIC・
+/// フラッシュ（0xFEC0_0000〜）を除く。TPM の TIS / CRB のレジスタ（0xFED4_0000〜、5 つの locality）は root task が TPM サーバにだけ渡す（SR-07）
+pub fn device_regions(h: &Handoff) -> ([4][2]u64, usize) {
+    let mut low_top: u64 = 0x10_0000
+    let mut top: u64 = 0x1_0000_0000
+    let mut i: usize = 0
+    while i < h.mem_count as usize {
+        let r = h.mem[i]
+        // RAM（使用可・ローダ・ACPI の表）の上端を求める。予約領域（ECAM など）はデバイス領域に含めてよい
+        if r.kind == boot.MEM_USABLE || r.kind == boot.MEM_LOADER || r.kind == boot.MEM_ACPI {
+            let e2 = r.base + r.len
+            if e2 <= 0x1_0000_0000 { if e2 > low_top { low_top = e2 } } else if e2 > top { top = e2 }
+        }
+        i += 1
+    }
+    low_top = (low_top + 0xF_FFFF) & !0xF_FFFF
+    let pbits = { let (a, _, _, _) = cpu.cpuid(0x8000_0008, 0); let b = a & 0xFF; if b < 36 { 36 } else if b > 46 { 46 } else { b } }
+    top = (top + 0x3FFF_FFFF) & !0x3FFF_FFFF
+    ([[low_top, 0xFEC0_0000], [top, 1u64 << pbits], [TPM_BASE, TPM_END], [0, 0]], 3)
+}
+
+// ---------------- CMOS の RTC（clock.init_rtc が使う） ----------------
+
+fn cmos(reg: u8) -> u64 {
+    // NMI を止めるビット（bit 7）は立てない
+    cpu.outb(0x70, reg)
+    cpu.inb(0x71) as u64
+}
+
+/// RTC を 1 回読む（更新中なら待つ）→（年, 月, 日, 時, 分, 秒）
+fn read_once() -> [6]u64 {
+    let mut i = 0
+    while i < 1_000_000 && cmos(0x0A) & 0x80 != 0 { i += 1 }
+    [cmos(0x09), cmos(0x08), cmos(0x07), cmos(0x04), cmos(0x02), cmos(0x00)]
+}
+
+fn bcd(v: u64) -> u64 { (v & 0xF) + (v >> 4) * 10 }
+
+
+/// RTC の時刻（UNIX 時刻の秒）。読めない・ありえない値なら 0
+pub fn rtc_seconds() -> u64 {
+    // 2 回続けて同じ値が読めるまで繰り返す（読んでいる間に秒が進むことがある）
+    let mut a = read_once()
+    let mut n = 0
+    loop {
+        let b = read_once()
+        let mut same = true
+        let mut k = 0
+        while k < 6 {
+            if a[k] != b[k] { same = false }
+            k += 1
+        }
+        if same || n > 8 { break }
+        a = b
+        n += 1
+    }
+    let stb = cmos(0x0B)
+    let binary = stb & 4 != 0
+    let h24 = stb & 2 != 0
+    let mut v: [6]u64 = a
+    let pm = v[3] & 0x80 != 0
+    v[3] &= 0x7F
+    if !binary {
+        let mut k = 0
+        while k < 6 { v[k] = bcd(v[k]); k += 1 }
+    }
+    if !h24 {
+        if v[3] == 12 { v[3] = 0 }
+        if pm { v[3] += 12 }
+    }
+    // 世紀のレジスタは機種ごとに違うので使わない（2000〜2099 年とみなす）
+    let y = 2000 + v[0]
+    if v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31 || v[3] > 23 || v[4] > 59 || v[5] > 60 { return 0 }
+    kura_kernel.clock.days_from_civil(y, v[1], v[2]) * 86400 + v[3] * 3600 + v[4] * 60 + v[5]
+}
+

@@ -239,6 +239,7 @@ caps の `kind = "notification"`（相手のサーバの Notification への sig
 - `restart_with = "drv"`：頼るサーバ（カンマ区切り、ポリシーで前に書いたものだけ）が再起動したら、続けて再起動する。後ろから止め、依存順に起動し直す。
 - `state_kib`：再起動をまたいで残す状態のページ（最大 64 KiB）。root task が持ち続け、再起動のたびに同じページを `STATE_VA` にマップする。
   - 再起動の回数と直前の理由（異常終了・ウォッチドッグ・連鎖）は ServerInfo で渡す。
+
 ゲストからの外向きの試験の相手として、`tools/kura.py` はホストの 17007 番（TCP）・17008 番（UDP）でエコーサーバを動かす。
 
 QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`python3 tools/kura.py test-numa` は 4 コア・2 NUMA ノード（各 512 MiB）で起動して T-13 を確かめる。サーバを動かすコアは `policy.toml` の `core` で指定する。
@@ -248,6 +249,26 @@ QEMU のコア数は環境変数 `KURA_SMP`（既定 4）で変えられる。`p
 
 単体テスト：各パッケージのディレクトリで `tsr test`（例：`kernel`、`crypto`、`abi`）。
 形式検証：`python3 verify/z3/check.py`、Coq の証明は `verify/coq/check.sh`（`coqc` が要る）、TLA+ は `verify/README.md` を参照。
+
+### AArch64・RISC-V への移植（LR-10）
+
+`python3 tools/kura.py test-port [aarch64|riscv64]` は移植版のカーネル（`kernel/port/<機械>`）・libos（`libos/port/<機械>`）・
+結合テスト（`tests/ptest`）をビルドし、ptest を root task にした initrd を QEMU の virt（1 コア、512 MiB）の決まった物理アドレス
+（`-device loader`）に置いて起動する。AArch64 は EL2 から EL1 へ下り、TTBR1 に物理メモリを写す（GICv2・物理タイマ・PL011・PL031・PSCI）。
+RISC-V は OpenSBI から S モードで入り、Sv48 の上半分に物理メモリを写す（SBI のタイマと電源断・16550・goldfish RTC）。
+
+| 試験 | 内容 | AArch64 | RISC-V |
+|---|---|---|---|
+| P-1 | 共通の boot.tsr が作った BootInfo で root task が動く | 合格 | 合格 |
+| P-2 | 別スレッドとの Call / ReplyRecv 2,000 往復（メッセージレジスタが壊れない） | 合格（TCG で 約 66 µs/往復） | 合格（TCG で 約 79 µs/往復） |
+| P-3 | Notification の badge（1 と 4 の OR） | 合格 | 合格 |
+| P-4 | タイムアウト 30 ms の Recv | 合格（Timeout） | 合格（Timeout） |
+| P-5 | タイマ割込みによる無限ループのスレッドの横取り | 合格 | 合格 |
+| P-6 | フォールト：未マップの読取り・読取専用への書込み（x86-64 と同じエラーコード）・未定義命令・浮動小数点 | 合格 | 合格 |
+| P-7〜P-9 | 同じ Frame の二重マップ（IllegalOperation）・revoke・2 MiB のページ | 合格 | 合格 |
+| P-10 | 機械の RTC からの壁時計 | 合格 | 合格 |
+
+カーネルは root task の表のユーザの半分にカーネルのページがないことを起動時に確かめる（`user page tables: check OK: 0`）。
 
 ## CI とファジング（NR-03）
 
@@ -268,7 +289,7 @@ tools/ci.sh fuzz
 - `unit`：カーネル・ABI・暗号・libos（非同期ランタイム）の単体テスト（`tsr test`）、カーネルに間接分岐（`call *`・`jmp *`）が 1 つもないことの検査（`python3 tools/kura.py check-indirect`、Spectre v2）、ケイパビリティを複製する操作がカーネルにないことの検査（`python3 tools/kura.py check-cap`、LR-05）、Coq の証明の検査（`verify/coq/check.sh`、SR-12：すべての証明が通り、主な定理が公理に頼っていないこと）と、全パッケージの `tsr audit`（`unsafe` に `// SAFETY:` のないものがあれば不合格）。
   単体テストには乱数による 3 つのファジングを含む：ケイパビリティの操作（retype・copy・mint・move・revoke・delete を 20,000 回、毎回 CDT の整合を検査、`kernel/src/tests.tsr`）、
   initrd の解析と ELF の解析（壊した入力 20,000 個ずつ、返す範囲がイメージの中に収まること、`abi/src/{boot,elf}.tsr`）。
-- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・`test-drivers`・`test-iommu`・1 コアの `test-ipc-stress`（6 回）・1 コアと 2 コアの `test`。
+- `integration`：`test`・`test-numa`（3 回）・`test-persist`・`test-tamper`・`test-unsigned`・`test-tpm-seal`・`test-rollback`・`test-loader-update`・`test-nginx`・`test-drivers`・`test-iommu`・1 コアの `test-ipc-stress`（6 回）・1 コアと 2 コアの `test`・AArch64 と RISC-V の `test-port`（LR-10）。
 - `fuzz`（`python3 tools/kura.py test-fuzz`）：QEMU の中でのファジング。ktest の代わりにファジング用のサーバ（`tests/fuzz`）を、hello-linux の代わりに `tests/linux/fuzz.c` を入れて起動する。
   - カーネル・IPC・サーバ：毎回、使い捨ての砂場（CNode・Untyped・各種オブジェクト・実際のファイル・ネットワーク・鍵・監査サーバへの送信権）を作り、
     被験スレッドに乱数の syscall（番号・ケイパビリティのアドレス・タグ・メッセージ・IPC バッファの中身）を呼ばせる。40 回の後、
@@ -570,7 +591,8 @@ SMP の試験（FR-10）：
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
 | LR-05 | ○ | Cap は Copy・Clone を持たない型で、新しいケイパビリティは `derive()`（権限を縮めた子）でしか作れない。複製の `dup()` は廃止した。読むだけのときは `CapView`（Copy だが Cap に戻せず、スロットに入れられない写し）を使い、移動は元を空にする `take()` で行う。CI（`tools/kura.py check-cap`）で、Cap に derive がないこと・`dup` がないこと・Cap を語から組み立てるのが `null`・`new`・`take` だけであること・CapView から Cap を作れないことを確かめる |
 | LR-08 | ○ | 非同期ランタイム `kura_libos.task`：1 本のスレッドの上で多数のタスク（`Task` を実装する状態機械）を進める、ヒープを使わない実行器（64 タスク）。タスクは Notification のビット・時刻・子タスクの終了を待ち、動けるタスクがなければ実行器は Notification の受信（期限つき）でカーネルの中で眠る（忙しく回らない）。構造化並行性：親は子孫がすべて終わるまで終わったことにならず、取り消すと子孫ごと（深い方から、各タスクの `cancel` を呼んで）取り消され、子孫でないタスクは取り消せない。届いたビットは待つタスクの 1 つに渡し、待つタスクがなければ残す。起こすもののないタスクだけが残れば行き詰まりとして返す。単体テスト 7 件（偽の時計と事象で）と ktest の LR-08。言語の `async`・`await`（コンパイラによる状態機械への変換）は Tsurugi v0.1 が未対応（E2019）なので、状態機械は手で書く。実行器はタスクの型について総称的で `dyn` を使わず、種類の違うタスクは列挙型にまとめる |
-| LR-10、LR-12 | × | AArch64・RISC-V、検証用 IR の出力 |
+| LR-10 | △ | AArch64（`kernel/port/aarch64`）と RISC-V（RV64・Sv48、`kernel/port/riscv64`）。オブジェクト・CDT・IPC・スケジューラ・invocation・syscall の本体・root task の構築は x86-64 版とソースを共有し（`kernel/src` へのシンボリックリンク）、機械に依る部分（例外の入口・ページテーブルの形・TLB・タイマ・割込み・UART・RTC）だけを `arch/` に書く。共通の層（`kernel/port/common`：Device Tree の解析、4 段の表、トラップの振り分け、ユーザへ戻る前のスケジューリング）は 2 つの移植で共有する。QEMU の virt で移植の結合テスト（`tests/ptest`、下記）がどちらも通る。制限：1 コアだけ（SMP なし）、IOMMU（SMMU・RISC-V IOMMU）なし、デバイスの割込みの転送（GIC の SPI・PLIC）なし（ドライバのサーバは動かない）、UEFI・Secure Boot・TPM なし（QEMU の `-kernel` で直接起動し、イメージは検証しない）、カーネルの物理メモリの写像は RWX、ユーザの浮動小数点は使えない（触るとフォールト）、CET・PCID・KPTI などの x86-64 の対策は対象外（AArch64 は TTBR0/TTBR1 で、RISC-V は U ビットのないカーネルの項目で分ける） |
+| LR-12 | × | 検証用 IR の出力 |
 | LR-11 | ○ | 再現可能ビルドの検証（`tools/kura.py repro`・`verify-image`、上記）。別の場所・別の環境で 2 回ビルドし直し、起動イメージが 1 バイトも違わないことを CI で毎回確かめる。コンパイラ・リンカの版の固定は対象外 |
 | NR-01 | ○ | 異常終了から 約 3 ms で再起動（T-05） |
 | NR-03 | ○ | 単体テスト（ケイパビリティ操作・initrd・ELF のファジングを含む）・`tsr audit`・QEMU の結合テスト・QEMU の中での syscall / IPC / Linux 互換のファジングと、ホストでのカバレッジに導かれたファジング（パケット・ディスクの形式・ブロックサーバのジャーナルと電源断・カーネルの IPC とケイパビリティ・Linux 互換レイヤ）。`tools/ci.sh` と GitHub Actions（`TSURUGI_TOKEN` が必要） |

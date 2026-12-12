@@ -1,0 +1,31 @@
+//! 命令に依る部分（x86-64）。syscall 命令・時刻のカウンタ・コアの番号・意図したフォールト。
+//! AArch64・RISC-V 向けのビルド（port/）はこのファイルだけを差し替える（LR-10）
+
+/// スレッドの関数の入口のスタックの位置のずれ（SysV ABI：rsp ≡ 8 (mod 16)）
+pub const ENTRY_SP_BIAS: u64 = 8
+
+/// syscall 命令を実行する。p は sys.Regs（RAX, RDI, RSI, RDX, R8, R9, R10, R12, R13 の順）を指し、戻りの RAX〜R10 を書き戻す
+pub fn syscall(p: u64) {
+    // SAFETY: p は有効な Regs を指す。syscall は RCX・R11 を壊し、R12・R13 は入力として使う
+    unsafe {
+        asm("movq 0($0), %rax\n movq 8($0), %rdi\n movq 16($0), %rsi\n movq 24($0), %rdx\n movq 32($0), %r8\n movq 40($0), %r9\n movq 48($0), %r10\n movq 56($0), %r12\n movq 64($0), %r13\n syscall\n movq %rax, 0($0)\n movq %rdi, 8($0)\n movq %rsi, 16($0)\n movq %rdx, 24($0)\n movq %r8, 32($0)\n movq %r9, 40($0)\n movq %r10, 48($0)", "{r15},~{rax},~{rdi},~{rsi},~{rdx},~{r8},~{r9},~{r10},~{r12},~{r13},~{rcx},~{r11},~{memory}", p)
+    }
+}
+
+pub fn rdtsc() -> u64 {
+    // SAFETY: ユーザモードでも TSC は読める
+    unsafe { asm("rdtsc\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},~{rdx}") }
+}
+
+/// このスレッドが動いているコアの Local APIC ID（CPUID 1 の EBX 31:24。ユーザモードでも読める）
+pub fn apic_id() -> u64 {
+    // SAFETY: cpuid は副作用のない命令。RBX は退避して使う
+    let b = unsafe { asm("movl $$1, %eax\n xorl %ecx, %ecx\n movq %rbx, %rsi\n cpuid\n xchgq %rbx, %rsi", "={rsi},~{rax},~{rcx},~{rdx}") }
+    (b >> 24) & 0xFF
+}
+
+/// 不正命令（ud2）でフォールトを起こす
+pub fn trap() {
+    // SAFETY: 意図的に不正命令を実行してフォールトを起こす
+    unsafe { asm("ud2", "") }
+}

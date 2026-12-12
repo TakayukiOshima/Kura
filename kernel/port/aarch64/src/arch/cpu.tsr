@@ -1,0 +1,225 @@
+//! AArch64 の命令の薄い包みと、機械（QEMU の virt、GICv2、汎用タイマ）に依る部分（LR-03、LR-10）。
+//! unsafe はこのモジュールと uart・plat に閉じ込める（LR-02）。カーネルは EL1、ユーザは EL0 で動く。
+
+use kura_kernel.mm.phys
+use kura_kernel.arch.smp
+use kura_abi
+
+pub const NAME: &str = "aarch64"
+/// root task の ELF の機械の種類（EM_AARCH64）
+pub const ELF_MACHINE: u64 = 183
+/// ユーザの関数の入口で SP は 16 の倍数
+pub const ENTRY_SP_BIAS: u64 = 0
+/// SPSR はカーネルが決める（EL0t、割込み許可）ので使わない
+pub const USER_FLAGS: u64 = 0
+/// svc の後の ELR_EL1 は次の命令を指す
+pub const SYSCALL_PC_ADVANCE: u64 = 0
+/// カーネルは TTBR1 の別の表を使い、VSpace（TTBR0）にはカーネルの項目を写さない
+pub const KERNEL_HALF_SHARED: bool = false
+/// 物理メモリの写像の先頭（TTBR1 の領域、entry.S と kernel.ld と同じ）
+pub const PHYS_OFFSET: u64 = 0xFFFF_0000_0000_0000
+/// QEMU の loader（-device loader,file=initrd,addr=…）が initrd を置く物理アドレス
+pub const INITRD_PA: u64 = 0x4800_0000
+/// ELF のカーネルでは QEMU は Device Tree を RAM の先頭に置く（x0 に渡さない）
+pub const DTB_FALLBACK: u64 = 0x4000_0000
+
+const GICD: u64 = 0x0800_0000
+const GICC: u64 = 0x0801_0000
+/// EL1 の物理タイマの割込み（PPI 14）
+const TIMER_IRQ: u64 = 30
+
+pub fn rdtsc() -> u64 {
+    // SAFETY: 汎用タイマのカウンタの読出し（副作用なし）。isb で先行する命令の後に読む
+    unsafe { asm("isb\n mrs $0, cntpct_el0", "=r") }
+}
+
+pub fn counter_hz() -> u64 {
+    // SAFETY: カウンタの周波数の読出し
+    unsafe { asm("mrs $0, cntfrq_el0", "=r") }
+}
+
+pub fn hlt_forever() -> ! {
+    loop {
+        // SAFETY: 割込みを止めて待つだけ
+        unsafe { asm("msr daifset, #0xf\n wfi", "") }
+    }
+}
+
+/// 止まる（PSCI の SYSTEM_OFF。QEMU は終わる）。code は結合テストの出力で区別する
+pub fn halt(code: u8) -> ! {
+    // SAFETY: PSCI の呼出し（QEMU の virt は EL2 がないとき hvc で受ける）
+    unsafe { asm("hvc #0", "{x0},~{x1},~{x2},~{x3}", 0x8400_0008u64) }
+    hlt_forever()
+}
+
+// ---------------- 例外・割込み ----------------
+
+extern "C" {
+    /// entry.S：例外の入口の表・カーネルのイメージの範囲のアドレス
+    fn kura_vectors_addr() -> u64
+    fn kura_kernel_start() -> u64
+    fn kura_kernel_end() -> u64
+}
+
+pub fn init_traps() {
+    // SAFETY: 例外の入口の表（entry.S、2 KiB 境界）を VBAR_EL1 に置く。FP・SIMD は EL0・EL1 とも使わせない（CPACR_EL1.FPEN = 0）
+    unsafe {
+        let v = kura_vectors_addr()
+        asm("msr vbar_el1, $0\n msr cpacr_el1, xzr\n isb", "r", v)
+        // EL0 に仮想カウンタ（cntvct_el0）だけを読ませる（時刻、libos の rdtsc）
+        asm("mov x9, #2\n msr cntkctl_el1, x9\n isb", "~{x9}")
+    }
+}
+
+fn mmio_w(pa: u64, v: u32) {
+    // SAFETY: GIC のレジスタ（物理メモリの写像のデバイスの属性の範囲）
+    unsafe { std.intrinsics.volatile_store(phys.va(pa) as *mut u32, v) }
+}
+fn mmio_r(pa: u64) -> u32 {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_load(phys.va(pa) as *const u32) }
+}
+
+/// GICv2：分配器と CPU インタフェースを有効にし、タイマの割込みだけを許す（デバイスの割込みの転送はこの移植では未対応）
+pub fn init_irq() {
+    mmio_w(GICD, 0)
+    // PPI 14（INTID 30）を許可、優先度 0x80
+    mmio_w(GICD + 0x100, 1u32 << (TIMER_IRQ as u32))
+    let pr = GICD + 0x400 + (TIMER_IRQ & !3)
+    let sh = ((TIMER_IRQ & 3) * 8) as u32
+    mmio_w(pr, (mmio_r(pr) & !(0xFFu32 << sh)) | (0x80u32 << sh))
+    mmio_w(GICD, 1)
+    mmio_w(GICC + 0x04, 0xF0)
+    mmio_w(GICC, 1)
+    set_deadline(0xFFFF_FFFF_FFFF_FFFF)
+}
+
+/// 割込みを受け取る（ユーザ空間・アイドル）。タイマなら止める（ユーザへ戻るときに次の期限を設定し直す）
+pub fn handle_irq() {
+    let iar = mmio_r(GICC + 0x0C)
+    let id = (iar & 0x3FF) as u64
+    if id >= 1020 { return }
+    if id == TIMER_IRQ {
+        // SAFETY: タイマを止めるだけ
+        unsafe { asm("msr cntp_ctl_el0, xzr\n isb", "") }
+    }
+    mmio_w(GICC + 0x10, iar)
+}
+
+/// タイマの期限（カウンタの値。最大値なら止める）
+pub fn set_deadline(at: u64) {
+    // SAFETY: EL1 の物理タイマの設定
+    unsafe {
+        if at == 0xFFFF_FFFF_FFFF_FFFF {
+            asm("msr cntp_ctl_el0, xzr\n isb", "")
+        } else {
+            asm("msr cntp_cval_el0, $0\n mov x9, #1\n msr cntp_ctl_el0, x9\n isb", "r,~{x9}", at)
+        }
+    }
+}
+
+/// ESR_EL1 → フォールトの種類（0 は syscall）
+pub fn trap_label(esr: u64) -> u64 {
+    match (esr >> 26) & 0x3F {
+        0x15 => 0
+        0x20 | 0x24 => kura_abi.L_FAULT_PAGE
+        0x00 | 0x07 | 0x0E => kura_abi.L_FAULT_INVALID_OP
+        0x22 | 0x26 => kura_abi.L_FAULT_GP
+        _ => kura_abi.L_FAULT_OTHER
+    }
+}
+
+/// ESR_EL1 → x86-64 のページフォールトのエラーコードの形（ビット 0：権限の違反、1：書込み、2：ユーザ、4：命令の取出し）
+pub fn fault_error(esr: u64, addr: u64) -> u64 {
+    let ec = (esr >> 26) & 0x3F
+    let fsc = esr & 0x3F
+    let perm = if fsc >= 0x0C && fsc <= 0x0F { 1 } else { 0 }
+    let wr = if ec == 0x24 && esr & (1 << 6) != 0 { 2 } else { 0 }
+    let ifetch = if ec == 0x20 { 16 } else { 0 }
+    perm | wr | 4 | ifetch
+}
+
+// ---------------- アドレス空間（VMSAv8-64、4 KiB の粒度、48 ビット） ----------------
+
+/// 項目の属性：AttrIndx（MAIR の 0 = デバイス、1 = 通常のメモリ）、AP（bit 6 = EL0 から、bit 7 = 読取専用）、SH、AF、nG、PXN、UXN
+const VALID: u64 = 1
+const TABLE: u64 = 2
+const ATTR_DEV: u64 = 0 << 2
+const ATTR_MEM: u64 = 1 << 2
+const AP_EL0: u64 = 1 << 6
+const AP_RO: u64 = 1 << 7
+const SH_INNER: u64 = 3 << 8
+const AF: u64 = 1 << 10
+const NG: u64 = 1 << 11
+const PXN: u64 = 1u64 << 53
+const UXN: u64 = 1u64 << 54
+const ADDR: u64 = 0x0000_FFFF_FFFF_F000
+
+pub fn pte_valid(e: u64) -> bool { e & VALID != 0 }
+/// level（1〜4）の項目がページ・ブロック（次の表でない）か
+pub fn pte_leaf(e: u64, level: u64) -> bool { level == 1 || e & TABLE == 0 }
+pub fn pte_addr(e: u64) -> u64 { e & ADDR }
+pub fn pte_table(pa: u64) -> u64 { (pa & ADDR) | TABLE | VALID }
+pub fn pte_user(e: u64) -> bool { e & AP_EL0 != 0 }
+
+/// ユーザのページ（level 1）・2 MiB のブロック（level 2）。W と X を同時に持たない（SR-04）。カーネルは実行できない（PXN）
+pub fn pte_page(pa: u64, perm: u64, level: u64, device: bool) -> u64 {
+    let kind = if level == 1 { TABLE | VALID } else { VALID }
+    let attr = if device { ATTR_DEV } else { ATTR_MEM | SH_INNER }
+    let p = match perm {
+        kura_abi.MAP_R => AP_EL0 | AP_RO | UXN
+        kura_abi.MAP_RW => AP_EL0 | UXN
+        _ => AP_EL0 | AP_RO
+    }
+    (pa & ADDR) | kind | attr | p | AF | NG | PXN
+}
+
+/// 表を書き換えた後：表をたどる装置に見えるようにする
+pub fn pte_written() {
+    // SAFETY: メモリの順序の命令だけ
+    unsafe { asm("dsb ishst", "") }
+}
+
+pub fn tlb_flush_va(asid: u64, va: u64) {
+    // SAFETY: TLB の項目を消すだけ
+    unsafe { asm("dsb ishst\n tlbi vae1is, $0\n dsb ish\n isb", "r", (asid << 48) | ((va >> 12) & 0xFFF_FFFF_FFFF)) }
+}
+
+pub fn tlb_flush_asid(asid: u64) {
+    // SAFETY: 同上
+    unsafe { asm("dsb ishst\n tlbi aside1is, $0\n dsb ish\n isb", "r", asid << 48) }
+}
+
+pub fn tlb_flush_all() {
+    // SAFETY: 同上
+    unsafe { asm("dsb ishst\n tlbi vmalle1is\n dsb ish\n isb", "") }
+}
+
+/// ユーザのアドレス空間を載せる（TTBR0_EL1 に表と ASID）
+pub fn switch_space(root: u64, asid: u64) {
+    if smp.cur_vs() == root { return }
+    smp.set_cur_vs(root)
+    // SAFETY: root は VSpace の最上位の表、asid はその番号（16 ビットの ASID、TCR_EL1.AS = 1）
+    unsafe { asm("dsb ish\n msr ttbr0_el1, $0\n isb", "r", root | (asid << 48)) }
+}
+
+/// カーネルだけの表（ユーザの半分が空の表、ASID 0）にする
+pub fn load_kernel_space() {
+    if smp.cur_vs() == 0 { return }
+    smp.set_cur_vs(0)
+    // SAFETY: KERNEL_CR3 は起動時の表（恒等写像は外してあり、空）
+    unsafe { asm("dsb ish\n msr ttbr0_el1, $0\n isb", "r", smp.KERNEL_CR3) }
+}
+
+/// root task の表のユーザの半分に見えるカーネルのページの数（kpti.check_root）
+pub fn user_half_kernel_entries(root: u64) -> u64 {
+    // SAFETY: entry.S の関数（記号のアドレスを返すだけ）
+    let (s, e) = unsafe { (phys.pa_of(kura_kernel_start()), phys.pa_of(kura_kernel_end())) }
+    kura_kernel.mm.vspace.kernel_pages_in_user(root, s, e)
+}
+
+// ---------------- x86-64 だけの命令（keymem の起動時の処理。この移植では呼ばれない） ----------------
+
+pub fn invlpg(va: u64) { panic("invlpg is x86-64 only") }
+pub fn read_cr4() -> u64 { panic("CR4 is x86-64 only") }
+pub fn write_cr4(v: u64) { panic("CR4 is x86-64 only") }

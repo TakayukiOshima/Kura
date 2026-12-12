@@ -1,0 +1,10 @@
+[package]
+name = "kura_libos"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+# AArch64 版の libos（LR-10）。src/ は x86-64 版（../../src）へのリンクと、命令に依る arch.tsr だけからなる
+std = "core"
+
+[dependencies]
+kura_abi = { path = "../../../abi" }

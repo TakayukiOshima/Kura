@@ -1,22 +1,10 @@
-//! シリアルコンソール（COM1）。デバッグ出力とパニック時の情報出力に使う（FR-11）
+//! シリアルコンソール（装置は arch.uart：x86-64 では COM1）。デバッグ出力とパニック時の情報出力に使う（FR-11）
 
-use kura_kernel.arch.cpu
+use kura_kernel.arch.uart
 
-pub fn init() {
-    cpu.outb(0x3F9, 0x00)
-    cpu.outb(0x3FB, 0x80)
-    cpu.outb(0x3F8, 0x01)
-    cpu.outb(0x3F9, 0x00)
-    cpu.outb(0x3FB, 0x03)
-    cpu.outb(0x3FA, 0xC7)
-    cpu.outb(0x3FC, 0x0B)
-}
+pub fn init() { uart.init() }
 
-pub fn putc(c: u8) {
-    let mut n = 0
-    while (cpu.inb(0x3FD) & 0x20) == 0 && n < 100000 { n += 1 }
-    cpu.outb(0x3F8, c)
-}
+pub fn putc(c: u8) { uart.putc(c) }
 
 pub fn puts(s: &str) {
     let b = s.as_bytes()

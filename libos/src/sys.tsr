@@ -45,14 +45,8 @@ impl Regs {
     pub fn len(&self) -> u64 { kura_abi.tag_length(self.rsi) }
 }
 
-/// syscall 命令を実行する。r の内容を入力とし、戻りの RAX〜R10 を r に書き戻す
-pub fn syscall(r: &mut Regs) {
-    let p = r as *mut Regs as u64
-    // SAFETY: p は有効な Regs を指す。syscall は RCX・R11 を壊し、R12・R13 は入力として使う
-    unsafe {
-        asm("movq 0($0), %rax\n movq 8($0), %rdi\n movq 16($0), %rsi\n movq 24($0), %rdx\n movq 32($0), %r8\n movq 40($0), %r9\n movq 48($0), %r10\n movq 56($0), %r12\n movq 64($0), %r13\n syscall\n movq %rax, 0($0)\n movq %rdi, 8($0)\n movq %rsi, 16($0)\n movq %rdx, 24($0)\n movq %r8, 32($0)\n movq %r9, 40($0)\n movq %r10, 48($0)", "{r15},~{rax},~{rdi},~{rsi},~{rdx},~{r8},~{r9},~{r10},~{r12},~{r13},~{rcx},~{r11},~{memory}", p)
-    }
-}
+/// syscall 命令を実行する。r の内容を入力とし、戻りの RAX〜R10 を r に書き戻す（命令は arch.tsr）
+pub fn syscall(r: &mut Regs) { kura_libos.arch.syscall(r as *mut Regs as u64) }
 
 /// IPC バッファの仮想アドレス（すべてのスレッドで同じ位置。カーネルの boot.IPC_BUFFER_VA と同じ）
 pub const IPC_BUFFER_VA: u64 = 0x0000_7FFF_1000_0000
@@ -294,17 +288,11 @@ pub fn realtime_ns() -> (u64, u64) {
     (r.r9, r.r10)
 }
 
-pub fn rdtsc() -> u64 {
-    // SAFETY: ユーザモードでも TSC は読める
-    unsafe { asm("rdtsc\n shlq $$32, %rdx\n orq %rdx, %rax", "={rax},~{rdx}") }
-}
+/// 時刻のカウンタ（x86-64 では TSC）
+pub fn rdtsc() -> u64 { kura_libos.arch.rdtsc() }
 
-/// このスレッドが動いているコアの Local APIC ID（CPUID 1 の EBX 31:24。ユーザモードでも読める）
-pub fn apic_id() -> u64 {
-    // SAFETY: cpuid は副作用のない命令。RBX は退避して使う
-    let b = unsafe { asm("movl $$1, %eax\n xorl %ecx, %ecx\n movq %rbx, %rsi\n cpuid\n xchgq %rbx, %rsi", "={rsi},~{rax},~{rcx},~{rdx}") }
-    (b >> 24) & 0xFF
-}
+/// このスレッドが動いているコアの番号（x86-64 では Local APIC ID）
+pub fn apic_id() -> u64 { kura_libos.arch.apic_id() }
 
 pub fn halt(code: u64) -> ! {
     let mut r = Regs.new(kura_abi.SYS_DEBUG_HALT, code, 0)

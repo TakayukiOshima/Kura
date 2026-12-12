@@ -1,0 +1,16 @@
+//! 機械ごとの物理アドレスの配置（QEMU の virt、AArch64）
+
+use kura_kernel.mm.phys
+use kura_abi.boot.Handoff
+
+/// root task にデバイス Untyped として渡す範囲：virtio-mmio（0x0A00_0000〜）と PCIe の MMIO・ECAM（〜0x4000_0000）。
+/// カーネルが使う GIC・UART・RTC（0x0800_0000〜0x0A00_0000）は渡さない
+pub fn device_regions(h: &Handoff) -> ([4][2]u64, usize) {
+    ([[0x0A00_0000, 0x4000_0000], [0, 0], [0, 0], [0, 0]], 1)
+}
+
+/// PL031 の RTC（0x0901_0000）：UNIX 時刻の秒
+pub fn rtc_seconds() -> u64 {
+    // SAFETY: PL031 の RTCDR（デバイスの属性の範囲）
+    unsafe { std.intrinsics.volatile_load(phys.va(0x0901_0000) as *const u32) as u64 }
+}

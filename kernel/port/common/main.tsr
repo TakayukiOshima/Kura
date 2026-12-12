@@ -1,0 +1,129 @@
+//! Kura カーネルの AArch64・RISC-V 版の起動処理（LR-10）。オブジェクト・CDT・IPC・スケジューラ・invocation・
+//! syscall の本体・root task の構築（boot.tsr）は x86-64 版とソースを共有し、ここでは UEFI のブートローダの代わりに
+//! Device Tree と QEMU の virt マシンの決まった配置から Handoff を作る。コアは 1 つだけ動かす。
+
+use kura_kernel.console
+use kura_kernel.fdt
+use kura_kernel.arch.cpu
+use kura_kernel.arch.smp
+use kura_kernel.mm.phys
+use kura_kernel.mm.vspace
+use kura_kernel.sched.sched as sch
+use kura_kernel.boot
+use kura_kernel.clock
+use kura_abi.boot as hb
+use kura_abi.boot.{Handoff, MemRegion}
+
+extern "C" {
+    /// entry.S：ユーザへ戻る（kura_prepare_return で次のスレッドを決め、そのレジスタを戻す）
+    fn kura_return_to_user() -> !
+    /// リンカスクリプトが決めるカーネルのイメージの範囲（仮想アドレス、entry.S）
+    fn kura_kernel_start() -> u64
+    fn kura_kernel_end() -> u64
+}
+
+/// ブートローダの代わりに作る Handoff（boot.init に渡す）
+@align(4096)
+static mut HANDOFF: [4096]u8 = [0; 4096]
+
+@panic_handler
+fn kernel_panic(msg: &str, loc: &str) -> ! {
+    console.puts("\nKURA PANIC: ")
+    console.puts(msg)
+    console.puts("\n  at ")
+    console.puts(loc)
+    console.puts("\n")
+    cpu.halt(2)
+}
+
+fn add(h: &mut Handoff, base: u64, end: u64, kind: u64) {
+    if end <= base || h.mem_count as usize >= 128 { return }
+    h.mem[h.mem_count as usize] = MemRegion { base: base, len: end - base, kind: kind }
+    h.mem_count += 1
+}
+
+/// initrd の長さ：ヘッダの項目のうち最も後ろの終わり（最大 max バイト。壊れていれば 0）
+fn initrd_len(pa: u64, max: u64) -> u64 {
+    // SAFETY: pa..pa+max は RAM の中（QEMU の loader が置いた範囲を含む）で、起動処理の間は誰も書かない
+    let img = unsafe { phys.bytes(pa, max) }
+    let n = hb.initrd_count(img)
+    if n == 0 { return 0 }
+    let mut end: usize = 16 + n * 64
+    let mut i: usize = 0
+    while i < n {
+        match hb.initrd_entry(img, i) {
+            Some((_, off, len)) => if off + len > end { end = off + len }
+            None => return 0
+        }
+        i += 1
+    }
+    end as u64
+}
+
+/// entry.S の _start から呼ばれる（MMU を有効にし、カーネルの仮想アドレスで動いている）。dtb は Device Tree の物理アドレス
+@export
+extern "C" fn kura_port_main(dtb: u64, kernel_root: u64) {
+    // SAFETY: 単一コア・割込み禁止の起動処理の中で一度だけ書く
+    unsafe {
+        phys.PHYS_OFFSET = cpu.PHYS_OFFSET
+        vspace.KERNEL_PML4 = kernel_root
+        smp.KERNEL_CR3 = kernel_root
+    }
+    console.init()
+    console.puts("\nkura: Kura microkernel (Tsurugi) starting on ")
+    console.puts(cpu.NAME)
+    console.puts(" (QEMU virt, 1 core)\n")
+    let dt = if fdt.valid(dtb) { dtb } else { cpu.DTB_FALLBACK }
+    let info = fdt.parse(dt)
+    if info.mem_size == 0 { panic("no memory node in the device tree") }
+    let hz = if info.timebase != 0 { info.timebase } else { cpu.counter_hz() }
+    // SAFETY: entry.S の関数（記号のアドレスを返すだけ）
+    let (kvs, kve) = unsafe { (kura_kernel_start(), kura_kernel_end()) }
+    let kps = phys.pa_of(kvs)
+    let kpe = (phys.pa_of(kve) + 0x1F_FFFF) & !0x1F_FFFF
+    console.kv("dtb", dt)
+    console.kv("ram", info.mem_base)
+    console.kv("ram_mib", info.mem_size >> 20)
+    console.kv("kernel", kvs)
+    console.kv("timer_hz", hz)
+    console.puts("\n")
+
+    // SAFETY: HANDOFF は 4 KiB の静的な領域で、Handoff は 4096 バイト以下（abi の試験）。起動処理の間だけ使う
+    let h = unsafe { &mut *(&HANDOFF as *const [4096]u8 as u64 as *mut Handoff) }
+    h.magic = hb.HANDOFF_MAGIC
+    h.version = hb.HANDOFF_VERSION
+    h.phys_offset = cpu.PHYS_OFFSET
+    h.kernel_phys = kps
+    h.kernel_virt = kvs
+    h.kernel_size = kve - kvs
+    h.pml4_phys = kernel_root
+    h.tsc_hz = hz
+    // ブートローダの署名の検証・TPM・Secure Boot はこの移植にはない
+    h.verified = 0
+    h.random_seed = cpu.rdtsc()
+    let ram_end = info.mem_base + info.mem_size
+    let ird = cpu.INITRD_PA
+    let ilen = if ird >= kpe && ird + 0x100_0000 <= ram_end { initrd_len(ird, 0x100_0000) } else { 0 }
+    if ilen == 0 { panic("no initrd at the fixed address (QEMU -device loader)") }
+    h.initrd_phys = ird
+    h.initrd_len = ilen
+    let iend = (ird + ilen + 0xFFF) & !0xFFF
+    // RAM の先頭（ファームウェア・Device Tree）からカーネルの終わりまでと initrd はローダの領域、残りが使えるメモリ
+    add(h, info.mem_base, kpe, hb.MEM_LOADER)
+    add(h, kpe, ird, hb.MEM_USABLE)
+    add(h, ird, iend, hb.MEM_LOADER)
+    add(h, iend, ram_end, hb.MEM_USABLE)
+    console.puts("kura: boot images are not verified on this port (no UEFI Secure Boot / TPM)\n")
+
+    cpu.init_traps()
+    cpu.init_irq()
+    // SAFETY: 起動時に一度だけ書く
+    unsafe { sch.TSC_HZ = hz }
+    clock.init_rtc(sch.ticks_to_ns(cpu.rdtsc()))
+    boot.init(h)
+    // boot.init が外した恒等写像を TLB からも消す
+    cpu.tlb_flush_all()
+    console.puts("kura: entering user space\n")
+    // SAFETY: entry.S の関数。root task が実行可能になっている
+    unsafe { kura_return_to_user() }
+}

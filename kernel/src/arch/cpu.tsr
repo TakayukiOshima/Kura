@@ -1,5 +1,12 @@
 //! x86-64 の命令の薄い包み（LR-03）。unsafe はこのモジュールと gdt・apic・paging に閉じ込める（LR-02）。
 
+/// root task の ELF の機械の種類（e_machine）
+pub const ELF_MACHINE: u64 = 62
+/// ユーザの関数の入口のスタックの位置のずれ（SysV ABI：rsp ≡ 8 (mod 16)）
+pub const ENTRY_SP_BIAS: u64 = 8
+/// ユーザへ戻るときの RFLAGS（IF のみ）
+pub const USER_FLAGS: u64 = 0x202
+
 pub fn outb(port: u16, v: u8) {
     // SAFETY: I/O ポートへの書込み。呼出し元はシリアル・PIC など既知のポートのみを渡す
     unsafe { asm("outb %al, %dx", "{al},{dx}", v, port) }
@@ -104,4 +111,10 @@ pub fn fxsave(addr: u64) {
 pub fn fxrstor(addr: u64) {
     // SAFETY: addr は fxsave で書いた（または初期化した）領域
     unsafe { asm("fxrstor64 ($0)", "r,~{memory}", addr) }
+}
+
+/// QEMU の isa-debug-exit に終了コードを書いて止まる（デバッグ用 syscall、結合テストの終わり）
+pub fn halt(code: u8) -> ! {
+    outb(0xf4, code)
+    hlt_forever()
 }

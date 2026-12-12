@@ -1,0 +1,152 @@
+//! AArch64・RISC-V のカーネルの入口（LR-10）：ユーザ空間からの例外（syscall・フォールト）と割込み、カーネルの中の割込み
+//! （アイドル）、ユーザへ戻る前のスケジューリング。entry.S がユーザのレジスタを現在の TCB の ctx に退避してから呼ぶ。
+//! syscall の本体は x86-64 版と共有する（sys.dispatch）。コアは 1 つなので、ロック・コア間の要求はない。
+
+use kura_kernel.mm.phys
+use kura_kernel.object.types.{tcb}
+use kura_kernel.object.cnode
+use kura_kernel.ipc.ipc
+use kura_kernel.sched.sched
+use kura_kernel.arch.cpu
+use kura_kernel.sys
+use kura_kernel.audit
+use kura_kernel.console
+use kura_abi
+
+extern "C" {
+    /// entry.S：割込みを許して次の割込みまで待つ
+    fn kura_idle_wait()
+}
+
+/// 現在の TCB の仮想アドレス（entry.S が例外の入口で使う。0 ならユーザのスレッドはない）
+@export
+pub static mut kura_current_tcb: u64 = 0
+
+/// カーネルに入った時刻で、現在のスレッドの予算を消費する（7.2）
+fn enter() -> u64 {
+    let now = cpu.rdtsc()
+    let c = sched.core(0)
+    if c.current != 0 {
+        let sc = tcb(c.current).sched_context
+        if sc != 0 && now > c.last_entry { sched.sc_charge(sc, now - c.last_entry, now) }
+    }
+    // SAFETY: 1 コアで、割込みを止めたカーネルの中
+    unsafe { cnode.NOW = now }
+    now
+}
+
+/// ユーザ空間で起きた例外（kind = 0、cause・addr は機械の値）と割込み（kind = 1）
+@export
+extern "C" fn kura_port_trap(kind: u64, cause: u64, addr: u64) {
+    let now = enter()
+    if kind == 1 {
+        // タイマ（予算切れ・タイムアウト）：ユーザへ戻る前の kura_prepare_return で選び直す
+        cpu.handle_irq()
+        return
+    }
+    let tp = sched.core(0).current
+    if tp == 0 { return }
+    let label = cpu.trap_label(cause)
+    if label == 0 {
+        // syscall：命令の次から再開する（RISC-V の ecall は sepc が命令を指す）
+        tcb(tp).ctx[ipc.RIP] += cpu.SYSCALL_PC_ADVANCE
+        sys.dispatch(0, now)
+        return
+    }
+    sched.core(0).fault_count += 1
+    let t = tcb(tp)
+    let pc = t.ctx[ipc.RIP]
+    // x86-64 のページフォールトのエラーコードと同じ形にする（ビット 0：権限の違反、1：書込み、2：ユーザ、4：命令の取出し）
+    let err = cpu.fault_error(cause, addr)
+    if !(label == kura_abi.L_FAULT_PAGE && t.audit_flags & kura_abi.AUDIT_QUIET_PAGE_FAULT != 0) { audit.record(kura_abi.AUD_PROCESS_FAULT, t.id, label, addr) }
+    ipc.send_fault(tp, label, addr, err, pc, now)
+    if tcb(tp).state != kura_abi.TS_READY { sched.core(0).current = 0 }
+}
+
+/// カーネルの中（アイドルで待つ間）の割込み
+@export
+extern "C" fn kura_port_kernel_irq() { cpu.handle_irq() }
+
+/// カーネルの中の例外：カーネルの誤りなので止まる
+@export
+extern "C" fn kura_port_kernel_fault(cause: u64, addr: u64, pc: u64) {
+    console.puts("\nkura: kernel exception: cause ")
+    console.hex(cause)
+    console.puts(", address ")
+    console.hex(addr)
+    console.puts(", pc ")
+    console.hex(pc)
+    console.puts("\n")
+    panic("exception in the kernel")
+}
+
+/// ユーザへ戻る前（entry.S から）：期限の来たタイムアウト・補充を処理し、次に動かすスレッドを決め、そのアドレス空間と
+/// タイマを設定する。戻り値は動かす TCB の仮想アドレス（entry.S がそのレジスタを戻す）。動かすものがなければここで待つ
+@export
+extern "C" fn kura_prepare_return() -> u64 {
+    loop {
+        let now = cpu.rdtsc()
+        // SAFETY: 1 コアで、割込みを止めたカーネルの中
+        unsafe { cnode.NOW = now }
+        ipc.expire_timeouts(0, now)
+        sched.release_due(0, now)
+        let c = sched.core(0)
+        let cur = c.current
+        if cur != 0 {
+            let t = tcb(cur)
+            if t.state == kura_abi.TS_READY && sched.runnable(cur, now) {
+                match sched.highest_priority(0) {
+                    Some(p) => if p > t.priority as u64 {
+                        sched.enqueue_front(cur)
+                        c.current = 0
+                    }
+                    None => {}
+                }
+            } else {
+                if t.state == kura_abi.TS_READY && t.sched_context != 0 { sched.release_insert(0, t.sched_context) }
+                c.current = 0
+            }
+        }
+        if c.current == 0 {
+            let mut nxt = sched.pick_next(0)
+            while nxt != 0 && !sched.runnable(nxt, now) {
+                if tcb(nxt).state == kura_abi.TS_READY && tcb(nxt).sched_context != 0 { sched.release_insert(0, tcb(nxt).sched_context) }
+                nxt = sched.pick_next(0)
+            }
+            if nxt == 0 {
+                // アイドル：カーネルだけの表に切り替え（VSpace の解放に備える）、次の期限までタイマで待つ
+                cpu.load_kernel_space()
+                cpu.set_deadline(sched.next_deadline(0, now))
+                let t0 = cpu.rdtsc()
+                // SAFETY: entry.S の kura_idle_wait は割込みを許して待ち、割込みを止めて戻るだけ
+                unsafe { kura_idle_wait() }
+                sched.core(0).idle_ticks += cpu.rdtsc() - t0
+                continue
+            }
+            c.current = nxt
+        }
+        let tp = c.current
+        let t = tcb(tp)
+        if t.interrupt != 0 {
+            // L_TCB_INTERRUPT：ユーザへ戻る前に止め、フォールトとして fault_handler へ送る
+            t.interrupt = 0
+            ipc.send_fault(tp, kura_abi.L_FAULT_INTERRUPT, 0, 0, t.ctx[ipc.RIP], cpu.rdtsc())
+            if tcb(tp).state != kura_abi.TS_READY { c.current = 0 }
+            continue
+        }
+        let vs = &t.vspace_root.cap
+        if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 {
+            // アドレス空間のないスレッドは動かせない
+            t.state = kura_abi.TS_INACTIVE
+            c.current = 0
+            continue
+        }
+        cpu.switch_space(vs.obj(), vs.w1 & 0xFFF)
+        let n2 = cpu.rdtsc()
+        c.last_entry = n2
+        cpu.set_deadline(sched.next_deadline(0, n2))
+        // SAFETY: 1 コアで、割込みを止めたカーネルの中
+        unsafe { kura_current_tcb = phys.va(tp) }
+        return phys.va(tp)
+    }
+}

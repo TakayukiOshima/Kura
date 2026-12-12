@@ -1,0 +1,4 @@
+//! AArch64・RISC-V（LR-10）：投機実行の対策（x86-64 の IBRS・IBPB・KPTI）はこの移植では行わない。
+
+/// VSpace を消すときの記録（x86-64 では分岐予測を捨てるかの判断に使う）
+pub fn forget(root: u64) {}

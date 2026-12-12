@@ -1,0 +1,281 @@
+//! アドレス空間（詳細設計書 6章）の AArch64・RISC-V 版（LR-10）。VSpace（最上位の表）・PageTable・Frame の map と unmap、
+//! ASID の管理。どちらも 4 KiB のページ・9 ビットずつ 4 段の表（AArch64 は 48 ビットの VMSAv8-64、RISC-V は Sv48）なので、
+//! 表のたどり方は共通にし、項目の形（ビットの意味）だけを arch.cpu の pte_* に任せる。x86-64 版（kernel/src/mm/vspace.tsr）と
+//! 同じ検査をする：W と X を同時に持つ項目は作らない（SR-04）、鍵用の Frame は実行可でマップしない（SR-10）。
+
+use kura_kernel.mm.phys
+use kura_kernel.object.types.{Cap, CapView, cte}
+use kura_kernel.arch.cpu
+use kura_kernel.arch.iommu
+use kura_kernel.mm.keymem
+use kura_abi
+
+/// ASID から VSpace（最上位の表の物理アドレス）への対応表。0 番は「未割当」（6.2）
+pub static mut ASIDS: [4096]u64 = [0; 4096]
+/// カーネルの最上位の表（RISC-V では上半分を各 VSpace に写す。AArch64 ではカーネルは TTBR1 の別の表）
+pub static mut KERNEL_PML4: u64 = 0
+pub static mut ON_HW: bool = false
+/// デバイス領域（物理アドレスの範囲、起動時に boot が書く）。ここにある Frame はデバイスの属性（キャッシュなし）でマップする
+pub static mut DEV_RANGES: [4][2]u64 = [[0; 2]; 4]
+
+pub fn asid_alloc(vs: u64) -> u64 {
+    let mut i: usize = 1
+    while i < 4096 {
+        // SAFETY: 1 コアで、割込みを止めたカーネルの中
+        unsafe {
+            if ASIDS[i] == 0 {
+                ASIDS[i] = vs
+                return i as u64
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn asid_free(asid: u64) {
+    if asid > 0 && asid < 4096 {
+        // SAFETY: 同上
+        unsafe { ASIDS[asid as usize] = 0 }
+    }
+}
+
+pub fn asid_lookup(asid: u64) -> u64 {
+    if asid == 0 || asid >= 4096 { return 0 }
+    // SAFETY: 同上
+    unsafe { ASIDS[asid as usize] }
+}
+
+/// VSpace を初期化する：ユーザの半分を空にする。カーネルの表を共有する機械（RISC-V）では上半分をカーネルの表から写す
+pub fn init_vspace(root: u64) {
+    phys.zero(root, 4096)
+    // SAFETY: 起動時に一度だけ書かれる
+    let k = unsafe { KERNEL_PML4 }
+    if cpu.KERNEL_HALF_SHARED && k != 0 {
+        let mut i: u64 = 256
+        while i < 512 {
+            phys.wr64(root + i * 8, phys.rd64(k + i * 8))
+            i += 1
+        }
+    }
+}
+
+fn idx(va: u64, level: u64) -> u64 { (va >> (12 + 9 * (level - 1))) & 511 }
+
+/// level の表から次の段の表を得る（なければ 0）
+fn next(table: u64, va: u64, level: u64) -> u64 {
+    let e = phys.rd64(table + idx(va, level) * 8)
+    if !cpu.pte_valid(e) || cpu.pte_leaf(e, level) { return 0 }
+    cpu.pte_addr(e)
+}
+
+/// va（whole なら ASID 全体）の TLB の項目を消す
+pub fn flush(asid: u64, root: u64, va: u64, whole: bool) {
+    // SAFETY: 起動時に書かれる
+    if !unsafe { ON_HW } { return }
+    if whole { cpu.tlb_flush_asid(asid) } else { cpu.tlb_flush_va(asid, va) }
+}
+
+pub fn is_device_pa(pa: u64) -> bool {
+    let mut i = 0
+    while i < 4 {
+        // SAFETY: 起動時に一度だけ書かれる
+        let r = unsafe { DEV_RANGES[i] }
+        if pa >= r[0] && pa < r[1] { return true }
+        i += 1
+    }
+    false
+}
+
+/// Frame の Map（6.3）。frame_slot は Frame のスロット、vs は VSpace のケイパビリティ
+pub fn map_frame(frame_slot: u64, vs: CapView, vaddr: u64, perm: u64) -> u64 {
+    let f = &cte(frame_slot).cap
+    let size: u64 = 1u64 << f.size_bits()
+    if vaddr & (size - 1) != 0 { return kura_abi.E_ALIGNMENT }
+    if vaddr < kura_abi.USER_MIN || vaddr > kura_abi.USER_MAX - (size - 1) { return kura_abi.E_RANGE }
+    // シャドースタック（Intel CET）はこの機械にはない
+    if perm >= kura_abi.MAP_SHSTK { return kura_abi.E_INVALID_ARGUMENT }
+    if perm == kura_abi.MAP_RX && !f.has(kura_abi.R_EXECUTE) { return kura_abi.E_PERMISSION_DENIED }
+    // 鍵用の Frame は実行可でマップしない（SR-10）
+    if perm == kura_abi.MAP_RX && keymem.contains(f.obj()) { return kura_abi.E_PERMISSION_DENIED }
+    if perm == kura_abi.MAP_RW && !f.has(kura_abi.R_WRITE) { return kura_abi.E_PERMISSION_DENIED }
+    if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+    if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 { return kura_abi.E_INVALID_CAPABILITY }
+    let root = vs.obj()
+    let l3 = next(root, vaddr, 4)
+    if l3 == 0 { return kura_abi.E_FAILED_LOOKUP }
+    let l2 = next(l3, vaddr, 3)
+    if l2 == 0 { return kura_abi.E_FAILED_LOOKUP }
+    let (table, level) = if size == 0x20_0000 {
+        (l2, 2)
+    } else {
+        let l1 = next(l2, vaddr, 2)
+        if l1 == 0 { return kura_abi.E_FAILED_LOOKUP }
+        (l1, 1)
+    }
+    let ep = table + idx(vaddr, level) * 8
+    if cpu.pte_valid(phys.rd64(ep)) { return kura_abi.E_DELETE_FIRST }
+    // 検査をすべて通ってから状態を変える（4.2）
+    let asid = vs.w1 & 0xFFF
+    phys.wr64(ep, cpu.pte_page(f.obj(), perm, level, is_device_pa(f.obj())))
+    cpu.pte_written()
+    cte(frame_slot).cap.w1 = (vaddr & !0xFFF) | asid
+    kura_abi.OK
+}
+
+/// Frame の Unmap。マップされていなければ何もしない
+pub fn unmap_frame(frame_slot: u64) -> u64 {
+    let f = &cte(frame_slot).cap
+    let asid = f.mapped_asid()
+    if asid == 0 { return kura_abi.OK }
+    if asid == 0xFFF {
+        // IOSpace（この移植では作れない）
+        let w = f.w1
+        iommu.unmap((w >> 21) & 0xF, w >> 25, (w >> 12) & 0x1FF, f.obj())
+        cte(frame_slot).cap.w1 = 0
+        return kura_abi.OK
+    }
+    let vaddr = f.mapped_vaddr()
+    let size: u64 = 1u64 << f.size_bits()
+    let pa = f.obj()
+    let root = asid_lookup(asid)
+    if root != 0 {
+        let l3 = next(root, vaddr, 4)
+        let l2 = if l3 != 0 { next(l3, vaddr, 3) } else { 0 }
+        if l2 != 0 {
+            if size == 0x20_0000 {
+                let ep = l2 + idx(vaddr, 2) * 8
+                let e = phys.rd64(ep)
+                if cpu.pte_valid(e) && cpu.pte_leaf(e, 2) && cpu.pte_addr(e) == pa { phys.wr64(ep, 0) }
+            } else {
+                let l1 = next(l2, vaddr, 2)
+                if l1 != 0 {
+                    let ep = l1 + idx(vaddr, 1) * 8
+                    let e = phys.rd64(ep)
+                    if cpu.pte_valid(e) && cpu.pte_addr(e) == pa { phys.wr64(ep, 0) }
+                }
+            }
+        }
+        cpu.pte_written()
+        flush(asid, root, vaddr, false)
+    }
+    cte(frame_slot).cap.w1 = 0
+    kura_abi.OK
+}
+
+/// PageTable の Map：vaddr を覆う最初の欠けた段に、この表を入れる。cap の size_bits に段（3、2、1）を記録する
+pub fn map_table(pt_slot: u64, vs: CapView, vaddr: u64) -> u64 {
+    let p = &cte(pt_slot).cap
+    if vaddr > kura_abi.USER_MAX { return kura_abi.E_RANGE }
+    if p.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+    if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 { return kura_abi.E_INVALID_CAPABILITY }
+    let mut table = vs.obj()
+    let mut level: u64 = 4
+    while level > 1 {
+        let ep = table + idx(vaddr, level) * 8
+        let e = phys.rd64(ep)
+        if !cpu.pte_valid(e) {
+            phys.wr64(ep, cpu.pte_table(p.obj()))
+            cpu.pte_written()
+            let asid = vs.w1 & 0xFFF
+            let c = &mut cte(pt_slot).cap
+            c.w0 = (c.w0 & !(63u64 << 48)) | ((level - 1) << 48)
+            c.w1 = (vaddr & !0xFFF) | asid
+            return kura_abi.OK
+        }
+        if cpu.pte_leaf(e, level) { return kura_abi.E_DELETE_FIRST }
+        table = cpu.pte_addr(e)
+        level -= 1
+    }
+    kura_abi.E_DELETE_FIRST
+}
+
+pub fn unmap_table(pt_slot: u64) -> u64 {
+    let p = &cte(pt_slot).cap
+    let asid = p.mapped_asid()
+    if asid == 0 { return kura_abi.OK }
+    let level = p.size_bits()
+    let vaddr = p.mapped_vaddr()
+    let root = asid_lookup(asid)
+    if root != 0 && level >= 1 && level <= 3 {
+        // 親の表（level + 1 の段）までたどって項目を消す
+        let mut table = root
+        let mut l: u64 = 4
+        while l > level + 1 && table != 0 {
+            table = next(table, vaddr, l)
+            l -= 1
+        }
+        if table != 0 {
+            let ep = table + idx(vaddr, level + 1) * 8
+            let e = phys.rd64(ep)
+            if cpu.pte_valid(e) && cpu.pte_addr(e) == p.obj() { phys.wr64(ep, 0) }
+        }
+        cpu.pte_written()
+        flush(asid, root, vaddr, true)
+    }
+    let c = &mut cte(pt_slot).cap
+    c.w1 = 0
+    kura_abi.OK
+}
+
+/// ユーザ空間の仮想アドレスを物理アドレスに変換する。マップされていなければ None
+pub fn translate(root: u64, va: u64) -> Option[u64] {
+    let l3 = next(root, va, 4)
+    if l3 == 0 { return None }
+    let l2 = next(l3, va, 3)
+    if l2 == 0 { return None }
+    let e2 = phys.rd64(l2 + idx(va, 2) * 8)
+    if !cpu.pte_valid(e2) { return None }
+    if cpu.pte_leaf(e2, 2) { return Some((cpu.pte_addr(e2) & !0x1F_FFFF) + (va & 0x1F_FFFF)) }
+    let e1 = phys.rd64(cpu.pte_addr(e2) + idx(va, 1) * 8)
+    if !cpu.pte_valid(e1) { return None }
+    Some(cpu.pte_addr(e1) + (va & 0xFFF))
+}
+
+/// 自己検査（kpti.check_root）：VSpace の表でユーザが触れるページのうち、ユーザの範囲（USER_MAX まで）の外にあるもの・
+/// カーネルのイメージ [kb, ke) を指すものの数（0 であること）
+pub fn kernel_pages_in_user(root: u64, kb: u64, ke: u64) -> u64 {
+    let mut n: u64 = 0
+    let mut i4: u64 = 0
+    while i4 < 512 {
+        let e4 = phys.rd64(root + i4 * 8)
+        if cpu.pte_valid(e4) && !cpu.pte_leaf(e4, 4) {
+            let mut i3: u64 = 0
+            while i3 < 512 {
+                let e3 = phys.rd64(cpu.pte_addr(e4) + i3 * 8)
+                if cpu.pte_valid(e3) && !cpu.pte_leaf(e3, 3) {
+                    let mut i2: u64 = 0
+                    while i2 < 512 {
+                        let e2 = phys.rd64(cpu.pte_addr(e3) + i2 * 8)
+                        if cpu.pte_valid(e2) {
+                            if cpu.pte_leaf(e2, 2) {
+                                n += count_leaf(e2, (i4 << 39) | (i3 << 30) | (i2 << 21), kb, ke)
+                            } else {
+                                let mut i1: u64 = 0
+                                while i1 < 512 {
+                                    let e1 = phys.rd64(cpu.pte_addr(e2) + i1 * 8)
+                                    if cpu.pte_valid(e1) { n += count_leaf(e1, (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12), kb, ke) }
+                                    i1 += 1
+                                }
+                            }
+                        }
+                        i2 += 1
+                    }
+                } else if cpu.pte_valid(e3) {
+                    n += count_leaf(e3, (i4 << 39) | (i3 << 30), kb, ke)
+                }
+                i3 += 1
+            }
+        } else if cpu.pte_valid(e4) {
+            n += count_leaf(e4, i4 << 39, kb, ke)
+        }
+        i4 += 1
+    }
+    n
+}
+
+fn count_leaf(e: u64, va: u64, kb: u64, ke: u64) -> u64 {
+    if !cpu.pte_user(e) { return 0 }
+    let pa = cpu.pte_addr(e)
+    if va > kura_abi.USER_MAX || (pa >= kb && pa < ke) { 1 } else { 0 }
+}

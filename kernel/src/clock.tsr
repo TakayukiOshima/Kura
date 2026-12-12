@@ -1,9 +1,8 @@
 //! 実時間の時計（FR-26）。カーネルは起動からの時間（TSC）に足す差（OFFSET）だけを持つ：実時間 = 起動からの時間 + OFFSET。
-//! 起動時に CMOS の RTC（ファームウェアが保つ電池の時計、秒の精度）で決め、その後は ClockControl のケイパビリティを持つ
+//! 起動時に機械の RTC（x86-64 では CMOS の電池の時計、秒の精度。arch.plat）で決め、その後は ClockControl のケイパビリティを持つ
 //! サーバ（NTP サーバ）だけが L_CLOCK_SET で合わせ直せる。起動からの時間（単調な時計）は変わらない。
 //! 読むのは誰でもできる（SYS_DEBUG_TIME の R9 が実時間、R10 がその出どころ）
 
-use kura_kernel.arch.cpu
 use kura_kernel.console
 use kura_abi
 
@@ -47,16 +46,6 @@ pub fn set(unix_ns: u64, at_ns: u64, now_ns: u64) -> Result[i64, u64] {
     Ok(if before == 0 { 0 } else { (after as i64) - (before as i64) })
 }
 
-// ---------------- CMOS の RTC ----------------
-
-fn cmos(reg: u8) -> u64 {
-    // NMI を止めるビット（bit 7）は立てない
-    cpu.outb(0x70, reg)
-    cpu.inb(0x71) as u64
-}
-
-fn bcd(v: u64) -> u64 { (v & 0xF) + (v >> 4) * 10 }
-
 /// 1970-01-01 からの日数（グレゴリオ暦、y 年 m 月 d 日）
 pub fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
     let yy = if m <= 2 { y - 1 } else { y }
@@ -68,53 +57,10 @@ pub fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
     era * 146097 + doe - 719468
 }
 
-/// RTC を 1 回読む（更新中なら待つ）→（年, 月, 日, 時, 分, 秒）
-fn read_once() -> [6]u64 {
-    let mut i = 0
-    while i < 1_000_000 && cmos(0x0A) & 0x80 != 0 { i += 1 }
-    [cmos(0x09), cmos(0x08), cmos(0x07), cmos(0x04), cmos(0x02), cmos(0x00)]
-}
-
-/// RTC の時刻（UNIX 時刻の秒）。読めない・ありえない値なら 0
-pub fn rtc_seconds() -> u64 {
-    // 2 回続けて同じ値が読めるまで繰り返す（読んでいる間に秒が進むことがある）
-    let mut a = read_once()
-    let mut n = 0
-    loop {
-        let b = read_once()
-        let mut same = true
-        let mut k = 0
-        while k < 6 {
-            if a[k] != b[k] { same = false }
-            k += 1
-        }
-        if same || n > 8 { break }
-        a = b
-        n += 1
-    }
-    let stb = cmos(0x0B)
-    let binary = stb & 4 != 0
-    let h24 = stb & 2 != 0
-    let mut v: [6]u64 = a
-    let pm = v[3] & 0x80 != 0
-    v[3] &= 0x7F
-    if !binary {
-        let mut k = 0
-        while k < 6 { v[k] = bcd(v[k]); k += 1 }
-    }
-    if !h24 {
-        if v[3] == 12 { v[3] = 0 }
-        if pm { v[3] += 12 }
-    }
-    // 世紀のレジスタは機種ごとに違うので使わない（2000〜2099 年とみなす）
-    let y = 2000 + v[0]
-    if v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31 || v[3] > 23 || v[4] > 59 || v[5] > 60 { return 0 }
-    days_from_civil(y, v[1], v[2]) * 86400 + v[3] * 3600 + v[4] * 60 + v[5]
-}
 
 /// 起動時：RTC から実時間を決める（boot_ns は今の起動からの時間）
 pub fn init_rtc(boot_ns: u64) {
-    let s = rtc_seconds()
+    let s = kura_kernel.arch.plat.rtc_seconds()
     console.puts("kura: wall clock: ")
     if s == 0 {
         console.puts("no usable RTC; unset until NTP\n")
