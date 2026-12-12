@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Kura の CI（NR-03）。GitHub Actions（.github/workflows/ci.yml）と手元の両方で同じものを動かす。
 #   tools/ci.sh unit         ホストの単体テスト（カーネル・ABI・暗号・libos。ファジング 3 種を含む）、カーネルに間接分岐がないことの検査と unsafe の監査、
-#                            Coq の証明の検査（verify/coq/check.sh、coqc が要る）、
+#                            コンパイラの出力から作る検証用 IR が verify/coq/gen と一致することの検査（LR-12）と Coq の証明の検査（verify/coq/check.sh、coqc が要る）、
 #                            再現可能ビルドの検証（LR-11：別の場所・別の環境で 2 回ビルドし直し、起動イメージが 1 バイトも違わないこと）
 #   tools/ci.sh integration  QEMU での結合テストの一式（test・NUMA・永続化・改ざん・未署名・TPM の封印と巻き戻し・ブートローダの更新・nginx・1 コア・2 コア・
 #                            AArch64 と RISC-V への移植（LR-10））
@@ -35,6 +35,8 @@ unit() {
     python3 tools/kura.py check-indirect
     echo "== kernel: capabilities cannot be duplicated (LR-05)"
     python3 tools/kura.py check-cap
+    echo "== verification IR from the compiler output (LR-12)"
+    python3 tools/vir.py --check
     echo "== formal proofs (Coq, SR-12)"
     verify/coq/check.sh
     echo "== tsr audit: every unsafe site has a SAFETY comment"

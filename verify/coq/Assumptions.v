@@ -1,5 +1,5 @@
 (** 主な定理が公理（Axiom・Admitted）に頼っていないことを確かめる（check.sh が出力を検査する） *)
-From Kura Require Import CdtList CdtLinks Fastpath Rights.
+From Kura Require Import CdtList CdtLinks Fastpath Rights VirCap.
 Print Assumptions CdtList.insert_child_wf.
 Print Assumptions CdtList.unlink_wf.
 Print Assumptions CdtList.replace_wf.
@@ -18,3 +18,9 @@ Print Assumptions Fastpath.fast_tie.
 Print Assumptions Rights.chain_rights_subset.
 Print Assumptions Rights.chain_badge_fixed.
 Print Assumptions Rights.chain_badge_first.
+Print Assumptions VirCap.cap_derive_spec.
+Print Assumptions VirCap.cap_derive_fields.
+Print Assumptions VirCap.impl_chain_some.
+Print Assumptions VirCap.impl_chain_rights_subset.
+Print Assumptions VirCap.impl_chain_badge_fixed.
+Print Assumptions VirCap.impl_badge_only_when_allowed.

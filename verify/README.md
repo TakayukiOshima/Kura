@@ -1,7 +1,7 @@
 # Kura の形式検証（SR-12、詳細設計書 10.2）
 
-Tsurugi のコードから検証用の表現を出力する機能（LR-12）ができるまでは、対象の関数を手作業で写し、下の対応表で管理します。
-コードを変えたら、対応する記述も更新してください。
+Z3・TLA+ と Coq のモデル（`CdtList.v` など）は対象の関数を手作業で写したもので、下の対応表で管理します。コードを変えたら、対応する記述も更新してください。
+一部の関数は、手で写さずにコンパイラの出力から自動で作った定義について証明しています（下の「検証用 IR」、LR-12）。
 
 ## Z3（自動検証）：`python3 verify/z3/check.py`
 
@@ -31,7 +31,33 @@ Coq 8.18（`apt-get install coq`）。`check.sh` は全ファイルをコンパ�
 | `Fastpath.v` | `syscall.tsr` の `direct_switch`、`sched/sched.tsr` の `enqueue`・`dequeue`・`highest_priority`・`pick_next` | fast_restores・fast_is_highest・fast_eq_slow・slow_restores_when_alone・fast_tie | fastpath_equiv：キューに入れて直ちに外すと元に戻る。fastpath が動かすスレッドは実行可能なスレッドの中で最も高い優先度を持つ。同じ優先度の他のスレッドがなければ fastpath と slowpath の結果（キューと次に動くスレッド）は一致する。あるときの違いは同じ優先度の中の順番だけ |
 | `Rights.v` | `object/types.tsr` の `Cap.derive` | chain_rights_subset・chain_badge_fixed・chain_badge_first | derive を何回重ねても子孫の権限は根の権限の部分集合。一度付いた badge は後の連鎖で変わらない |
 
-モデルは Z3・TLA+ と同じく手作業で写したもので、Tsurugi のコードとの対応は上の表で管理します（自動の出力は LR-12）。
+| `VirCap.v` | `object/types.tsr` の `Cap.derive`（と呼び出す `Cap.new`・`typ`・`rights`・`size_bits`・`obj`）。**コンパイラの出力から自動で訳した定義**（`gen/KuraVir.v`） | cap_derive_spec・cap_derive_fields・impl_chain_some・impl_chain_rights_subset・impl_chain_badge_fixed・impl_badge_only_when_allowed | 64 ビットの値と正しい Option の判別子なら panic せずに返し、子の権限は `Rights.v` の derive_rights（親の権限 & mask）、種別・size_bits・オブジェクトは親と同じ、badge は derive_badge。生成されたコードを何回重ねても権限は根の部分集合で、一度付いた badge は変わらない。badge が付くのは Endpoint・Notification で badge がまだないときだけ |
+
+`VirCap.v` 以外のモデルは Z3・TLA+ と同じく手作業で写したもので、Tsurugi のコードとの対応は上の表で管理します。
+
+## 検証用 IR（LR-12）：`python3 tools/vir.py`
+
+`tools/vir.py` は Tsurugi コンパイラが出す LLVM IR（`tsr build --release --emit-llvm`。最適化の前の、MIR の基本ブロックをそのまま写した形）から、
+選んだカーネルの関数を取り出して次を作ります。
+
+- `build/verify/vir.json`：関数ごとの引数・基本ブロック・命令（呼び出し先は名前、定数は値に解決済み）
+- `verify/coq/gen/KuraVir.v`：各関数を N の上の Coq の関数に訳したもの。alloca を通る値は記号実行で追い、64 ビットの折返し・
+  シフトの幅を明示し、panic（実行時の検査の失敗）と unreachable は `None` にする。引数の構造体は読む欄（`Cap` は w0・w1）に分ける
+
+CI（`tools/ci.sh unit`）は毎回 `python3 tools/vir.py --check` で、今のコンパイラの出力から作り直したものがリポジトリの
+`gen/KuraVir.v` と 1 文字も違わないことを確かめてから、その上の証明（`VirCap.v`）を Coq で検査します。
+カーネルのコードを変えて生成物が変われば CI が止まり、生成し直すと証明が通らなくなるかどうかで影響が分かります
+（例：`Cap.derive` の `rights & mask` を `rights | mask` に変えると `--check` が不一致を報告し、生成し直すと `VirCap.v` の証明が失敗する）。
+
+訳の範囲：ループのない関数、整数の演算と符号なしの比較、`llvm.u*.with.overflow`、alloca と定数の添字のアドレス、引数の構造体の読取り、
+戻り値の構造体（`%ret`）への書込み、private な定数、訳す関数どうしの呼び出し。範囲の外（ループ、物理メモリの写像を通る読み書き、
+グローバル変数、符号付きの比較など）に当たるとエラーにする。`python3 tools/vir.py --survey` は、カーネルの関数のうち単独で
+（呼び出し先なしで）訳せるものの数を数える（現在 398 個中 32 個。残りは呼び出し先を一緒に訳す設定がないもの（231）、
+範囲の外の命令（65）、グローバル変数（61）など）。CDT・IPC・スケジューラのように物理メモリの上の構造を書き換える関数の
+自動の訳は対象外で、それらは引き続き手で写したモデル（上の表）で証明しています。
+
+信頼の基礎：証明はコンパイラの出力（最適化の前の LLVM IR）についてのもので、`tools/vir.py` の訳（LLVM IR の命令の意味を
+N の上の関数に写すこと）と、LLVM の最適化・コード生成は信頼しています。
 
 ## TLA+（モデル検査）
 
