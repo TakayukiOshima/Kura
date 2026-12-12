@@ -1,0 +1,22 @@
+[package]
+name = "kura_kernel"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+# AArch64 版のカーネル（LR-10）。src/ は x86-64 版（../../src）と共通のモジュールへのリンクと、AArch64 の arch/ からなる
+std = "core"
+
+[target]
+kind = "freestanding"
+linker-script = "kernel.ld"
+asm = ["entry.S"]
+entry = "_start"
+# Tsurugi の [target] は x86-64 を前提にするので、clang の --target を後から上書きする（後のものが効く）。
+# カーネルでは FP・SIMD のレジスタを使わない（ユーザの状態を退避せずに済むようにする）
+cflags = ["--target=aarch64-unknown-none-elf", "-mgeneral-regs-only"]
+
+[dependencies]
+kura_abi = { path = "../../../abi" }
+
+[profile.release]
+overflow = "trap"

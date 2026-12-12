@@ -1,0 +1,5 @@
+//! AArch64・RISC-V（LR-10）：ACPI の表は使わない（機械の情報は Device Tree、fdt.tsr）。
+
+pub fn rd32(pa: u64) -> u64 { 0 }
+pub fn rd64(pa: u64) -> u64 { 0 }
+pub fn find(rsdp: u64, s: &str) -> u64 { 0 }

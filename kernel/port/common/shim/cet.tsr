@@ -1,0 +1,6 @@
+//! AArch64・RISC-V（LR-10）：Intel CET はない（Arm の BTI・PAC、RISC-V の Zicfiss・Zicfilp は未対応）。
+
+pub fn ibt() -> bool { false }
+pub fn shstk() -> bool { false }
+/// L_TCB_SET_CET：この CPU にはない
+pub fn set(tp: u64, flags: u64, ssp: u64) -> u64 { kura_abi.E_ILLEGAL_OPERATION }

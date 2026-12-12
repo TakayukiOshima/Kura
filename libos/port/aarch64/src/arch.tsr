@@ -1,0 +1,35 @@
+//! 命令に依る部分（AArch64、LR-10）。syscall（svc）・時刻のカウンタ・コアの番号・意図したフォールト。
+//! カーネルの入口（kernel/port/aarch64/entry.S）が sys.Regs の各欄を次のレジスタとして受け取る：
+//! RAX → x8（番号・結果）、RDI → x0、RSI → x1、RDX → x2、R8 → x3、R9 → x4、R10 → x5、R12 → x6、R13 → x7
+
+/// スレッドの関数の入口のスタックの位置のずれ（AAPCS64：SP は 16 の倍数）
+pub const ENTRY_SP_BIAS: u64 = 0
+
+/// syscall（svc #0）を実行する。p は sys.Regs（RAX, RDI, RSI, RDX, R8, R9, R10, R12, R13 の順）を指し、戻りの RAX〜R10 を書き戻す
+pub fn syscall(p: u64) {
+    // SAFETY: p は有効な Regs を指す。カーネルは x0〜x8 のほかのレジスタを変えずに戻る
+    unsafe {
+        asm("ldr x8, [x9, #0]\n ldr x0, [x9, #8]\n ldr x1, [x9, #16]\n ldr x2, [x9, #24]\n ldr x3, [x9, #32]\n ldr x4, [x9, #40]\n ldr x5, [x9, #48]\n ldr x6, [x9, #56]\n ldr x7, [x9, #64]\n svc #0\n str x8, [x9, #0]\n str x0, [x9, #8]\n str x1, [x9, #16]\n str x2, [x9, #24]\n str x3, [x9, #32]\n str x4, [x9, #40]\n str x5, [x9, #48]", "{x9},~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{memory}", p)
+    }
+}
+
+/// 時刻のカウンタ（汎用タイマの仮想カウンタ。カーネルが CNTKCTL_EL1.EL0VCTEN で EL0 に読ませる）
+pub fn rdtsc() -> u64 {
+    // SAFETY: カウンタの読出し（副作用なし）
+    unsafe { asm("isb\n mrs $0, cntvct_el0", "=r") }
+}
+
+/// このスレッドが動いているコアの番号（この移植ではコアは 1 つ）
+pub fn apic_id() -> u64 { 0 }
+
+/// 未定義の命令（udf）でフォールトを起こす
+pub fn trap() {
+    // SAFETY: 意図的に未定義の命令を実行してフォールトを起こす
+    unsafe { asm("udf #0", "") }
+}
+
+/// 浮動小数点のレジスタに触れる（ユーザには許していないので、フォールトになるはず。移植の試験用）
+pub fn fp_probe() {
+    // SAFETY: 意図的に FP の命令を実行してフォールトを起こす
+    unsafe { asm(".arch_extension fp\n fmov d0, xzr", "~{d0}") }
+}

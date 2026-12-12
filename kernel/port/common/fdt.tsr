@@ -1,0 +1,97 @@
+//! Device Tree（FDT、Devicetree Specification 5 章）の最小限の読取り（LR-10）：RAM の範囲（/memory の reg）と
+//! 時計の周波数（/cpus の timebase-frequency）。入力は信頼しない前提で、範囲の外は読まない。
+
+use kura_kernel.mm.phys
+
+pub const MAGIC: u64 = 0xD00D_FEED
+const BEGIN_NODE: u64 = 1
+const END_NODE: u64 = 2
+const PROP: u64 = 3
+const NOP: u64 = 4
+const END: u64 = 9
+
+/// 読み取った値（見つからなければ 0）
+pub struct Info {
+    pub mem_base: u64
+    pub mem_size: u64
+    pub timebase: u64
+    pub total: u64
+}
+
+fn be32(pa: u64) -> u64 {
+    ((phys.rd8(pa) as u64) << 24) | ((phys.rd8(pa + 1) as u64) << 16) | ((phys.rd8(pa + 2) as u64) << 8) | (phys.rd8(pa + 3) as u64)
+}
+
+/// pa に FDT があるか
+pub fn valid(pa: u64) -> bool { pa != 0 && pa & 3 == 0 && be32(pa) == MAGIC }
+
+/// 名前 pa（NUL 終端、最大 n バイト）が s で始まるか
+fn starts(pa: u64, n: u64, s: &str) -> bool {
+    let b = s.as_bytes()
+    if b.len() as u64 > n { return false }
+    let mut i: usize = 0
+    while i < b.len() {
+        if phys.rd8(pa + i as u64) != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn name_is(pa: u64, n: u64, s: &str) -> bool { starts(pa, n, s) && (s.len() as u64 == n || phys.rd8(pa + s.len() as u64) == 0) }
+
+pub fn parse(pa: u64) -> Info {
+    let mut info = Info { mem_base: 0, mem_size: 0, timebase: 0, total: 0 }
+    if !valid(pa) { return info }
+    let total = be32(pa + 4)
+    let off_struct = be32(pa + 8)
+    let off_strings = be32(pa + 12)
+    let size_strings = be32(pa + 32)
+    let size_struct = be32(pa + 36)
+    if total > 0x10_0000 || off_struct >= total || off_strings >= total || size_struct > total - off_struct || size_strings > total - off_strings { return info }
+    info.total = total
+    let end = pa + off_struct + size_struct
+    let mut p = pa + off_struct
+    let mut depth: u64 = 0
+    // 深さ 1 の今のノードの種類：1 = memory、2 = cpus
+    let mut kind: u64 = 0
+    while p + 4 <= end {
+        let tok = be32(p)
+        p += 4
+        if tok == BEGIN_NODE {
+            let name = p
+            let mut n: u64 = 0
+            while name + n < end && phys.rd8(name + n) != 0 { n += 1 }
+            depth += 1
+            if depth == 2 {
+                kind = if starts(name, n, "memory") { 1 } else if name_is(name, n, "cpus") { 2 } else { 0 }
+            }
+            p = (name + n + 1 + 3) & !3
+        } else if tok == END_NODE {
+            if depth == 0 { break }
+            depth -= 1
+            if depth < 2 { kind = 0 }
+        } else if tok == PROP {
+            if p + 8 > end { break }
+            let len = be32(p)
+            let nameoff = be32(p + 4)
+            let val = p + 8
+            if len > end - val || nameoff >= size_strings { break }
+            let pn = pa + off_strings + nameoff
+            let pmax = size_strings - nameoff
+            // ルートの #address-cells・#size-cells は QEMU の virt では 2 なので、reg は (64 ビットの base, 64 ビットの size)
+            if depth == 2 && kind == 1 && name_is(pn, pmax, "reg") && len >= 16 && info.mem_size == 0 {
+                info.mem_base = (be32(val) << 32) | be32(val + 4)
+                info.mem_size = (be32(val + 8) << 32) | be32(val + 12)
+            }
+            if depth == 2 && kind == 2 && name_is(pn, pmax, "timebase-frequency") && len >= 4 {
+                info.timebase = if len >= 8 { (be32(val) << 32) | be32(val + 4) } else { be32(val) }
+            }
+            p = (val + len + 3) & !3
+        } else if tok == NOP {
+        } else {
+            // END か知らない値
+            break
+        }
+    }
+    info
+}

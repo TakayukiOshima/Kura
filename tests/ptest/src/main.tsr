@@ -1,0 +1,356 @@
+//! AArch64・RISC-V 版の Kura の結合テスト（LR-10）。root task として動き、BootInfo の Untyped からオブジェクトを作って、
+//! 共有したカーネルの中核（IPC・Notification・タイムアウト・スケジューラ・フォールト・CDT・アドレス空間）が
+//! この機械の入口（例外・タイマ・ページテーブル）と組み合わさって動くことを確かめる。
+//! 結果は "PTEST: ..." の行で出し、最後に "PTEST: ALL PASSED" を出して止まる（tools/kura.py port が判定する）。
+
+use kura_libos.{io, sys, inv}
+use kura_libos.arch
+use kura_abi
+use kura_abi.BootInfo
+use std.intrinsics
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! {
+    io.puts("PTEST: panic: ")
+    io.puts(msg)
+    io.puts(" at ")
+    io.puts(loc)
+    io.puts("\n")
+    sys.halt(1)
+}
+
+const CN: u64 = kura_abi.SLOT_CNODE
+const VS: u64 = kura_abi.SLOT_VSPACE
+const ME: u64 = kura_abi.SLOT_TCB
+
+static mut NEXT: u64 = 0
+static mut UT: u64 = 0
+static mut UT_BIG: u64 = 0
+static mut SCTL: u64 = 0
+static mut FAILS: u64 = 0
+
+fn slot() -> u64 {
+    // SAFETY: スロットを割り当てるのは root task の最初のスレッドだけ
+    unsafe {
+        NEXT += 1
+        NEXT - 1
+    }
+}
+
+fn result(id: &str, ok: bool, detail: &str) {
+    io.puts("PTEST: ")
+    io.puts(id)
+    io.puts(if ok { " PASS " } else { " FAIL " })
+    io.puts(detail)
+    io.puts("\n")
+    // SAFETY: 同上
+    if !ok { unsafe { FAILS += 1 } }
+}
+
+fn new_from(ut: u64, t: u64, bits: u64) -> u64 {
+    let s = slot()
+    let e = inv.retype(ut, t, bits, CN, s, 1)
+    if e != kura_abi.OK {
+        io.puts("PTEST: retype failed: ")
+        io.puts(kura_abi.error_name(e))
+        io.puts("\n")
+        sys.halt(1)
+    }
+    s
+}
+
+fn new_obj(t: u64, bits: u64) -> u64 {
+    // SAFETY: 起動時に一度だけ書かれる
+    new_from(unsafe { UT }, t, bits)
+}
+
+/// Frame をマップする。途中の表がなければ PageTable を作って入れる
+fn map(frame: u64, va: u64, perm: u64) -> u64 {
+    let mut k = 0
+    loop {
+        let e = inv.frame_map(frame, VS, va, perm)
+        if e != kura_abi.E_FAILED_LOOKUP || k > 3 { return e }
+        let pt = new_obj(kura_abi.OBJ_PAGE_TABLE, 0)
+        inv.pt_map(pt, VS, va)
+        k += 1
+    }
+}
+
+fn rd(va: u64) -> u64 {
+    // SAFETY: 呼出し元がマップ済みのアドレスだけを渡す
+    unsafe { intrinsics.volatile_load(va as *const u64) }
+}
+fn wr(va: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { intrinsics.volatile_store(va as *mut u64, v) }
+}
+
+fn fnaddr2(f: extern "C" fn(u64, u64)) -> u64 {
+    // SAFETY: 関数ポインタを整数として扱うだけ
+    unsafe { intrinsics.transmute[extern "C" fn(u64, u64), u64](f) }
+}
+
+const STACKS: u64 = 0x0000_6200_0000_0000
+const DATA: u64 = 0x0000_6300_0000_0000
+
+/// スレッドを作る：TCB・IPC バッファ・スタック（2 ページ）・SchedContext（予算 budget_ns / 周期 10 ms）。fep はフォールトの送り先
+fn thread(entry: u64, arg0: u64, arg1: u64, prio: u64, idx: u64, fep: u64, budget_ns: u64) -> u64 {
+    let t = new_obj(kura_abi.OBJ_TCB, 0)
+    let ib = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(ib, sys.ipc_buffer_va(idx), kura_abi.MAP_RW)
+    let st = STACKS + 0x10_0000 * idx
+    let mut k: u64 = 0
+    while k < 2 {
+        let f = new_obj(kura_abi.OBJ_FRAME, 12)
+        map(f, st - (k + 1) * 4096, kura_abi.MAP_RW)
+        k += 1
+    }
+    let e = inv.tcb_configure(t, fep, sys.ipc_buffer_va(idx), CN, VS, ib)
+    if e != kura_abi.OK { result("thread", false, kura_abi.error_name(e)) }
+    inv.tcb_set_priority(t, ME, prio, prio)
+    inv.tcb_write_registers5(t, false, entry, st - arch.ENTRY_SP_BIAS, arg0, arg1)
+    let sc = new_obj(kura_abi.OBJ_SCHED_CONTEXT, 0)
+    // SAFETY: 起動時に一度だけ書かれる
+    inv.sc_configure(sc, unsafe { SCTL }, budget_ns, 10_000_000)
+    inv.sc_bind(sc, t)
+    inv.tcb_resume(t)
+    t
+}
+
+// ---------------- 別スレッド ----------------
+
+/// 返信して次を受け取るだけのサーバ：MR0 に 1 を足し、MR1 はそのまま返す
+extern "C" fn echo(ep: u64, reply: u64) {
+    let mut r = sys.recv(ep, reply)
+    loop {
+        r = sys.reply_recv(ep, reply, 0, 2, [r.mr(0) + 1, r.mr(1), 0, 0])
+    }
+}
+
+/// Notification に 3 回 signal する（badge はケイパビリティごと）
+extern "C" fn signaller(n1: u64, n2: u64) {
+    sys.signal(n1)
+    sys.signal(n2)
+    loop { sys.yield_now() }
+}
+
+/// 計算を続ける（タイマで横取りされることの確認）。page+0 を増やし続ける
+extern "C" fn spinner(page: u64, unused: u64) {
+    loop { wr(page, rd(page) + 1) }
+}
+
+/// フォールトを起こす：kind 0 = 地図のないアドレスを読む、1 = 読取専用のページに書く、2 = 未定義の命令、3 = 浮動小数点
+extern "C" fn faulter(kind: u64, addr: u64) {
+    if kind == 0 { rd(addr) }
+    if kind == 1 { wr(addr, 1) }
+    if kind == 2 { arch.trap() }
+    if kind == 3 { arch.fp_probe() }
+    loop { sys.yield_now() }
+}
+
+// ---------------- 試験 ----------------
+
+fn ipc_tests() {
+    let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let rp = new_obj(kura_abi.OBJ_REPLY, 0)
+    thread(fnaddr2(echo), ep, rp, 200, 1, 0, 5_000_000)
+    let n: u64 = 2000
+    let t0 = sys.time_ns()
+    let mut ok = true
+    let mut i: u64 = 0
+    while i < n {
+        let r = sys.call(ep, 7, 2, [i * 3, 0xA5A5_0000 + i, 0, 0])
+        if r.err() != kura_abi.OK || r.mr(0) != i * 3 + 1 || r.mr(1) != 0xA5A5_0000 + i { ok = false }
+        i += 1
+    }
+    let dt = sys.time_ns() - t0
+    io.puts("PTEST: P-2 ")
+    io.dec(n)
+    io.puts(" calls in ")
+    io.dec(dt / 1000)
+    io.puts(" us (")
+    io.dec(dt / n)
+    io.puts(" ns per round trip under emulation)\n")
+    result("P-2", ok, "IPC call/reply round trips through the shared IPC code, message registers intact")
+
+    // P-3：Notification。badge 1 と 4 の送信権から signal し、待つ側には OR したビットが届く
+    let nt = new_obj(kura_abi.OBJ_NOTIFICATION, 0)
+    let b1 = slot()
+    let b4 = slot()
+    inv.mint(CN, b1, CN, nt, kura_abi.R_WRITE, 1)
+    inv.mint(CN, b4, CN, nt, kura_abi.R_WRITE, 4)
+    thread(fnaddr2(signaller), b1, b4, 100, 2, 0, 2_000_000)
+    let mut bits: u64 = 0
+    let tw = sys.time_ns()
+    while bits != 5 && sys.time_ns() - tw < 2_000_000_000 {
+        let (e, b) = sys.wait_timeout(nt, 500_000_000)
+        if e == kura_abi.OK { bits |= b }
+    }
+    result("P-3", bits == 5, "notification badges 1 and 4 delivered (bits OR-ed)")
+
+    // P-4：タイムアウト。だれも送らない Endpoint で 30 ms 待つ
+    let lonely = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let t1 = sys.time_ns()
+    let r = sys.recv_timeout(lonely, rp, 30_000_000)
+    let waited = sys.time_ns() - t1
+    io.puts("PTEST: P-4 timed out after ")
+    io.dec(waited / 1000)
+    io.puts(" us\n")
+    result("P-4", r.err() == kura_abi.E_TIMEOUT && waited >= 30_000_000 && waited < 1_000_000_000, kura_abi.error_name(r.err()))
+}
+
+fn sched_tests() {
+    // P-5：横取り。低い優先度のスレッドが計算を続けても、タイムアウトで起きる root task（高い優先度）がタイマの割込みで動き出す
+    let f = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(f, DATA, kura_abi.MAP_RW)
+    wr(DATA, 0)
+    thread(fnaddr2(spinner), DATA, 0, 50, 3, 0, 10_000_000)
+    let nt = new_obj(kura_abi.OBJ_NOTIFICATION, 0)
+    let mut wakes: u64 = 0
+    let mut last = rd(DATA)
+    let mut progressed: u64 = 0
+    let t0 = sys.time_ns()
+    while wakes < 5 {
+        sys.wait_timeout(nt, 20_000_000)
+        wakes += 1
+        let v = rd(DATA)
+        if v > last { progressed += 1 }
+        last = v
+    }
+    let dt = sys.time_ns() - t0
+    io.puts("PTEST: P-5 spinner count ")
+    io.dec(last)
+    io.puts(", root woke 5 times in ")
+    io.dec(dt / 1_000_000)
+    io.puts(" ms\n")
+    result("P-5", progressed == 5 && dt >= 100_000_000 && dt < 3_000_000_000, "timer interrupts preempt a user thread; the higher-priority waiter runs on time")
+}
+
+fn fault_tests() {
+    let fep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let rp = new_obj(kura_abi.OBJ_REPLY, 0)
+    // 読取専用のページ
+    let ro = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(ro, DATA + 0x10000, kura_abi.MAP_R)
+    let hole: u64 = 0x0000_5000_0000_0000
+    let mut kind: u64 = 0
+    while kind < 4 {
+        let addr = if kind == 0 { hole } else { DATA + 0x10000 }
+        let t = thread(fnaddr2(faulter), kind, addr, 150, 4 + kind, fep, 2_000_000)
+        let r = sys.recv_timeout(fep, rp, 2_000_000_000)
+        inv.tcb_suspend(t)
+        let (id, ok, what) = match kind {
+            0 => ("P-6a", r.label() == kura_abi.L_FAULT_PAGE && r.mr(0) == hole && r.mr(1) & 3 == 0, "read of an unmapped address: page fault with the address, not present, read")
+            1 => ("P-6b", r.label() == kura_abi.L_FAULT_PAGE && r.mr(0) == DATA + 0x10000 && r.mr(1) & 3 == 3, "write to a read-only page: page fault, protection, write")
+            2 => ("P-6c", r.label() == kura_abi.L_FAULT_INVALID_OP, "undefined instruction: invalid-opcode fault")
+            _ => ("P-6d", r.label() == kura_abi.L_FAULT_INVALID_OP, "floating-point register access is not allowed in user space: fault")
+        }
+        if r.err() != kura_abi.OK {
+            result(id, false, kura_abi.error_name(r.err()))
+        } else {
+            result(id, ok, what)
+        }
+        kind += 1
+    }
+}
+
+fn cap_tests() {
+    // P-7：同じ Frame を 2 回マップできない、書込みと実行を同時に許すマップはない
+    let f = new_obj(kura_abi.OBJ_FRAME, 12)
+    let e1 = map(f, DATA + 0x20000, kura_abi.MAP_RW)
+    let e2 = map(f, DATA + 0x21000, kura_abi.MAP_RX)
+    wr(DATA + 0x20000, 0x1234_5678)
+    result("P-7", e1 == kura_abi.OK && e2 == kura_abi.E_ILLEGAL_OPERATION && rd(DATA + 0x20000) == 0x1234_5678, kura_abi.error_name(e2))
+
+    // P-8：revoke。Endpoint から badge 付きの写しを 3 つ作り、元を revoke すると写しはすべて消える
+    let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let mut c: [3]u64 = [0; 3]
+    let mut i: usize = 0
+    while i < 3 {
+        c[i] = slot()
+        inv.mint(CN, c[i], CN, ep, kura_abi.R_WRITE, 10 + i as u64)
+        i += 1
+    }
+    let before = sys.nbsend(c[0], 1, 0, [0; 4])
+    let rv = inv.revoke(CN, ep)
+    let mut gone = true
+    i = 0
+    while i < 3 {
+        if sys.nbsend(c[i], 1, 0, [0; 4]) != kura_abi.E_FAILED_LOOKUP { gone = false }
+        i += 1
+    }
+    result("P-8", before == kura_abi.OK && rv == kura_abi.OK && gone, "revoke removes every derived capability (CDT)")
+
+    // P-9：2 MiB のページ（大きなページの項目）
+    // SAFETY: 起動時に一度だけ書かれる
+    let big = unsafe { UT_BIG }
+    if big == 0 {
+        result("P-9", false, "no 2 MiB untyped")
+    } else {
+        let lf = new_from(big, kura_abi.OBJ_FRAME, 21)
+        let va: u64 = 0x0000_6400_0000_0000
+        let e = map(lf, va, kura_abi.MAP_RW)
+        wr(va, 11)
+        wr(va + 0x1F_FFF8, 22)
+        result("P-9", e == kura_abi.OK && rd(va) == 11 && rd(va + 0x1F_FFF8) == 22, kura_abi.error_name(e))
+    }
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    // SAFETY: カーネルが BOOTINFO_VA に読取専用でマップした BootInfo
+    let bi = unsafe { &*(info as *const BootInfo) }
+    io.puts("PTEST: port tests start\n")
+    // 最も大きい Untyped（通常のメモリ）と、2 MiB の Frame を切り出せる別の Untyped
+    let mut best: u64 = 0
+    let mut best_bits: u64 = 0
+    let mut second: u64 = 0
+    let mut ndev: u64 = 0
+    let mut i = bi.untyped_start
+    while i < bi.untyped_end {
+        let d = bi.untyped_desc[(i - bi.untyped_start) as usize]
+        if d.is_device != 0 {
+            ndev += 1
+        } else if d.size_bits as u64 > best_bits {
+            if best_bits >= 22 { second = best }
+            best = i
+            best_bits = d.size_bits as u64
+        } else if d.size_bits >= 22 && second == 0 {
+            second = i
+        }
+        i += 1
+    }
+    // SAFETY: 単一スレッドの起動処理
+    unsafe {
+        NEXT = bi.empty_start
+        UT = best
+        UT_BIG = second
+        SCTL = bi.sched_control_start
+    }
+    io.puts("PTEST: P-1 ")
+    io.dec(bi.untyped_end - bi.untyped_start)
+    io.puts(" untyped (")
+    io.dec(ndev)
+    io.puts(" device), largest 2^")
+    io.dec(best_bits)
+    io.puts(" bytes, ")
+    io.dec(bi.core_count as u64)
+    io.puts(" core, timer ")
+    io.dec(bi.tsc_hz / 1000)
+    io.puts(" kHz\n")
+    result("P-1", bi.version == kura_abi.BOOTINFO_VERSION && bi.core_count == 1 && best_bits >= 24 && ndev >= 1, "root task started from BootInfo built by the shared boot code")
+    ipc_tests()
+    sched_tests()
+    fault_tests()
+    cap_tests()
+    // P-10：実時間（RTC から）
+    let (rt, src) = sys.realtime_ns()
+    result("P-10", src == kura_abi.CLOCK_SRC_RTC && rt / 1_000_000_000 > 1_700_000_000, "wall clock from the machine's RTC")
+    // SAFETY: 単一スレッド
+    if unsafe { FAILS } == 0 {
+        io.puts("PTEST: ALL PASSED\n")
+        sys.halt(0)
+    }
+    io.puts("PTEST: FAILED\n")
+    sys.halt(1)
+}

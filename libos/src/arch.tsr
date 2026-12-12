@@ -1,6 +1,9 @@
 //! 命令に依る部分（x86-64）。syscall 命令・時刻のカウンタ・コアの番号・意図したフォールト。
 //! AArch64・RISC-V 向けのビルド（port/）はこのファイルだけを差し替える（LR-10）
 
+/// スレッドの関数の入口のスタックの位置のずれ（SysV ABI：rsp ≡ 8 (mod 16)）
+pub const ENTRY_SP_BIAS: u64 = 8
+
 /// syscall 命令を実行する。p は sys.Regs（RAX, RDI, RSI, RDX, R8, R9, R10, R12, R13 の順）を指し、戻りの RAX〜R10 を書き戻す
 pub fn syscall(p: u64) {
     // SAFETY: p は有効な Regs を指す。syscall は RCX・R11 を壊し、R12・R13 は入力として使う

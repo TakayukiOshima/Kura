@@ -1,0 +1,9 @@
+//! AArch64・RISC-V（LR-10）：NUMA のノードは 1 つ（SRAT の解析は x86-64 だけ）。
+
+pub static mut RESERVED_BASE: [64]u64 = [0; 64]
+pub static mut RESERVED_LEN: [64]u64 = [0; 64]
+pub static mut NRESERVED: u64 = 0
+
+pub fn nodes() -> u64 { 1 }
+pub fn node_of_addr(pa: u64) -> u64 { 0 }
+pub fn node_run_end(b: u64, e: u64) -> u64 { e }

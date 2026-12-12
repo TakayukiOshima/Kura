@@ -1,0 +1,21 @@
+//! AArch64・RISC-V（LR-10）：IOMMU（Arm SMMU・RISC-V IOMMU）は未対応。IOSpace は作れず（init が false）、
+//! root task に IOSpace の割当て権は渡らない。invoke.tsr が参照する名前だけを、使えない意味で用意する。
+
+use kura_abi.boot.Handoff
+
+pub static mut FAULTS: u64 = 0
+pub static mut LAST_FAULT_ADDR: u64 = 0
+pub static mut LAST_FAULT_INFO: u64 = 0
+
+pub fn init(h: &Handoff) -> bool { false }
+pub fn ir_on() -> bool { false }
+pub fn kind_flags() -> u64 { 0 }
+pub fn irte_bind(sid: u64, vector: u64, apic: u64) -> Option[u64] { None }
+pub fn msi_addr(idx: u64) -> u64 { 0 }
+pub fn msi_data(idx: u64) -> u64 { 0 }
+pub fn assign(sp: u64, sid: u64) -> Option[u64] { None }
+pub fn unassign(idx: u64, sid: u64) {}
+pub fn gen(idx: u64) -> u64 { 0 }
+pub fn map(idx: u64, page: u64, pa: u64, write: bool) -> u64 { 0 }
+pub fn unmap(idx: u64, g: u64, page: u64, pa: u64) {}
+pub fn collect_faults() {}
